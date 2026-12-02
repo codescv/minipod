@@ -564,10 +564,32 @@ export interface SyncDocument {
    * (keeps `schemaVersion: 1`).
    */
   readonly timelineCutoffMs?: EpochMs;
+  /**
+   * Cross-device "currently playing / active episode" register (pure LWW on `updatedAt`, HLC).
+   * Optional on parse and omitted on serialize when absent (keeps `schemaVersion: 1`).
+   * Never carries local-folder (`l_…`) episodes.
+   */
+  readonly activeEpisode?: SyncActiveEpisode;
+}
+
+/**
+ * Synced "active episode" (the episode loaded in the player on the most recent device that
+ * played / switched). `episodeKey: null` = explicitly cleared (e.g. queue emptied while it was loaded).
+ */
+export interface SyncActiveEpisode {
+  readonly episodeKey: EpisodeKey | null;
+  readonly feedKey?: FeedKey;
+  readonly updatedAt: HlcMs;
+  readonly deviceId: DeviceId;
+  /** Present only when `episodeKey !== null`: lets a fresh device render/stream it before refreshing the feed. */
+  readonly stub?: QueueStub;
 }
 
 /** Only the entity maps — what the upload decision compares (ARCHITECTURE.md §9.1). */
-export type SyncEntityMaps = Pick<SyncDocument, 'subscriptions' | 'queue' | 'progress' | 'timelineCutoffMs'>;
+export type SyncEntityMaps = Pick<
+  SyncDocument,
+  'subscriptions' | 'queue' | 'progress' | 'timelineCutoffMs' | 'activeEpisode'
+>;
 
 // ---------------------------------------------------------------------------
 // §I. Sync providers, store, engine (ARCHITECTURE.md §7.6, §8, §9)
@@ -699,6 +721,8 @@ export interface LocalSyncSnapshot {
     readonly progress: ReadonlySet<EpisodeKey>;
     /** `true` when the local `timelineCutoffMs` advanced since the last successful upload. */
     readonly timelineCutoff?: boolean;
+    /** `true` when the local `activeEpisode` register changed since the last successful upload. */
+    readonly activeEpisode?: boolean;
   };
 }
 
@@ -715,7 +739,13 @@ export interface ApplyDecisions {
     readonly progressEpisodeKeys?: readonly EpisodeKey[];
     /** Set (to the new local value) when the merge advanced the local timeline cutoff watermark. */
     readonly timelineCutoffMs?: EpochMs;
+    /** `true` when the merge changed the local `activeEpisode` register (see `ApplyDecisions.activeEpisode`). */
+    readonly activeEpisode?: boolean;
   };
+  /** The merged `activeEpisode` register, set whenever `changed.activeEpisode === true`. */
+  readonly activeEpisode?: SyncActiveEpisode;
+  /** Display name (from the merged `devices` map) of the device that wrote `activeEpisode`. */
+  readonly activeEpisodeDeviceName?: string;
   /** True when `applyMerged` detected concurrent local dirty writes newer than `merged`. */
   readonly hasConcurrentLocalEdits?: boolean;
 }
@@ -890,6 +920,12 @@ export interface QueueApi {
   list(): Promise<readonly QueueRow[]>;
   add(episodeKey: EpisodeKey): Promise<void>;
   playNext(episodeKey: EpisodeKey): Promise<void>;
+  /**
+   * Playing / switching to an episode moves it to the head (index 0) of the queue: inserts it when
+   * absent, moves it when queued at index >= 1, and is a no-op (no write, no event) when already at
+   * index 0 (`queueEnsureAtHead`).
+   */
+  ensureAtHead(episodeKey: EpisodeKey): Promise<void>;
   /** `beforeKey === null` → move to the end. */
   move(episodeKey: EpisodeKey, beforeKey: EpisodeKey | null): Promise<void>;
   remove(episodeKey: EpisodeKey): Promise<void>;
@@ -910,6 +946,17 @@ export interface ProgressApi {
   clearTimeline(cutoffMs: EpochMs): Promise<void>;
   /** Current synced timeline watermark (`0` when never cleared). */
   getTimelineCutoff(): Promise<EpochMs>;
+  /**
+   * The synced cross-device active episode (`null` when none / cleared / not resolvable locally).
+   * Rows for synced episodes this device never fetched are materialised from the sync stub.
+   */
+  getActiveEpisode(): Promise<EpisodeRow | null>;
+  /**
+   * Records `episodeKey` (or `null` = cleared) as the active episode. Hosts stamp HLC/deviceId,
+   * mark sync dirty (skipped when unchanged; never for local-folder `l_…` episodes, which are
+   * not synced), request a sync (`progress-marked`) and emit `active-episode-changed`.
+   */
+  setActiveEpisode(episodeKey: EpisodeKey | null): Promise<void>;
 }
 
 export interface PlaybackApi {
@@ -1019,7 +1066,15 @@ export type HostEvent =
   | { readonly type: 'feeds-changed' }
   | { readonly type: 'feed-refreshed'; readonly feedKey: FeedKey; readonly error?: MiniPodErrorShape }
   | { readonly type: 'episodes-changed'; readonly feedKey: FeedKey }
-  | { readonly type: 'queue-changed' }
+  /** `fromSync: true` when the change came from merging a remote sync document. */
+  | { readonly type: 'queue-changed'; readonly fromSync?: boolean }
+  /** The synced active episode changed (`fromSync: true` = adopted from another device). */
+  | {
+      readonly type: 'active-episode-changed';
+      readonly episodeKey: EpisodeKey | null;
+      readonly fromSync?: boolean;
+      readonly deviceName?: string;
+    }
   /** `episodeKey === ''` with `timelineCutoffMs` set means only the synced timeline watermark changed. */
   | { readonly type: 'progress-changed'; readonly episodeKey: EpisodeKey; readonly fromSync?: { readonly deviceName: string; readonly positionMs: number; readonly state: ProgressState }; readonly timelineCutoffMs?: EpochMs }
   | { readonly type: 'download-updated'; readonly episodeKey: EpisodeKey; readonly state: DownloadState; readonly progress?: number; readonly error?: MiniPodErrorShape }

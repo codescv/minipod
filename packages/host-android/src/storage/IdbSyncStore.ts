@@ -8,7 +8,9 @@
  * with zero non-IDB awaits while the transaction is open.
  */
 import {
+  activeEpisodeEqual,
   APP_SETTINGS_SCHEMA_VERSION,
+  buildQueueStub,
   compareQueueOrder,
   episodeKey as deriveEpisodeKey,
   feedKey as deriveFeedKey,
@@ -18,6 +20,7 @@ import {
   HybridLogicalClock,
   isValidTimelineCutoff,
   MiniPodError,
+  normalizeActiveEpisode,
   normalizeSyncProgress,
   pickProgress,
   syncProgressEqual,
@@ -45,6 +48,7 @@ import {
   type QueueRow,
   type QueueStub,
   type RestampBelowFloorOptions,
+  type SyncActiveEpisode,
   type SyncDocument,
   type SyncEntityMaps,
   type SyncProgress,
@@ -192,6 +196,71 @@ function timelineCutoffOf(row: IdbSyncStateRecord | undefined): { readonly cutof
   return { cutoffMs, dirty: cutoffMs > 0 && row?.timelineCutoffDirty === 1 };
 }
 
+/** Local-folder feeds/episodes never enter the cloud sync document. */
+function isLocalFeedKey(feedKey: string | undefined): boolean {
+  return feedKey !== undefined && feedKey.startsWith('l_');
+}
+
+/**
+ * The stored synced active-episode register (canonical form). A local-folder register is never
+ * offered to the sync document (defensive: `setActiveEpisode` never stores one).
+ */
+function activeEpisodeOf(row: IdbSyncStateRecord | undefined): {
+  readonly value: SyncActiveEpisode | undefined;
+  readonly dirty: boolean;
+} {
+  const raw = row?.activeEpisode;
+  const value = raw && !isLocalFeedKey(raw.feedKey) ? normalizeActiveEpisode(raw) : undefined;
+  return { value, dirty: value !== undefined && row?.activeEpisodeDirty === 1 };
+}
+
+/** Stub `IdbEpisodeRecord` materialised from a synced `QueueStub` (queue entries + active episode). */
+function stubEpisodeRecord(
+  epKey: EpisodeKey,
+  feedKey: FeedKey,
+  stub: QueueStub | undefined,
+): IdbEpisodeRecord {
+  const mime = stub?.enclosureMime ?? '';
+  const mediaType = mime.toLowerCase().startsWith('video/')
+    ? 'VIDEO'
+    : mime.toLowerCase().startsWith('audio/') || Boolean(stub?.enclosureUrl)
+      ? 'AUDIO'
+      : 'UNKNOWN';
+  return {
+    episodeKey: epKey,
+    feedKey,
+    identity: stub?.identity ?? epKey,
+    isStub: true,
+    title: stub?.title ?? 'Queued Episode',
+    pubDateSort: stub?.pubDate ?? 0,
+    mediaType,
+    downloadState: 'NONE',
+    ...(stub?.pubDate !== undefined ? { pubDate: stub.pubDate } : {}),
+    ...(stub?.durationMs !== undefined ? { durationMs: stub.durationMs } : {}),
+    ...(stub?.enclosureUrl !== undefined ? { enclosureUrl: stub.enclosureUrl } : {}),
+    ...(stub?.enclosureMime !== undefined ? { enclosureMime: stub.enclosureMime } : {}),
+    ...(stub?.imageUrl !== undefined ? { imageUrl: stub.imageUrl } : {}),
+  };
+}
+
+/** Stub (unsubscribed) RSS `IdbFeedRecord` materialised from a synced `QueueStub`. */
+function stubFeedRecord(feedKey: FeedKey, stub: QueueStub | undefined, hlc: HlcMs): IdbFeedRecord {
+  return {
+    feedKey,
+    kind: 'RSS',
+    subscribedNum: 0,
+    url: stub?.feedUrl ?? `https://invalid.local/${feedKey}`,
+    hasCredentials: false,
+    lastEpisodeAt: 0,
+    addedAt: hlc,
+    updatedAt: hlc,
+    deletedAt: null,
+    syncDirty: 0,
+    ...(stub?.feedTitle !== undefined ? { title: stub.feedTitle } : {}),
+    ...(stub?.imageUrl !== undefined ? { imageUrl: stub.imageUrl } : {}),
+  };
+}
+
 function toSyncStateModel(row: IdbSyncStateRecord): SyncState {
   return {
     deviceId: row.deviceId,
@@ -287,6 +356,10 @@ export class IdbSyncStore implements SyncStore {
         if (p.deviceId === stateRow.deviceId && p.updatedAt > maxLocalHlc) {
           maxLocalHlc = p.updatedAt;
         }
+      }
+      const ownActive = stateRow.activeEpisode;
+      if (ownActive && ownActive.deviceId === stateRow.deviceId && ownActive.updatedAt > maxLocalHlc) {
+        maxLocalHlc = ownActive.updatedAt;
       }
       if (maxLocalHlc > this.hlc.current()) {
         this.hlc.restore(maxLocalHlc);
@@ -421,6 +494,9 @@ export class IdbSyncStore implements SyncStore {
       // Timeline watermark is owned by `advanceTimelineCutoff` / `applyMerged` / `markClean`.
       ...(current.timelineCutoffMs !== undefined ? { timelineCutoffMs: current.timelineCutoffMs } : {}),
       ...(current.timelineCutoffDirty !== undefined ? { timelineCutoffDirty: current.timelineCutoffDirty } : {}),
+      // Active-episode register is owned by `setActiveEpisode` / `applyMerged` / `markClean` / `markAllDirty`.
+      ...(current.activeEpisode !== undefined ? { activeEpisode: current.activeEpisode } : {}),
+      ...(current.activeEpisodeDirty !== undefined ? { activeEpisodeDirty: current.activeEpisodeDirty } : {}),
     };
 
     await store.put(updated);
@@ -448,7 +524,61 @@ export class IdbSyncStore implements SyncStore {
       }
     }
     const cutoffDirty = timelineCutoffOf(stateRow).dirty ? 1 : 0;
-    return dirtySubsCount + dirtyQueueCount + dirtyProgCount + cutoffDirty;
+    const activeDirty = activeEpisodeOf(stateRow).dirty ? 1 : 0;
+    return dirtySubsCount + dirtyQueueCount + dirtyProgCount + cutoffDirty + activeDirty;
+  }
+
+  /** The locally known synced active-episode register (`undefined` when never set). */
+  async getActiveEpisode(): Promise<SyncActiveEpisode | undefined> {
+    const tx = this.db.transaction(['syncState'], 'readonly');
+    const row = await tx.objectStore('syncState').get(1);
+    await tx.done;
+    return activeEpisodeOf(row).value;
+  }
+
+  /**
+   * Records `episodeKey` (`null` = cleared) as this device's active episode: stamps HLC + deviceId,
+   * builds a `QueueStub` from the local feed/episode (same shape as `queue.add`), and marks the
+   * register sync-dirty. Returns `false` (no write, no dirty bump) when the stored register already
+   * names `episodeKey` (absent counts as `null`), when the episode is unknown locally, or for
+   * local-folder (`l_…` / `kind: 'LOCAL'`) episodes, which are never synced (the register keeps its
+   * previous synced value). Single atomic `readwrite` transaction.
+   */
+  async setActiveEpisode(episodeKey: EpisodeKey | null): Promise<boolean> {
+    const tx = this.db.transaction(['syncState', 'episodes', 'feeds'], 'readwrite');
+    const syncStateStore = tx.objectStore('syncState');
+    const state = await this.ensureStateInStore(syncStateStore);
+    const current = activeEpisodeOf(state).value;
+    let next: SyncActiveEpisode | undefined;
+    if ((current?.episodeKey ?? null) !== episodeKey) {
+      if (episodeKey === null) {
+        next = { episodeKey: null, updatedAt: this.hlc.stamp(current?.updatedAt), deviceId: state.deviceId };
+      } else {
+        const ep = await tx.objectStore('episodes').get(episodeKey);
+        const feed =
+          ep && !isLocalFeedKey(ep.feedKey) ? await tx.objectStore('feeds').get(ep.feedKey) : undefined;
+        if (ep && feed && feed.kind !== 'LOCAL') {
+          next = {
+            episodeKey,
+            feedKey: ep.feedKey,
+            updatedAt: this.hlc.stamp(current?.updatedAt),
+            deviceId: state.deviceId,
+            stub: buildQueueStub(idbRecordToEpisode(ep), idbRecordToFeed(feed)),
+          };
+        }
+      }
+    }
+    if (next !== undefined) {
+      const updated: IdbSyncStateRecord = {
+        ...state,
+        activeEpisode: normalizeActiveEpisode(next),
+        activeEpisodeDirty: 1,
+      };
+      await syncStateStore.put(updated);
+      this.cachedSyncState = updated;
+    }
+    await tx.done;
+    return next !== undefined;
   }
 
   /** Current synced 「全部标为已播」 timeline watermark (`0` when never cleared). */
@@ -565,6 +695,7 @@ export class IdbSyncStore implements SyncStore {
     }
 
     const cutoff = timelineCutoffOf(stateRow);
+    const active = activeEpisodeOf(stateRow);
 
     return {
       maps: {
@@ -572,6 +703,7 @@ export class IdbSyncStore implements SyncStore {
         queue: { floor: stateRow.floorQueue, items: queueItems },
         progress: { floor: stateRow.floorProgress, items: progItems },
         ...(cutoff.cutoffMs > 0 ? { timelineCutoffMs: cutoff.cutoffMs } : {}),
+        ...(active.value !== undefined ? { activeEpisode: active.value } : {}),
       },
       device: {
         name: stateRow.deviceName,
@@ -583,6 +715,7 @@ export class IdbSyncStore implements SyncStore {
         queue: dirtyQueue,
         progress: dirtyProg,
         ...(cutoff.dirty ? { timelineCutoff: true } : {}),
+        ...(active.dirty ? { activeEpisode: true } : {}),
       },
     };
   }
@@ -993,46 +1126,13 @@ export class IdbSyncStore implements SyncStore {
 
       if (!winQ.removed) {
         if (!feedMap.has(winQ.feedKey)) {
-          const stubFeed: IdbFeedRecord = {
-            feedKey: winQ.feedKey,
-            kind: 'RSS',
-            subscribedNum: 0,
-            url: winQ.stub?.feedUrl ?? `https://invalid.local/${winQ.feedKey}`,
-            hasCredentials: false,
-            lastEpisodeAt: 0,
-            addedAt: winQ.updatedAt,
-            updatedAt: winQ.updatedAt,
-            deletedAt: null,
-            syncDirty: 0,
-            ...(winQ.stub?.feedTitle !== undefined ? { title: winQ.stub.feedTitle } : {}),
-            ...(winQ.stub?.imageUrl !== undefined ? { imageUrl: winQ.stub.imageUrl } : {}),
-          };
+          const stubFeed = stubFeedRecord(winQ.feedKey, winQ.stub, winQ.updatedAt);
           feedMap.set(winQ.feedKey, stubFeed);
           await feedsStore.put(stubFeed);
         }
 
         if (!episodeMap.has(epKey)) {
-          const mime = winQ.stub?.enclosureMime ?? '';
-          const mediaType = mime.toLowerCase().startsWith('video/')
-            ? 'VIDEO'
-            : mime.toLowerCase().startsWith('audio/') || Boolean(winQ.stub?.enclosureUrl)
-              ? 'AUDIO'
-              : 'UNKNOWN';
-          const stubEp: IdbEpisodeRecord = {
-            episodeKey: epKey,
-            feedKey: winQ.feedKey,
-            identity: winQ.stub?.identity ?? epKey,
-            isStub: true,
-            title: winQ.stub?.title ?? 'Queued Episode',
-            pubDateSort: winQ.stub?.pubDate ?? 0,
-            mediaType,
-            downloadState: 'NONE',
-            ...(winQ.stub?.pubDate !== undefined ? { pubDate: winQ.stub.pubDate } : {}),
-            ...(winQ.stub?.durationMs !== undefined ? { durationMs: winQ.stub.durationMs } : {}),
-            ...(winQ.stub?.enclosureUrl !== undefined ? { enclosureUrl: winQ.stub.enclosureUrl } : {}),
-            ...(winQ.stub?.enclosureMime !== undefined ? { enclosureMime: winQ.stub.enclosureMime } : {}),
-            ...(winQ.stub?.imageUrl !== undefined ? { imageUrl: winQ.stub.imageUrl } : {}),
-          };
+          const stubEp = stubEpisodeRecord(epKey, winQ.feedKey, winQ.stub);
           episodeMap.set(epKey, stubEp);
           await episodesStore.put(stubEp);
         }
@@ -1161,9 +1261,47 @@ export class IdbSyncStore implements SyncStore {
     if (timelineCutoffOf(stateRow).dirty && (stateRow.timelineCutoffMs ?? 0) > mergedCutoff) {
       hasConcurrentLocalEdits = true;
     }
+
+    // 5. Active episode register (pure LWW). Never adopts a local-folder register.
+    let mergedActiveEpisode: SyncActiveEpisode | undefined;
+    const winActive = merged.activeEpisode;
+    const localActive = activeEpisodeOf(stateRow);
+    if (
+      localActive.dirty &&
+      localActive.value !== undefined &&
+      localActive.value.updatedAt > (winActive?.updatedAt ?? 0)
+    ) {
+      // `setActiveEpisode` raced `provider.read()`: keep the newer local value dirty, re-merge in-cycle.
+      hasConcurrentLocalEdits = true;
+    } else if (
+      winActive !== undefined &&
+      !isLocalFeedKey(winActive.feedKey) &&
+      !activeEpisodeEqual(localActive.value, winActive)
+    ) {
+      if (winActive.episodeKey !== null && winActive.feedKey !== undefined) {
+        // Materialise the stub (same as queue entries) so a fresh device can render/stream it.
+        if (!feedMap.has(winActive.feedKey) && !localFeedKeys.has(winActive.feedKey)) {
+          const stubFeed = stubFeedRecord(winActive.feedKey, winActive.stub, winActive.updatedAt);
+          feedMap.set(winActive.feedKey, stubFeed);
+          await feedsStore.put(stubFeed);
+        }
+        if (!localFeedKeys.has(winActive.feedKey) && !episodeMap.has(winActive.episodeKey)) {
+          const stubEp = stubEpisodeRecord(winActive.episodeKey, winActive.feedKey, winActive.stub);
+          episodeMap.set(winActive.episodeKey, stubEp);
+          await episodesStore.put(stubEp);
+        }
+      }
+      mergedActiveEpisode = normalizeActiveEpisode(winActive);
+    }
+    const activeEpisodeDeviceName =
+      mergedActiveEpisode !== undefined ? merged.devices[mergedActiveEpisode.deviceId]?.name : undefined;
+
     const nextState: IdbSyncStateRecord = {
       ...stateRow,
       ...(advancedTimelineCutoff !== undefined ? { timelineCutoffMs: advancedTimelineCutoff } : {}),
+      ...(mergedActiveEpisode !== undefined
+        ? { activeEpisode: mergedActiveEpisode, activeEpisodeDirty: 0 as const }
+        : {}),
       floorSubscriptions: Math.max(stateRow.floorSubscriptions, merged.subscriptions.floor),
       floorQueue: Math.max(stateRow.floorQueue, merged.queue.floor),
       floorProgress: Math.max(stateRow.floorProgress, merged.progress.floor),
@@ -1190,7 +1328,10 @@ export class IdbSyncStore implements SyncStore {
         progress: progressChanged,
         progressEpisodeKeys: [...changedProgressKeys],
         ...(advancedTimelineCutoff !== undefined ? { timelineCutoffMs: advancedTimelineCutoff } : {}),
+        ...(mergedActiveEpisode !== undefined ? { activeEpisode: true } : {}),
       },
+      ...(mergedActiveEpisode !== undefined ? { activeEpisode: mergedActiveEpisode } : {}),
+      ...(activeEpisodeDeviceName !== undefined ? { activeEpisodeDeviceName } : {}),
       hasConcurrentLocalEdits,
     };
   }
@@ -1226,14 +1367,25 @@ export class IdbSyncStore implements SyncStore {
     // advanced concurrently during upload stays dirty for the next cycle).
     const syncStateStore = tx.objectStore('syncState');
     const stateRow = await syncStateStore.get(1);
-    if (
-      stateRow &&
-      stateRow.timelineCutoffDirty === 1 &&
-      (stateRow.timelineCutoffMs ?? 0) <= (pushed.timelineCutoffMs ?? 0)
-    ) {
-      const updated: IdbSyncStateRecord = { ...stateRow, timelineCutoffDirty: 0 };
-      await syncStateStore.put(updated);
-      this.cachedSyncState = updated;
+    if (stateRow) {
+      const clearCutoff =
+        stateRow.timelineCutoffDirty === 1 &&
+        (stateRow.timelineCutoffMs ?? 0) <= (pushed.timelineCutoffMs ?? 0);
+      // Clear the active-episode dirty flag only when the pushed register equals the stored one
+      // (a `setActiveEpisode` that landed during upload stays dirty for the next cycle).
+      const localActive = activeEpisodeOf(stateRow);
+      const clearActive =
+        stateRow.activeEpisodeDirty === 1 &&
+        (localActive.value === undefined || activeEpisodeEqual(localActive.value, pushed.activeEpisode));
+      if (clearCutoff || clearActive) {
+        const updated: IdbSyncStateRecord = {
+          ...stateRow,
+          ...(clearCutoff ? { timelineCutoffDirty: 0 as const } : {}),
+          ...(clearActive ? { activeEpisodeDirty: 0 as const } : {}),
+        };
+        await syncStateStore.put(updated);
+        this.cachedSyncState = updated;
+      }
     }
 
     await tx.done;
@@ -1367,10 +1519,19 @@ export class IdbSyncStore implements SyncStore {
 
     const syncStateStore = tx.objectStore('syncState');
     const stateRow = await syncStateStore.get(1);
-    if (stateRow && (stateRow.timelineCutoffMs ?? 0) > 0 && stateRow.timelineCutoffDirty !== 1) {
-      const updated: IdbSyncStateRecord = { ...stateRow, timelineCutoffDirty: 1 };
-      await syncStateStore.put(updated);
-      this.cachedSyncState = updated;
+    if (stateRow) {
+      const dirtyCutoff = (stateRow.timelineCutoffMs ?? 0) > 0 && stateRow.timelineCutoffDirty !== 1;
+      const dirtyActive =
+        activeEpisodeOf(stateRow).value !== undefined && stateRow.activeEpisodeDirty !== 1;
+      if (dirtyCutoff || dirtyActive) {
+        const updated: IdbSyncStateRecord = {
+          ...stateRow,
+          ...(dirtyCutoff ? { timelineCutoffDirty: 1 as const } : {}),
+          ...(dirtyActive ? { activeEpisodeDirty: 1 as const } : {}),
+        };
+        await syncStateStore.put(updated);
+        this.cachedSyncState = updated;
+      }
     }
 
     await tx.done;

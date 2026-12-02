@@ -3,6 +3,7 @@ import {
   SYNC_SCHEMA_VERSION,
   type DeviceId,
   type ProgressState,
+  type SyncActiveEpisode,
   type SyncDevice,
   type SyncDocument,
   type SyncMap,
@@ -10,7 +11,12 @@ import {
   type SyncQueueEntry,
   type SyncSubscription,
 } from '../types';
-import { canonicalizeValue, computeEntityMapsHlcMax, isValidTimelineCutoff } from './schema';
+import {
+  canonicalizeValue,
+  computeEntityMapsHlcMax,
+  isValidTimelineCutoff,
+  normalizeActiveEpisode,
+} from './schema';
 
 const PROGRESS_STATE_RANK: Readonly<Record<ProgressState, number>> = {
   NEW: 0,
@@ -117,6 +123,35 @@ export function pickProgress(a: SyncProgress, b: SyncProgress): SyncProgress {
   return JSON.stringify(canonicalizeValue(a)) <= JSON.stringify(canonicalizeValue(b)) ? a : b;
 }
 
+/**
+ * Pure LWW register merge for the synced `activeEpisode` (higher `updatedAt` wins). Equal-HLC
+ * tie-break (a strict total order on canonical values, so the merge is commutative, associative,
+ * and idempotent): non-null `episodeKey` beats `null`, then smaller `episodeKey`, smaller
+ * `deviceId`, smaller canonical JSON. Absent on one side → the other side (canonical form).
+ */
+export function pickActiveEpisode(
+  a: SyncActiveEpisode | undefined,
+  b: SyncActiveEpisode | undefined,
+): SyncActiveEpisode | undefined {
+  if (!a) return b ? normalizeActiveEpisode(b) : undefined;
+  if (!b) return normalizeActiveEpisode(a);
+  const na = normalizeActiveEpisode(a);
+  const nb = normalizeActiveEpisode(b);
+  if (na.updatedAt !== nb.updatedAt) {
+    return na.updatedAt > nb.updatedAt ? na : nb;
+  }
+  if ((na.episodeKey === null) !== (nb.episodeKey === null)) {
+    return na.episodeKey !== null ? na : nb;
+  }
+  if (na.episodeKey !== null && nb.episodeKey !== null && na.episodeKey !== nb.episodeKey) {
+    return na.episodeKey < nb.episodeKey ? na : nb;
+  }
+  if (na.deviceId !== nb.deviceId) {
+    return na.deviceId < nb.deviceId ? na : nb;
+  }
+  return JSON.stringify(canonicalizeValue(na)) <= JSON.stringify(canonicalizeValue(nb)) ? na : nb;
+}
+
 function mergeMap<T extends { readonly updatedAt: number }>(
   mapA: SyncMap<T>,
   mapB: SyncMap<T>,
@@ -183,7 +218,14 @@ export function mergeSyncDocuments(a: SyncDocument, b: SyncDocument): SyncDocume
     isValidTimelineCutoff(b.timelineCutoffMs) ? Math.trunc(b.timelineCutoffMs) : 0,
   );
 
-  const entityHlcMax = computeEntityMapsHlcMax({ subscriptions, queue, progress });
+  const activeEpisode = pickActiveEpisode(a.activeEpisode, b.activeEpisode);
+
+  const entityHlcMax = computeEntityMapsHlcMax({
+    subscriptions,
+    queue,
+    progress,
+    ...(activeEpisode !== undefined ? { activeEpisode } : {}),
+  });
   const hlcMax = Math.max(a.hlcMax, b.hlcMax, entityHlcMax);
 
   // Commutative, associative, idempotent envelope preservation (`merge(a, a) == a`)
@@ -215,5 +257,6 @@ export function mergeSyncDocuments(a: SyncDocument, b: SyncDocument): SyncDocume
     queue,
     progress,
     ...(timelineCutoffMs > 0 ? { timelineCutoffMs } : {}),
+    ...(activeEpisode !== undefined ? { activeEpisode } : {}),
   };
 }

@@ -49,6 +49,12 @@ export class HtmlAudioEngine implements PlayerEngine {
   private buffering = false;
   private playing = false;
   private positionMs = 0;
+  /**
+   * `true` once the loaded episode's position moved by real playback or an explicit seek since it
+   * was loaded. A paused `load()` (cold-start / synced active episode, queue-removal jump) leaves it
+   * `false`, so closing an idle tab never flushes a stale `IN_PROGRESS` over newer remote progress.
+   */
+  private hasUnsavedPlayback = false;
 
   private readonly listeners = new Set<(event: PlayerEvent) => void>();
   private readonly sleepController: SleepTimerController;
@@ -125,6 +131,7 @@ export class HtmlAudioEngine implements PlayerEngine {
     this.positionMs = Math.max(0, Math.floor(item.startMs));
     this.buffering = true;
     this.playing = false;
+    this.hasUnsavedPlayback = false;
 
     const srcUrl = item.source.kind === 'url' ? item.source.url : item.source.path;
     if (el.getAttribute('src') !== srcUrl) {
@@ -194,6 +201,7 @@ export class HtmlAudioEngine implements PlayerEngine {
     }
     this.playing = false;
     this.buffering = false;
+    this.hasUnsavedPlayback = false;
     this.episodeKey = undefined;
     this.positionMs = 0;
     this.durationHintMs = undefined;
@@ -206,6 +214,7 @@ export class HtmlAudioEngine implements PlayerEngine {
     const target = Number.isFinite(ms) ? ms : this.positionMs;
     const clamped = dur !== undefined ? Math.min(dur, Math.max(0, target)) : Math.max(0, target);
     this.positionMs = Math.floor(clamped);
+    this.hasUnsavedPlayback = true;
     if (this.activeEl) {
       try {
         this.activeEl.currentTime = this.positionMs / 1000;
@@ -402,6 +411,8 @@ export class HtmlAudioEngine implements PlayerEngine {
 
     el.addEventListener('loadedmetadata', () => {
       if (el !== this.activeEl) return;
+      // `preload="metadata"` paused loads never reach `canplay`: don't leave them "buffering".
+      if (!this.playing) this.buffering = false;
       this.updateMediaSessionPosition();
       this.emitState();
     });
@@ -409,6 +420,7 @@ export class HtmlAudioEngine implements PlayerEngine {
     el.addEventListener('timeupdate', () => {
       if (el !== this.activeEl || !this.episodeKey) return;
       this.positionMs = Math.max(0, Math.floor(el.currentTime * 1000));
+      if (this.playing) this.hasUnsavedPlayback = true;
       const durationMs = this.resolveDurationMs();
       this.sleepController.onPosition(this.positionMs);
       this.updateMediaSessionPosition();
@@ -553,7 +565,7 @@ export class HtmlAudioEngine implements PlayerEngine {
   }
 
   private flushOnPageHide(): void {
-    if (!this.episodeKey || this.positionMs <= 0 || !this.fetchImpl) return;
+    if (!this.episodeKey || this.positionMs <= 0 || !this.fetchImpl || !this.hasUnsavedPlayback) return;
     const durationMs = this.resolveDurationMs();
     const payload = {
       episodeKey: this.episodeKey,

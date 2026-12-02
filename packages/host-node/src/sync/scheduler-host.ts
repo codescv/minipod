@@ -167,7 +167,7 @@ export class NodeSyncService {
       this.emit({ type: 'feeds-changed' });
     }
     if (!changed || changed.queue) {
-      this.emit({ type: 'queue-changed' });
+      this.emit({ type: 'queue-changed', fromSync: true });
     }
 
     const hintKeys = new Set<EpisodeKey>();
@@ -197,6 +197,18 @@ export class NodeSyncService {
     // A merge that advanced the synced 「全部标为已播」 watermark: cutoff-only progress-changed.
     if (changed?.timelineCutoffMs !== undefined) {
       this.emit({ type: 'progress-changed', episodeKey: '', timelineCutoffMs: changed.timelineCutoffMs });
+    }
+
+    // Another device switched / cleared the active episode: the UI loads it paused (never echoes back).
+    if (changed?.activeEpisode) {
+      this.emit({
+        type: 'active-episode-changed',
+        episodeKey: decisions.activeEpisode?.episodeKey ?? null,
+        fromSync: true,
+        ...(decisions.activeEpisodeDeviceName !== undefined
+          ? { deviceName: decisions.activeEpisodeDeviceName }
+          : {}),
+      });
     }
 
     if (decisions.feedsToRefresh.length > 0) {

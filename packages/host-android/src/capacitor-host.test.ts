@@ -2202,4 +2202,110 @@ describe('CapacitorPlatformHost', () => {
       await bundle.host.dispose();
     });
   });
+  describe('synced active episode + queue ensureAtHead', () => {
+    async function setup(name: string) {
+      const harness = createTestPluginHarness();
+      const bundle = await createCapacitorPlatformHost({
+        plugin: harness.plugin,
+        idbFactory: new IDBFactory(),
+        dbName: `host-active-episode-${name}-${Math.random().toString(36).slice(2)}`,
+        preferences: createMemoryPreferences(),
+      });
+      const feed = await bundle.host.feeds.subscribe('https://pod.example.com/rss.xml');
+      const ep1Key = deriveEpisodeKey(feed.feedKey, 'ep-1');
+      const ep2Key = deriveEpisodeKey(feed.feedKey, 'ep-2');
+      const events: HostEvent[] = [];
+      bundle.host.subscribe((ev) => events.push(ev));
+      const requestSpy = vi.spyOn(bundle.syncScheduler, 'request');
+      return { harness, bundle, feed, ep1Key, ep2Key, events, requestSpy };
+    }
+
+    it('queue.ensureAtHead inserts when absent, moves index >= 1 to the head, and is a silent no-op at index 0', async () => {
+      const { bundle, ep1Key, ep2Key, events, requestSpy } = await setup('ensure-head');
+      const keys = async () => (await bundle.host.queue.list()).map((r) => r.episode.episodeKey);
+
+      await bundle.host.queue.ensureAtHead(ep1Key);
+      expect(await keys()).toEqual([ep1Key]);
+      await bundle.host.queue.add(ep2Key);
+      expect(await keys()).toEqual([ep1Key, ep2Key]);
+
+      events.length = 0;
+      requestSpy.mockClear();
+      await bundle.host.queue.ensureAtHead(ep2Key);
+      expect(await keys()).toEqual([ep2Key, ep1Key]);
+      expect(events).toEqual([{ type: 'queue-changed' }]);
+      expect(requestSpy).toHaveBeenCalledWith('queue-changed');
+      // Moved entry keeps a sync stub and is dirty.
+      const snap = await bundle.syncStore.loadLocalDoc();
+      expect(snap.maps.queue.items[ep2Key]?.stub?.title).toBe('Episode Two');
+      expect(snap.dirty.queue.has(ep2Key)).toBe(true);
+
+      events.length = 0;
+      requestSpy.mockClear();
+      await bundle.syncStore.markClean((await bundle.syncStore.loadLocalDoc()).maps);
+      await bundle.host.queue.ensureAtHead(ep2Key);
+      expect(await keys()).toEqual([ep2Key, ep1Key]);
+      expect(events).toEqual([]);
+      expect(requestSpy).not.toHaveBeenCalled();
+      expect((await bundle.syncStore.loadLocalDoc()).dirty.queue.size).toBe(0);
+      await bundle.host.dispose();
+    });
+
+    it('progress.setActiveEpisode records the register, emits active-episode-changed + requests sync only when changed; getActiveEpisode resolves the row', async () => {
+      const { bundle, ep1Key, events, requestSpy } = await setup('set-active');
+      expect(await bundle.host.progress.getActiveEpisode()).toBeNull();
+
+      await bundle.host.progress.setActiveEpisode(ep1Key);
+      expect(events).toEqual([{ type: 'active-episode-changed', episodeKey: ep1Key }]);
+      expect(requestSpy).toHaveBeenCalledTimes(1);
+      expect(requestSpy).toHaveBeenCalledWith('progress-marked');
+      expect((await bundle.host.progress.getActiveEpisode())?.episode.episodeKey).toBe(ep1Key);
+      const snap = await bundle.syncStore.loadLocalDoc();
+      expect(snap.maps.activeEpisode?.episodeKey).toBe(ep1Key);
+      expect(snap.dirty.activeEpisode).toBe(true);
+
+      // Unchanged: no event, no sync request.
+      await bundle.host.progress.setActiveEpisode(ep1Key);
+      expect(events).toHaveLength(1);
+      expect(requestSpy).toHaveBeenCalledTimes(1);
+
+      await bundle.host.progress.setActiveEpisode(null);
+      expect(events.at(-1)).toEqual({ type: 'active-episode-changed', episodeKey: null });
+      expect(requestSpy).toHaveBeenCalledTimes(2);
+      expect(await bundle.host.progress.getActiveEpisode()).toBeNull();
+      await bundle.host.dispose();
+    });
+
+    it('remote sync decisions emit queue-changed + active-episode-changed with fromSync (and the remote device name)', async () => {
+      const { bundle, ep2Key, events } = await setup('remote-decisions');
+      await (
+        bundle.syncEngine as unknown as { onDecisions: (d: ApplyDecisions) => void | Promise<void> }
+      ).onDecisions({
+        resumeHints: [],
+        feedsToRefresh: [],
+        changed: { subscriptions: false, queue: true, progress: false, activeEpisode: true },
+        activeEpisode: { episodeKey: ep2Key, updatedAt: 1, deviceId: 'd_remote000000000000000000000001' },
+        activeEpisodeDeviceName: 'Desktop',
+      });
+      expect(events).toContainEqual({ type: 'queue-changed', fromSync: true });
+      expect(events).toContainEqual({
+        type: 'active-episode-changed',
+        episodeKey: ep2Key,
+        fromSync: true,
+        deviceName: 'Desktop',
+      });
+
+      events.length = 0;
+      await (
+        bundle.syncEngine as unknown as { onDecisions: (d: ApplyDecisions) => void | Promise<void> }
+      ).onDecisions({
+        resumeHints: [],
+        feedsToRefresh: [],
+        changed: { subscriptions: false, queue: false, progress: false, activeEpisode: true },
+        activeEpisode: { episodeKey: null, updatedAt: 2, deviceId: 'd_remote000000000000000000000001' },
+      });
+      expect(events).toEqual([{ type: 'active-episode-changed', episodeKey: null, fromSync: true }]);
+      await bundle.host.dispose();
+    });
+  });
 });

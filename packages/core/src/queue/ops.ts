@@ -430,8 +430,12 @@ export function queueAdd(
 }
 
 /**
- * Playing an episode from anywhere puts it at the **head** of the queue if it is
- * not already queued (DESIGN.md §4.5).
+ * Playing (or switching to) an episode from anywhere puts it at the **head** of the queue
+ * (DESIGN.md §4.5):
+ * - absent / tombstoned → inserted at index 0;
+ * - already active at index `>= 1` → moved to index 0 (keeps `addedAt`, re-stamps `pos` /
+ *   `updatedAt` / `deviceId`, refreshes `stub` preferring `item.stub ?? existing.stub`);
+ * - already active at index 0 → no-op (`[]`, zero dirty writes).
  */
 export function queueEnsureAtHead(
   entries: readonly QueueEntry[],
@@ -440,7 +444,10 @@ export function queueEnsureAtHead(
 ): readonly QueueEntry[] {
   const existing = findEntry(entries, item.episodeKey);
   if (existing && !existing.removed) {
-    return [];
+    const head = sortQueueEntries(entries)[0];
+    if (head?.episodeKey === item.episodeKey) {
+      return [];
+    }
   }
   return applyInsertionAtIndex(entries, item, 0, ctx);
 }

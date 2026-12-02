@@ -136,6 +136,7 @@ export const ROUTES = {
   queueList: route<void, readonly QueueRow[]>('GET', '/api/queue'),
   queueAdd: route<{ readonly episodeKey: EpisodeKey }, null>('POST', '/api/queue/add'),
   queuePlayNext: route<{ readonly episodeKey: EpisodeKey }, null>('POST', '/api/queue/play-next'),
+  queueEnsureAtHead: route<{ readonly episodeKey: EpisodeKey }, null>('POST', '/api/queue/ensure-at-head'),
   queueMove: route<
     { readonly episodeKey: EpisodeKey; readonly beforeKey: EpisodeKey | null },
     null
@@ -159,6 +160,14 @@ export const ROUTES = {
   progressTimelineCutoff: route<void, { readonly cutoffMs: EpochMs }>(
     'GET',
     '/api/progress/timeline-cutoff',
+  ),
+  progressActiveEpisodeGet: route<void, { readonly row: EpisodeRow | null }>(
+    'GET',
+    '/api/progress/active-episode',
+  ),
+  progressActiveEpisodeSet: route<{ readonly episodeKey: EpisodeKey | null }, null>(
+    'POST',
+    '/api/progress/active-episode',
   ),
 
   playbackSource: route<{ readonly episodeKey: EpisodeKey }, MediaSource>(

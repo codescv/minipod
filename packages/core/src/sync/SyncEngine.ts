@@ -23,6 +23,7 @@ import { mergeSyncDocuments } from './merge';
 import {
   computeEntityMapsHlcMax,
   entityMapsEqual,
+  normalizeActiveEpisode,
   normalizeProgressMap,
   parseSyncDocumentBytes,
   serializeSyncDocumentBytes,
@@ -63,7 +64,8 @@ function countDirty(snap: LocalSyncSnapshot): number {
     snap.dirty.subscriptions.size +
     snap.dirty.queue.size +
     snap.dirty.progress.size +
-    (snap.dirty.timelineCutoff ? 1 : 0)
+    (snap.dirty.timelineCutoff ? 1 : 0) +
+    (snap.dirty.activeEpisode ? 1 : 0)
   );
 }
 
@@ -109,7 +111,8 @@ function shouldNotifyDecisions(decisions: ApplyDecisions): boolean {
       decisions.changed?.subscriptions ||
         decisions.changed?.queue ||
         decisions.changed?.progress ||
-        decisions.changed?.timelineCutoffMs !== undefined,
+        decisions.changed?.timelineCutoffMs !== undefined ||
+        decisions.changed?.activeEpisode,
     )
   );
 }
@@ -148,6 +151,9 @@ function buildLocalSyncDocument(
     // Canonical slim `PLAYED` form regardless of how the store materialised rows (zero ping-pong).
     progress: normalizeProgressMap(snap.maps.progress),
     ...(timelineCutoffMs > 0 ? { timelineCutoffMs } : {}),
+    ...(snap.maps.activeEpisode !== undefined
+      ? { activeEpisode: normalizeActiveEpisode(snap.maps.activeEpisode) }
+      : {}),
   };
 }
 

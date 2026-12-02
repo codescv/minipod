@@ -6,12 +6,16 @@
  * Local folder feeds (`kind = 'LOCAL'`) never enter or leave the cloud sync document.
  */
 import {
+  activeEpisodeEqual,
+  buildQueueStub,
   fromSyncQueueEntry,
   generateDeviceId,
   HLC_MAX_FORWARD_SKEW_MS,
   HybridLogicalClock,
   isValidTimelineCutoff,
+  normalizeActiveEpisode,
   normalizeSyncProgress,
+  parseActiveEpisode,
   syncProgressEqual,
   toSyncQueueEntry,
   type ApplyDecisions,
@@ -24,6 +28,7 @@ import {
   type MiniPodErrorShape,
   type ProgressRestamp,
   type RestampBelowFloorOptions,
+  type SyncActiveEpisode,
   type SyncDevice,
   type SyncDocument,
   type SyncEntityMaps,
@@ -63,6 +68,13 @@ interface SyncStateRow {
   pending_lineage_reset?: number | null;
   timeline_cutoff_ms?: number | null;
   timeline_cutoff_dirty?: number | null;
+  active_episode_json?: string | null;
+  active_episode_dirty?: number | null;
+}
+
+/** Local-folder feeds/episodes never enter the cloud sync document. */
+function isLocalFeedKey(feedKey: string | undefined): boolean {
+  return feedKey !== undefined && feedKey.startsWith('l_');
 }
 
 export interface SqliteSyncStoreDeps {
@@ -193,7 +205,9 @@ export class SqliteSyncStore implements SyncStore {
         .prepare('SELECT MAX(updated_at) AS m FROM progress WHERE device_id = ?')
         .get(deviceId) as { m: number | null } | undefined
     )?.m ?? 0;
-    return Math.max(maxFeed, maxQueue, maxProg);
+    const active = this.readActiveEpisodeRow().value;
+    const maxActive = active && active.deviceId === deviceId ? active.updatedAt : 0;
+    return Math.max(maxFeed, maxQueue, maxProg, maxActive);
   }
 
   private ensureSyncStateRow(defaultName: string, restoreHlc: boolean = false): SyncStateRow {
@@ -377,7 +391,85 @@ export class SqliteSyncStore implements SyncStore {
         .get() as { c: number }
     ).c;
     const cutoffDirty = this.readTimelineCutoffRow().dirty ? 1 : 0;
-    return subCount + queueCount + progCount + cutoffDirty;
+    const activeDirty = this.readActiveEpisodeRow().dirty ? 1 : 0;
+    return subCount + queueCount + progCount + cutoffDirty + activeDirty;
+  }
+
+  private readActiveEpisodeRow(): { readonly value: SyncActiveEpisode | undefined; readonly dirty: boolean } {
+    const row = this.db
+      .prepare('SELECT active_episode_json AS j, active_episode_dirty AS d FROM sync_state WHERE id = 1')
+      .get() as { j: string | null; d: number | null } | undefined;
+    let value: SyncActiveEpisode | undefined;
+    if (row?.j) {
+      try {
+        value = parseActiveEpisode(JSON.parse(row.j) as unknown);
+      } catch {
+        value = undefined;
+      }
+    }
+    // Defensive: a local-folder register must never be offered to the sync document.
+    if (value && isLocalFeedKey(value.feedKey)) value = undefined;
+    return { value, dirty: value !== undefined && (row?.d ?? 0) !== 0 };
+  }
+
+  private writeActiveEpisodeRow(value: SyncActiveEpisode, dirty: boolean): void {
+    this.db
+      .prepare('UPDATE sync_state SET active_episode_json = ?, active_episode_dirty = ? WHERE id = 1')
+      .run(JSON.stringify(normalizeActiveEpisode(value)), dirty ? 1 : 0);
+  }
+
+  /** The locally known synced active-episode register (`undefined` when never set). */
+  getActiveEpisodeSync(): SyncActiveEpisode | undefined {
+    this.ensureSyncStateRow('MiniPod Desktop');
+    return this.readActiveEpisodeRow().value;
+  }
+
+  async getActiveEpisode(): Promise<SyncActiveEpisode | undefined> {
+    return this.getActiveEpisodeSync();
+  }
+
+  /**
+   * Records `episodeKey` (`null` = cleared) as this device's active episode: stamps HLC + deviceId,
+   * builds a `QueueStub` from the local feed/episode, and marks the register sync-dirty.
+   * Returns `false` (no write, no dirty bump) when the stored register already names `episodeKey`
+   * (absent counts as `null`), when the episode is unknown locally, or for local-folder (`l_…`)
+   * episodes, which are never synced (the register keeps its previous synced value).
+   */
+  async setActiveEpisode(episodeKey: EpisodeKey | null): Promise<boolean> {
+    let changed = false;
+    transaction(this.db, () => {
+      const state = this.getSyncStateSync();
+      const current = this.readActiveEpisodeRow().value;
+      if ((current?.episodeKey ?? null) === episodeKey) return;
+      if (episodeKey === null) {
+        this.writeActiveEpisodeRow(
+          { episodeKey: null, updatedAt: this.hlc.stamp(current?.updatedAt), deviceId: state.deviceId },
+          true,
+        );
+        changed = true;
+        return;
+      }
+      const epRaw = this.episodesRepo.getRawByKey(episodeKey);
+      if (!epRaw || isLocalFeedKey(epRaw.feed_key)) return;
+      const feedRow = this.feedsRepo.getRaw(epRaw.feed_key);
+      if (!feedRow || feedRow.kind === 'LOCAL') return;
+      const episode = this.episodesRepo.getByKey(episodeKey);
+      if (!episode) return;
+      // Same stub shape as `queue.add` (`buildQueueStub(episode, feed)`).
+      const stub = buildQueueStub(episode, this.feedsRepo.get(epRaw.feed_key));
+      this.writeActiveEpisodeRow(
+        {
+          episodeKey,
+          feedKey: epRaw.feed_key,
+          updatedAt: this.hlc.stamp(current?.updatedAt),
+          deviceId: state.deviceId,
+          stub,
+        },
+        true,
+      );
+      changed = true;
+    });
+    return changed;
   }
 
   private readTimelineCutoffRow(): { readonly cutoffMs: EpochMs; readonly dirty: boolean } {
@@ -472,6 +564,7 @@ export class SqliteSyncStore implements SyncStore {
     }
 
     const cutoff = this.readTimelineCutoffRow();
+    const active = this.readActiveEpisodeRow();
 
     return {
       maps: {
@@ -479,6 +572,7 @@ export class SqliteSyncStore implements SyncStore {
         queue: { floor: state.floors.queue, items: queueItems },
         progress: { floor: state.floors.progress, items: progItems },
         ...(cutoff.cutoffMs > 0 ? { timelineCutoffMs: cutoff.cutoffMs } : {}),
+        ...(active.value !== undefined ? { activeEpisode: active.value } : {}),
       },
       device: {
         name: state.deviceName,
@@ -490,6 +584,7 @@ export class SqliteSyncStore implements SyncStore {
         queue: dirtyQueue,
         progress: dirtyProg,
         ...(cutoff.dirty ? { timelineCutoff: true } : {}),
+        ...(active.dirty ? { activeEpisode: true } : {}),
       },
     };
   }
@@ -606,6 +701,8 @@ export class SqliteSyncStore implements SyncStore {
     const changedProgressKeys = new Set<EpisodeKey>();
     let hasConcurrentLocalEdits = false;
     let advancedTimelineCutoff: EpochMs | undefined;
+    let mergedActiveEpisode: SyncActiveEpisode | undefined;
+    let mergedActiveDeviceName: string | undefined;
 
     transaction(this.db, () => {
       const state = this.getSyncStateSync();
@@ -962,6 +1059,44 @@ export class SqliteSyncStore implements SyncStore {
         hasConcurrentLocalEdits = true;
       }
 
+      // 5. Active episode register (pure LWW). Never adopts a local-folder register.
+      const winActive = merged.activeEpisode;
+      const localActive = this.readActiveEpisodeRow();
+      if (
+        localActive.dirty &&
+        localActive.value !== undefined &&
+        localActive.value.updatedAt > (winActive?.updatedAt ?? 0)
+      ) {
+        // `setActiveEpisode` raced `provider.read()`: keep the newer local value dirty, re-merge in-cycle.
+        hasConcurrentLocalEdits = true;
+      } else if (
+        winActive !== undefined &&
+        !isLocalFeedKey(winActive.feedKey) &&
+        !activeEpisodeEqual(localActive.value, winActive)
+      ) {
+        if (winActive.episodeKey !== null && winActive.feedKey !== undefined) {
+          // Materialise the stub (same as queue entries) so a fresh device can render/stream it.
+          const feedStubRow = this.feedsRepo.ensureFeedStub(winActive.feedKey, {
+            kind: 'RSS',
+            url: winActive.stub?.feedUrl ?? `https://invalid.local/${winActive.feedKey}`,
+            title: winActive.stub?.feedTitle,
+            imageUrl: winActive.stub?.imageUrl,
+            nowHlc: winActive.updatedAt,
+          });
+          if (feedStubRow.kind !== 'LOCAL') {
+            this.episodesRepo.ensureStubEpisode(
+              feedStubRow.id,
+              winActive.feedKey,
+              winActive.episodeKey,
+              winActive.stub,
+            );
+          }
+        }
+        this.writeActiveEpisodeRow(winActive, false);
+        mergedActiveEpisode = normalizeActiveEpisode(winActive);
+        mergedActiveDeviceName = merged.devices[winActive.deviceId]?.name;
+      }
+
       // Raise floors monotonically and persist bounded local HLC
       const curState = this.ensureSyncStateRow('MiniPod Desktop');
       const maxAllowedHlc = Date.now() + HLC_MAX_FORWARD_SKEW_MS;
@@ -999,7 +1134,10 @@ export class SqliteSyncStore implements SyncStore {
         progress: progressChanged,
         progressEpisodeKeys: [...changedProgressKeys],
         ...(advancedTimelineCutoff !== undefined ? { timelineCutoffMs: advancedTimelineCutoff } : {}),
+        ...(mergedActiveEpisode !== undefined ? { activeEpisode: true } : {}),
       },
+      ...(mergedActiveEpisode !== undefined ? { activeEpisode: mergedActiveEpisode } : {}),
+      ...(mergedActiveDeviceName !== undefined ? { activeEpisodeDeviceName: mergedActiveDeviceName } : {}),
       hasConcurrentLocalEdits,
     };
   }
@@ -1035,6 +1173,13 @@ export class SqliteSyncStore implements SyncStore {
           'UPDATE sync_state SET timeline_cutoff_dirty = 0 WHERE id = 1 AND timeline_cutoff_dirty != 0 AND timeline_cutoff_ms <= ?',
         )
         .run(pushedCutoff);
+
+      // Clear the active-episode dirty flag only when the pushed register equals the stored one
+      // (a `setActiveEpisode` that landed during upload stays dirty for the next cycle).
+      const localActive = this.readActiveEpisodeRow();
+      if (localActive.dirty && activeEpisodeEqual(localActive.value, pushed.activeEpisode)) {
+        this.db.prepare('UPDATE sync_state SET active_episode_dirty = 0 WHERE id = 1').run();
+      }
     });
   }
 
@@ -1112,6 +1257,9 @@ export class SqliteSyncStore implements SyncStore {
         .run();
       this.db
         .prepare('UPDATE sync_state SET timeline_cutoff_dirty = 1 WHERE id = 1 AND timeline_cutoff_ms > 0')
+        .run();
+      this.db
+        .prepare('UPDATE sync_state SET active_episode_dirty = 1 WHERE id = 1 AND active_episode_json IS NOT NULL')
         .run();
     });
   }

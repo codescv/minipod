@@ -8,6 +8,7 @@ import {
   type HlcMs,
   type ProgressState,
   type QueueStub,
+  type SyncActiveEpisode,
   type SyncDevice,
   type SyncDocument,
   type SyncEntityMaps,
@@ -314,6 +315,72 @@ function parseTimelineCutoff(raw: unknown): number | undefined {
 }
 
 /**
+ * Canonical in-memory form of the `activeEpisode` register: drops `undefined` keys, and drops
+ * `feedKey` / `stub` when `episodeKey === null` (a cleared register carries no episode metadata).
+ * Pure and idempotent; every producer (parse, stores, merge) emits this form (zero ping-pong).
+ */
+export function normalizeActiveEpisode(a: SyncActiveEpisode): SyncActiveEpisode {
+  if (a.episodeKey === null) {
+    if (Object.keys(a).length === 3 && 'updatedAt' in a && 'deviceId' in a) return a;
+    return { episodeKey: null, updatedAt: a.updatedAt, deviceId: a.deviceId };
+  }
+  return {
+    episodeKey: a.episodeKey,
+    ...(a.feedKey !== undefined ? { feedKey: a.feedKey } : {}),
+    updatedAt: a.updatedAt,
+    deviceId: a.deviceId,
+    ...(a.stub !== undefined ? { stub: a.stub } : {}),
+  };
+}
+
+/** Canonical (key-order independent) equality of two optional `activeEpisode` registers. */
+export function activeEpisodeEqual(
+  a: SyncActiveEpisode | undefined | null,
+  b: SyncActiveEpisode | undefined | null,
+): boolean {
+  if (!a || !b) return !a && !b;
+  return (
+    JSON.stringify(canonicalizeValue(normalizeActiveEpisode(a))) ===
+    JSON.stringify(canonicalizeValue(normalizeActiveEpisode(b)))
+  );
+}
+
+/**
+ * Optional, lenient (forward-compatible) parse of `activeEpisode`: an invalid register is ignored
+ * (treated as absent) rather than failing the whole document; an invalid `stub` is dropped.
+ * Valid: `episodeKey` non-blank string or `null`, `updatedAt` safe non-negative integer,
+ * `deviceId` string, optional `feedKey` string, optional `stub` (only when `episodeKey !== null`).
+ */
+export function parseActiveEpisode(raw: unknown): SyncActiveEpisode | undefined {
+  if (!isRecord(raw)) return undefined;
+  const episodeKey = raw['episodeKey'];
+  if (!(episodeKey === null || (typeof episodeKey === 'string' && episodeKey.trim().length > 0))) return undefined;
+  const updatedAt = raw['updatedAt'];
+  if (typeof updatedAt !== 'number' || !Number.isSafeInteger(updatedAt) || updatedAt < 0) return undefined;
+  const deviceId = raw['deviceId'];
+  if (typeof deviceId !== 'string') return undefined;
+  if (episodeKey === null) {
+    return { episodeKey: null, updatedAt, deviceId };
+  }
+  const feedKey = typeof raw['feedKey'] === 'string' && raw['feedKey'].length > 0 ? raw['feedKey'] : undefined;
+  let stub: QueueStub | undefined;
+  if (raw['stub'] !== undefined && raw['stub'] !== null) {
+    try {
+      stub = parseQueueStub(raw['stub'], `activeEpisode`);
+    } catch {
+      stub = undefined;
+    }
+  }
+  return normalizeActiveEpisode({
+    episodeKey,
+    updatedAt,
+    deviceId,
+    ...(feedKey !== undefined ? { feedKey } : {}),
+    ...(stub !== undefined ? { stub } : {}),
+  });
+}
+
+/**
  * Validates and parses a `minipod-sync-v1.json` document from UTF-8 bytes or string.
  * Rejects malformed JSON or mismatched schema with `MiniPodError('sync-schema', ...)`.
  * If `schemaVersion > SYNC_SCHEMA_VERSION`, sets `details.newerSchemaVersion = true` so
@@ -351,6 +418,7 @@ export function parseSyncDocument(input: string | Uint8Array): SyncDocument {
   }
 
   const timelineCutoffMs = parseTimelineCutoff(raw['timelineCutoffMs']);
+  const activeEpisode = parseActiveEpisode(raw['activeEpisode']);
   return {
     schema: SYNC_SCHEMA_ID,
     schemaVersion: version,
@@ -363,6 +431,7 @@ export function parseSyncDocument(input: string | Uint8Array): SyncDocument {
     queue: parseQueueMap(raw['queue']),
     progress: parseProgressMap(raw['progress']),
     ...(timelineCutoffMs !== undefined ? { timelineCutoffMs } : {}),
+    ...(activeEpisode !== undefined ? { activeEpisode } : {}),
   };
 }
 
@@ -434,6 +503,9 @@ export function stringifySyncDocument(doc: SyncDocument): string {
       items: canonicalizeValue(progressItemsToWire(doc.progress.items)),
     },
     ...(timelineCutoffMs > 0 ? { timelineCutoffMs } : {}),
+    ...(doc.activeEpisode !== undefined
+      ? { activeEpisode: canonicalizeValue(normalizeActiveEpisode(doc.activeEpisode)) }
+      : {}),
   };
   // Compact (no indentation): deterministic key order comes from `canonicalizeValue`.
   return JSON.stringify(ordered);
@@ -501,11 +573,13 @@ export function computeEntityMapsHlcMax(maps: SyncEntityMaps): HlcMs {
     if (p.updatedAt > max) max = p.updatedAt;
     if (typeof p.playedAt === 'number' && p.playedAt > max) max = p.playedAt;
   }
+  if (maps.activeEpisode && maps.activeEpisode.updatedAt > max) max = maps.activeEpisode.updatedAt;
   return max;
 }
 
 /**
- * Deep structural equality over entity maps (`subscriptions`, `queue`, `progress`) ONLY,
+ * Deep structural equality over entity maps (`subscriptions`, `queue`, `progress`, plus the
+ * `timelineCutoffMs` / `activeEpisode` registers) ONLY,
  * ignoring `devices`, `rev`, `writtenAt`, `writtenBy`, and `hlcMax` (ARCHITECTURE.md §9.1).
  */
 export function entityMapsEqual(a: SyncEntityMaps, b: SyncEntityMaps): boolean {
@@ -513,7 +587,8 @@ export function entityMapsEqual(a: SyncEntityMaps, b: SyncEntityMaps): boolean {
     a.subscriptions.floor !== b.subscriptions.floor ||
     a.queue.floor !== b.queue.floor ||
     a.progress.floor !== b.progress.floor ||
-    (a.timelineCutoffMs ?? 0) !== (b.timelineCutoffMs ?? 0)
+    (a.timelineCutoffMs ?? 0) !== (b.timelineCutoffMs ?? 0) ||
+    !activeEpisodeEqual(a.activeEpisode, b.activeEpisode)
   ) {
     return false;
   }

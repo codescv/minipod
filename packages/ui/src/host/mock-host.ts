@@ -181,6 +181,8 @@ export class MockPlatformHost implements PlatformHost {
   private hlcCounter = 1_760_000_000_000;
   /** Synced monotone-max 「全部标为已播」 timeline watermark (`0` = never cleared). */
   private timelineCutoffMs = 0;
+  /** Synced cross-device active episode register (`null` = none / cleared). */
+  private activeEpisodeKey: EpisodeKey | null = null;
   private readonly nowFn: () => number;
 
   /** Recorded external URLs & saved files for assertions in UI tests. */
@@ -189,6 +191,10 @@ export class MockPlatformHost implements PlatformHost {
   readonly sentFeedbackEmails: FeedbackEmailRequest[] = [];
   readonly savedFiles: { readonly name: string; readonly text: string; readonly mime: string }[] = [];
   readonly progressSaves: ProgressSave[] = [];
+  /** Every effective (changed) local `progress.setActiveEpisode` call, for assertions in UI tests. */
+  readonly activeEpisodeSets: (EpisodeKey | null)[] = [];
+  /** Every `queue.ensureAtHead` call (incl. no-ops), for assertions in UI tests. */
+  readonly ensureAtHeadCalls: EpisodeKey[] = [];
 
   constructor(options?: MockHostOptions) {
     this.nowFn = options?.now ?? (() => Date.now());
@@ -207,7 +213,7 @@ export class MockPlatformHost implements PlatformHost {
     this.info = {
       platform,
       os: platform === 'android' ? 'Android 15' : 'Linux x86_64',
-      appVersion: options?.appVersion ?? '0.1.38',
+      appVersion: options?.appVersion ?? '0.1.39',
       capabilities,
       deviceId: 'd_0123456789abcdef0123456789abcdef',
       deviceName,
@@ -276,6 +282,29 @@ export class MockPlatformHost implements PlatformHost {
       episodeKey,
       fromSync: { deviceName, positionMs, state },
     });
+  }
+
+  /**
+   * Test & dev helper: simulate a sync merge in which another device switched (or cleared) the
+   * active episode. Emits `active-episode-changed` with `fromSync: true` (never recorded in
+   * `activeEpisodeSets`: remote adoption must not echo back).
+   */
+  simulateRemoteActiveEpisode(episodeKey: EpisodeKey | null, deviceName = 'Remote Device'): void {
+    this.activeEpisodeKey = episodeKey;
+    this.emit({ type: 'active-episode-changed', episodeKey, fromSync: true, deviceName });
+  }
+
+  /** Test & dev helper: simulate a sync merge that removed `episodeKeys` from the queue remotely. */
+  simulateRemoteQueueRemove(...episodeKeys: EpisodeKey[]): void {
+    const drop = new Set(episodeKeys);
+    this.queueOrder = this.queueOrder.filter((q) => !drop.has(q.episodeKey));
+    this.reindexQueuePositions();
+    this.emit({ type: 'queue-changed', fromSync: true });
+  }
+
+  /** Current synced active episode register (test assertions). */
+  getActiveEpisodeKey(): EpisodeKey | null {
+    return this.activeEpisodeKey;
   }
 
   getStoredSecret(): SyncProviderSecret | undefined {
@@ -1263,6 +1292,15 @@ export class MockPlatformHost implements PlatformHost {
       this.emit({ type: 'queue-changed' });
     },
 
+    ensureAtHead: async (episodeKey) => {
+      this.ensureAtHeadCalls.push(episodeKey);
+      // Parity with `queueEnsureAtHead`: no-op (no write, no event) when already at index 0.
+      if (this.queueOrder[0]?.episodeKey === episodeKey) return;
+      this.enqueueInternal(episodeKey, true);
+      this.bumpDirty();
+      this.emit({ type: 'queue-changed' });
+    },
+
     move: async (episodeKey, beforeKey) => {
       const idx = this.queueOrder.findIndex((q) => q.episodeKey === episodeKey);
       if (idx < 0) return;
@@ -1364,6 +1402,28 @@ export class MockPlatformHost implements PlatformHost {
     },
 
     getTimelineCutoff: async () => this.timelineCutoffMs,
+
+    getActiveEpisode: async () => {
+      if (this.activeEpisodeKey === null) return null;
+      try {
+        return await this.episodes.get(this.activeEpisodeKey);
+      } catch {
+        return null;
+      }
+    },
+
+    setActiveEpisode: async (episodeKey) => {
+      if (episodeKey === this.activeEpisodeKey) return;
+      if (episodeKey !== null) {
+        const ep = this.episodesMap.get(episodeKey);
+        // Parity with real hosts: unknown and local-folder (`l_…`) episodes never enter the synced register.
+        if (!ep || ep.feedKey.startsWith('l_')) return;
+      }
+      this.activeEpisodeKey = episodeKey;
+      this.activeEpisodeSets.push(episodeKey);
+      this.bumpDirty();
+      this.emit({ type: 'active-episode-changed', episodeKey });
+    },
   };
 
   readonly playback: PlatformHost['playback'] = {
@@ -1596,6 +1656,8 @@ export class MockPlayerEngine implements PlayerEngine {
   private tickInterval: ReturnType<typeof setInterval> | null = null;
 
   loadedItem: PlayerLoadItem | null = null;
+  /** Every `load()` / `play()` / `stop()` call, in order (assertions: paused loads never `play()`). */
+  readonly calls: ('load' | 'play' | 'stop')[] = [];
   queuedItems: readonly QueueItemSource[] = [];
   volumeFactor = 1;
   attachedVideoElement: HTMLElement | null = null;
@@ -1640,6 +1702,7 @@ export class MockPlayerEngine implements PlayerEngine {
   }
 
   async load(item: PlayerLoadItem): Promise<void> {
+    this.calls.push('load');
     this.loadedItem = item;
     this.snapshot = {
       episodeKey: item.episodeKey,
@@ -1653,6 +1716,7 @@ export class MockPlayerEngine implements PlayerEngine {
   }
 
   async play(): Promise<void> {
+    this.calls.push('play');
     if (!this.snapshot.episodeKey) return;
     this.snapshot = { ...this.snapshot, playing: true };
     this.emit({ type: 'state', snapshot: this.snapshot });
@@ -1665,6 +1729,8 @@ export class MockPlayerEngine implements PlayerEngine {
   }
 
   stop(): void {
+    this.calls.push('stop');
+    this.loadedItem = null;
     this.snapshot = {
       playing: false,
       buffering: false,

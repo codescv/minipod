@@ -313,6 +313,17 @@ export function createApiRoutes(host: PlatformHost, mediaProxy: MediaProxy): Hon
     }),
   );
 
+  api.post('/queue/ensure-at-head', (c) =>
+    handleApi(c, async () => {
+      const body = await readJsonBody<{ episodeKey?: unknown }>(c);
+      if (typeof body.episodeKey !== 'string' || body.episodeKey.trim().length === 0) {
+        throw new MiniPodError('invalid-argument', 'Missing "episodeKey"');
+      }
+      await host.queue.ensureAtHead(body.episodeKey);
+      return null;
+    }),
+  );
+
   api.post('/queue/move', (c) =>
     handleApi(c, async () => {
       const body = await readJsonBody<{ episodeKey?: string; beforeKey?: string | null }>(c);
@@ -374,6 +385,23 @@ export function createApiRoutes(host: PlatformHost, mediaProxy: MediaProxy): Hon
   // Registered before `/progress/:episodeKey` so the literal path wins.
   api.get('/progress/timeline-cutoff', (c) =>
     handleApi(c, async () => ({ cutoffMs: await host.progress.getTimelineCutoff() })),
+  );
+
+  // Registered before `/progress/:episodeKey` so the literal path wins.
+  api.get('/progress/active-episode', (c) =>
+    handleApi(c, async () => ({ row: await host.progress.getActiveEpisode() })),
+  );
+
+  api.post('/progress/active-episode', (c) =>
+    handleApi(c, async () => {
+      const body = await readJsonBody<{ episodeKey?: unknown }>(c);
+      const key = body.episodeKey;
+      if (!(key === null || (typeof key === 'string' && key.trim().length > 0))) {
+        throw new MiniPodError('invalid-argument', 'Invalid active-episode payload');
+      }
+      await host.progress.setActiveEpisode(key);
+      return null;
+    }),
   );
 
   api.get('/progress/:episodeKey', (c) =>

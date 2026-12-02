@@ -801,7 +801,11 @@ public class PlaybackService extends MediaSessionService {
     public JSObject loadTrack(TrackSpec spec) {
         MAIN_HANDLER.removeCallbacks(tickRunnable);
 
-        if (activeEpisodeKey != null && !activeEpisodeKey.equals(spec.episodeKey)) {
+        if (activeEpisodeKey != null
+            && !activeEpisodeKey.equals(spec.episodeKey)
+            && player != null
+            && PlaybackCheckpointPolicy.shouldCheckpointBeforeSwitch(
+                player.getPlayWhenReady(), player.isPlaying())) {
             writeCurrentCheckpoint();
         }
 
@@ -957,7 +961,11 @@ public class PlaybackService extends MediaSessionService {
     public void stopPlayback() {
         MAIN_HANDLER.removeCallbacks(tickRunnable);
         MAIN_HANDLER.removeCallbacks(sleepTimerRunnable);
-        writeCurrentCheckpoint();
+        if (player != null
+            && PlaybackCheckpointPolicy.shouldCheckpointBeforeSwitch(
+                player.getPlayWhenReady(), player.isPlaying())) {
+            writeCurrentCheckpoint();
+        }
         acquireFlushWakeLock();
         sleepMode = "off";
         player.setVolume(1.0f);

@@ -23,6 +23,7 @@ import {
   type MiniPodErrorShape,
   type ProgressState,
   type QueueStub,
+  type SyncActiveEpisode,
   type SyncDevice,
   type SyncProviderSecret,
 } from '@minipod/core';
@@ -141,6 +142,10 @@ export interface IdbSyncStateRecord {
   readonly timelineCutoffMs?: EpochMs;
   /** `1` while the local watermark advanced since the last successful upload. */
   readonly timelineCutoffDirty?: 0 | 1;
+  /** Synced cross-device active-episode LWW register (never a local-folder `l_…` episode). */
+  readonly activeEpisode?: SyncActiveEpisode;
+  /** `1` while the local active-episode register changed since the last successful upload. */
+  readonly activeEpisodeDirty?: 0 | 1;
 }
 
 export interface IdbSettingsRecord {

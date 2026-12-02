@@ -25,6 +25,7 @@ import {
   queueClear,
   queueMove,
   queuePlayNext,
+  queueEnsureAtHead,
   queueRemove,
   stampMarkPlayed,
   stampProgressSave,
@@ -83,7 +84,7 @@ import { SettingsStore } from '../settings/store';
 import { NodeSyncService } from '../sync/scheduler-host';
 import { applyNodeUpdate, checkNodeUpdate } from '../updater/self-updater';
 
-export const MINIPOD_VERSION = '0.1.38';
+export const MINIPOD_VERSION = '0.1.39';
 
 const DESKTOP_CAPABILITIES: HostCapabilities = {
   nativeAudio: false,
@@ -829,6 +830,31 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
         }
       },
 
+      async ensureAtHead(episodeKey: EpisodeKey): Promise<void> {
+        const epRow = episodesRepo.getRow(episodeKey);
+        const feed = feedsRepo.get(epRow.episode.feedKey);
+        const st = syncStore.getSyncStateSync();
+        const isLocal = feed.kind === 'LOCAL';
+        const stub = isLocal ? undefined : buildQueueStub(epRow.episode, feed);
+        const mutated = queueEnsureAtHead(
+          queueRepo.listAllEntries(),
+          {
+            episodeKey,
+            feedKey: feed.feedKey,
+            ...(stub ? { stub } : {}),
+          },
+          { hlc, deviceId: st.deviceId },
+        );
+        if (mutated.length > 0) {
+          const nonLocal = mutated.filter((m) => !m.feedKey.startsWith('l_'));
+          const localOnly = mutated.filter((m) => m.feedKey.startsWith('l_'));
+          if (nonLocal.length > 0) queueRepo.upsertEntries(nonLocal, true);
+          if (localOnly.length > 0) queueRepo.upsertEntries(localOnly, false);
+          emit({ type: 'queue-changed' });
+          if (nonLocal.length > 0) syncService.request('queue-changed');
+        }
+      },
+
       async move(episodeKey: EpisodeKey, beforeKey: EpisodeKey | null): Promise<void> {
         const st = syncStore.getSyncStateSync();
         const mutated = queueMove(queueRepo.listAllEntries(), episodeKey, beforeKey, {
@@ -1042,6 +1068,23 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
 
       async getTimelineCutoff(): Promise<number> {
         return syncStore.getTimelineCutoff();
+      },
+
+      async getActiveEpisode(): Promise<EpisodeRow | null> {
+        const key = syncStore.getActiveEpisodeSync()?.episodeKey ?? null;
+        if (key === null) return null;
+        try {
+          return episodesRepo.getRow(key);
+        } catch {
+          return null;
+        }
+      },
+
+      async setActiveEpisode(episodeKey: EpisodeKey | null): Promise<void> {
+        const changed = await syncStore.setActiveEpisode(episodeKey);
+        if (!changed) return;
+        emit({ type: 'active-episode-changed', episodeKey });
+        syncService.request('progress-marked');
       },
     },
 

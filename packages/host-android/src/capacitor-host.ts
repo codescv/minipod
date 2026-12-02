@@ -35,6 +35,7 @@ import {
   queueAdd,
   queueAutoRemoveOnFinish,
   queueClear,
+  queueEnsureAtHead,
   queueMove,
   queuePlayNext,
   queueRemove,
@@ -105,7 +106,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.38';
+export const CAPACITOR_HOST_VERSION = '0.1.39';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -836,8 +837,18 @@ export async function createCapacitorPlatformHost(
         emit({ type: 'feeds-changed' });
       }
       if (!changed || changed.queue) {
-        emit({ type: 'queue-changed' });
+        emit({ type: 'queue-changed', fromSync: true });
         void pushNativeQueueFn?.();
+      }
+      // Another device switched / cleared the synced active episode.
+      if (changed?.activeEpisode) {
+        const deviceName = decisions.activeEpisodeDeviceName;
+        emit({
+          type: 'active-episode-changed',
+          episodeKey: decisions.activeEpisode?.episodeKey ?? null,
+          fromSync: true,
+          ...(deviceName !== undefined ? { deviceName } : {}),
+        });
       }
       const hintKeys = new Set<EpisodeKey>();
       for (const hint of decisions.resumeHints) {
@@ -2267,6 +2278,32 @@ export async function createCapacitorPlatformHost(
         }
       },
 
+      async ensureAtHead(episodeKey: EpisodeKey): Promise<void> {
+        const epRow = await syncStore.getEpisodeRow(episodeKey);
+        const feed = await syncStore.getFeed(epRow.episode.feedKey);
+        const st = await syncStore.getSyncState();
+        const isLocal = feed.kind === 'LOCAL';
+        const stub = isLocal ? undefined : buildQueueStub(epRow.episode, feed);
+        const mutated = await syncStore.mutateQueueAtomic((entries) =>
+          queueEnsureAtHead(
+            entries,
+            {
+              episodeKey,
+              feedKey: feed.feedKey,
+              ...(stub !== undefined ? { stub } : {}),
+            },
+            { hlc, deviceId: st.deviceId },
+          ),
+        );
+        if (mutated.length > 0) {
+          emit({ type: 'queue-changed' });
+          await syncNativeQueue();
+          if (mutated.some((m) => !m.feedKey.startsWith('l_'))) {
+            syncScheduler.request('queue-changed');
+          }
+        }
+      },
+
       async move(episodeKey: EpisodeKey, beforeKey: EpisodeKey | null): Promise<void> {
         const st = await syncStore.getSyncState();
         const mutated = await syncStore.mutateQueueAtomic((entries) =>
@@ -2425,6 +2462,24 @@ export async function createCapacitorPlatformHost(
 
       async getTimelineCutoff(): Promise<number> {
         return syncStore.getTimelineCutoff();
+      },
+
+      async getActiveEpisode(): Promise<EpisodeRow | null> {
+        const active = await syncStore.getActiveEpisode();
+        if (!active || active.episodeKey === null) return null;
+        try {
+          return await syncStore.getEpisodeRow(active.episodeKey);
+        } catch (err) {
+          if (err instanceof MiniPodError && err.code === 'not-found') return null;
+          throw err;
+        }
+      },
+
+      async setActiveEpisode(episodeKey: EpisodeKey | null): Promise<void> {
+        const changed = await syncStore.setActiveEpisode(episodeKey);
+        if (!changed) return;
+        emit({ type: 'active-episode-changed', episodeKey });
+        syncScheduler.request('progress-marked');
       },
     },
 

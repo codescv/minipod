@@ -299,6 +299,12 @@ export function createRestPlatformHost(options?: CreateRestPlatformHostOptions):
         });
       },
 
+      async ensureAtHead(episodeKey: EpisodeKey): Promise<void> {
+        await client.request(ROUTES.queueEnsureAtHead.method, ROUTES.queueEnsureAtHead.path, {
+          body: { episodeKey },
+        });
+      },
+
       async move(episodeKey: EpisodeKey, beforeKey: EpisodeKey | null): Promise<void> {
         await client.request(ROUTES.queueMove.method, ROUTES.queueMove.path, {
           body: { episodeKey, beforeKey },
@@ -351,6 +357,20 @@ export function createRestPlatformHost(options?: CreateRestPlatformHostOptions):
           ROUTES.progressTimelineCutoff.path,
         );
         return typeof res.cutoffMs === 'number' ? res.cutoffMs : 0;
+      },
+
+      async getActiveEpisode(): Promise<EpisodeRow | null> {
+        const res = await client.request<{ readonly row: EpisodeRow | null }>(
+          ROUTES.progressActiveEpisodeGet.method,
+          ROUTES.progressActiveEpisodeGet.path,
+        );
+        return res.row ?? null;
+      },
+
+      async setActiveEpisode(episodeKey: EpisodeKey | null): Promise<void> {
+        await client.request(ROUTES.progressActiveEpisodeSet.method, ROUTES.progressActiveEpisodeSet.path, {
+          body: { episodeKey },
+        });
       },
     },
 

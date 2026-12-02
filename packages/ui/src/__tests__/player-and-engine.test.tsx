@@ -312,6 +312,15 @@ describe('Player Controls, Chapters, Sleep Timer, Cross-Device Resume Undo & Htm
       metadata: { title: 'Test Ep', durationMs: 600_000 },
     });
 
+    // A paused load (cold start / synced active episode) with zero interaction never flushes:
+    // the saved position must not be re-stamped over newer remote progress on tab close.
+    window.dispatchEvent(new Event('pagehide'));
+    expect(fetchSpy).not.toHaveBeenCalled();
+    // `preload="metadata"` paused loads stop reporting "buffering" once metadata arrived.
+    document.querySelectorAll('audio').forEach((el) => el.dispatchEvent(new Event('loadedmetadata')));
+    expect(htmlEngine.getSnapshot().buffering).toBe(false);
+
+    htmlEngine.seekTo(125_000);
     window.dispatchEvent(new Event('pagehide'));
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
