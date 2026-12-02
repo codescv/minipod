@@ -557,10 +557,17 @@ export interface SyncDocument {
   readonly subscriptions: SyncMap<SyncSubscription>;
   readonly queue: SyncMap<SyncQueueEntry>;
   readonly progress: SyncMap<SyncProgress>;
+  /**
+   * Monotone-max watermark for 「全部标为已播」 (clear the Latest Episodes timeline): timeline items
+   * with `pubDate <= timelineCutoffMs` are hidden on every device. Wall-clock epoch (NOT an HLC),
+   * merged with `Math.max`, optional on parse and omitted on serialize when `0` / undefined
+   * (keeps `schemaVersion: 1`).
+   */
+  readonly timelineCutoffMs?: EpochMs;
 }
 
 /** Only the entity maps — what the upload decision compares (ARCHITECTURE.md §9.1). */
-export type SyncEntityMaps = Pick<SyncDocument, 'subscriptions' | 'queue' | 'progress'>;
+export type SyncEntityMaps = Pick<SyncDocument, 'subscriptions' | 'queue' | 'progress' | 'timelineCutoffMs'>;
 
 // ---------------------------------------------------------------------------
 // §I. Sync providers, store, engine (ARCHITECTURE.md §7.6, §8, §9)
@@ -686,7 +693,13 @@ export interface SyncState {
 export interface LocalSyncSnapshot {
   readonly maps: SyncEntityMaps;
   readonly device: SyncDevice;
-  readonly dirty: { readonly subscriptions: ReadonlySet<FeedKey>; readonly queue: ReadonlySet<EpisodeKey>; readonly progress: ReadonlySet<EpisodeKey> };
+  readonly dirty: {
+    readonly subscriptions: ReadonlySet<FeedKey>;
+    readonly queue: ReadonlySet<EpisodeKey>;
+    readonly progress: ReadonlySet<EpisodeKey>;
+    /** `true` when the local `timelineCutoffMs` advanced since the last successful upload. */
+    readonly timelineCutoff?: boolean;
+  };
 }
 
 /** Side effects the engine wants the host to perform after applying a merge (UI-visible). */
@@ -700,6 +713,8 @@ export interface ApplyDecisions {
     readonly queue: boolean;
     readonly progress: boolean;
     readonly progressEpisodeKeys?: readonly EpisodeKey[];
+    /** Set (to the new local value) when the merge advanced the local timeline cutoff watermark. */
+    readonly timelineCutoffMs?: EpochMs;
   };
   /** True when `applyMerged` detected concurrent local dirty writes newer than `merged`. */
   readonly hasConcurrentLocalEdits?: boolean;
@@ -737,6 +752,19 @@ export interface SyncStore {
   markClean(pushed: SyncEntityMaps): Promise<void>;
   /** Purge local tombstones/evicted rows the writer GC'd. */
   purgeBelowFloors(floors: SyncState['floors']): Promise<void>;
+  /**
+   * Persist writer-side GC `updatedAt` bumps of retained non-`PLAYED` progress entries
+   * (`fromUpdatedAt -> toUpdatedAt`) after a successful upload, so later 304 + dirty uploads never
+   * re-emit the stale pre-bump `updatedAt <= progress.floor`. Rows whose `updatedAt` no longer equals
+   * `fromUpdatedAt` (concurrent local edit) MUST be left untouched. Dirty flags are not changed.
+   */
+  applyProgressRestamps?(restamps: readonly ProgressRestamp[]): Promise<void>;
+}
+
+export interface ProgressRestamp {
+  readonly episodeKey: EpisodeKey;
+  readonly fromUpdatedAt: HlcMs;
+  readonly toUpdatedAt: HlcMs;
 }
 
 /** Timers & network facts the scheduler needs; injected by hosts (ARCHITECTURE.md §9.2). */
@@ -873,6 +901,15 @@ export interface ProgressApi {
   /** Fire-and-forget for the UI; the host persists immediately and stamps HLC/deviceId. */
   save(save: ProgressSave): Promise<void>;
   markPlayed(episodeKey: EpisodeKey, played: boolean): Promise<void>;
+  /**
+   * 「全部标为已播」: advances the synced monotone timeline watermark to `max(current, cutoffMs)`
+   * WITHOUT creating any per-episode progress records. Timeline items with `pubDate <= cutoff` are hidden.
+   * When the watermark advances, hosts mark sync dirty, trigger sync (`progress-marked`) and emit
+   * `{ type: 'progress-changed', episodeKey: '', timelineCutoffMs }`.
+   */
+  clearTimeline(cutoffMs: EpochMs): Promise<void>;
+  /** Current synced timeline watermark (`0` when never cleared). */
+  getTimelineCutoff(): Promise<EpochMs>;
 }
 
 export interface PlaybackApi {
@@ -983,7 +1020,8 @@ export type HostEvent =
   | { readonly type: 'feed-refreshed'; readonly feedKey: FeedKey; readonly error?: MiniPodErrorShape }
   | { readonly type: 'episodes-changed'; readonly feedKey: FeedKey }
   | { readonly type: 'queue-changed' }
-  | { readonly type: 'progress-changed'; readonly episodeKey: EpisodeKey; readonly fromSync?: { readonly deviceName: string; readonly positionMs: number; readonly state: ProgressState } }
+  /** `episodeKey === ''` with `timelineCutoffMs` set means only the synced timeline watermark changed. */
+  | { readonly type: 'progress-changed'; readonly episodeKey: EpisodeKey; readonly fromSync?: { readonly deviceName: string; readonly positionMs: number; readonly state: ProgressState }; readonly timelineCutoffMs?: EpochMs }
   | { readonly type: 'download-updated'; readonly episodeKey: EpisodeKey; readonly state: DownloadState; readonly progress?: number; readonly error?: MiniPodErrorShape }
   | { readonly type: 'sync-status'; readonly status: SyncStatus }
   | { readonly type: 'settings-changed'; readonly settings: AppSettings }
@@ -1027,7 +1065,7 @@ export const SYNC_PULL_THROTTLE_MS = 20_000;
 export const HLC_MAX_FORWARD_SKEW_MS = 5 * 60_000;
 export const TOMBSTONE_TTL_SUBSCRIPTIONS_MS = 180 * 24 * 60 * 60_000;
 export const TOMBSTONE_TTL_QUEUE_MS = 30 * 24 * 60 * 60_000;
-export const PROGRESS_MAX_ENTRIES = 50_000;
+export const PROGRESS_MAX_ENTRIES = 5_000;
 export const QUEUE_MAX_ENTRIES = 1_000;
 export const SUBSCRIPTIONS_MAX_ENTRIES = 5_000;
 export const GIST_GZIP_THRESHOLD_BYTES = 800 * 1024;

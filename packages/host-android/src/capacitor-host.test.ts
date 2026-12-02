@@ -4,7 +4,9 @@ import {
   decodeBase64,
   encodeBase64,
   episodeKey as deriveEpisodeKey,
+  type ApplyDecisions,
   type HostEvent,
+  parseSyncDocumentBytes,
 } from '@minipod/core';
 import { createCapacitorPlatformHost, extractActionSendInput } from './capacitor-host';
 import { createMemoryPreferences } from './storage/idb';
@@ -393,8 +395,9 @@ describe('CapacitorPlatformHost', () => {
       speed: 1,
     });
 
-    // Wait briefly for async flush chain
-    await new Promise((r) => setTimeout(r, 40));
+    // Wait for the async flush chain (the sync upload now gzips off-thread, so a fixed 40 ms sleep
+    // is too tight under parallel test load).
+    await vi.waitFor(() => expect(harness.callOrder).toContain('media.ackFlush'), { timeout: 3_000 });
 
     expect(harness.callOrder).toEqual([
       'media.readJournal',
@@ -403,9 +406,7 @@ describe('CapacitorPlatformHost', () => {
       'media.ackFlush',
     ]);
 
-    const syncedJson = JSON.parse(
-      new TextDecoder().decode(harness.safFiles.get(syncUri)!.bytes),
-    ) as { progress: { items: Record<string, { positionMs: number }> } };
+    const syncedJson = (await parseSyncDocumentBytes(harness.safFiles.get(syncUri)!.bytes)) as unknown as { progress: { items: Record<string, { positionMs: number }> } };
     expect(syncedJson.progress.items[ep2Key]?.positionMs).toBe(63_000);
 
     await second.host.dispose();
@@ -767,7 +768,7 @@ describe('CapacitorPlatformHost', () => {
 
     const syncedEntry = harness.safFiles.get(driveSafUri);
     expect(syncedEntry).toBeDefined();
-    const syncedDoc = JSON.parse(new TextDecoder().decode(syncedEntry!.bytes)) as {
+    const syncedDoc = (await parseSyncDocumentBytes(syncedEntry!.bytes)) as unknown as {
       schemaVersion: number;
       subscriptions: { items: Record<string, { url: string }> };
     };
@@ -893,7 +894,7 @@ describe('CapacitorPlatformHost', () => {
     expect(cloudBytes).toBeDefined();
     expect(cloudBytes!.byteLength).toBeGreaterThan(0);
 
-    const exportedDoc = JSON.parse(new TextDecoder().decode(cloudBytes!)) as {
+    const exportedDoc = (await parseSyncDocumentBytes(cloudBytes!)) as unknown as {
       schemaVersion: number;
       rev: number;
       subscriptions: { items: Record<string, { url: string; deleted: boolean }> };
@@ -2148,6 +2149,56 @@ describe('CapacitorPlatformHost', () => {
       await bundle.host.settings.update({ uiLanguage: 'zh-CN' });
       expect(setUiLanguage).toHaveBeenLastCalledWith({ language: 'zh-CN' });
 
+      await bundle.host.dispose();
+    });
+  });
+
+  describe('synced 「全部标为已播」 timeline watermark', () => {
+    it('clearTimeline advances a monotone cutoff (sync-dirty + progress-marked, no progress records) and merge-advanced cutoffs emit progress-changed', async () => {
+      const harness = createTestPluginHarness();
+      const bundle = await createCapacitorPlatformHost({
+        plugin: harness.plugin,
+        idbFactory: new IDBFactory(),
+        dbName: `host-timeline-cutoff-${Math.random().toString(36).slice(2)}`,
+        preferences: createMemoryPreferences(),
+      });
+      const events: HostEvent[] = [];
+      bundle.host.subscribe((ev) => events.push(ev));
+      const requestSpy = vi.spyOn(bundle.syncScheduler, 'request');
+
+      expect(await bundle.host.progress.getTimelineCutoff()).toBe(0);
+
+      const cutoff = 1_800_000_000_000;
+      await bundle.host.progress.clearTimeline(cutoff);
+      expect(await bundle.host.progress.getTimelineCutoff()).toBe(cutoff);
+      expect(requestSpy).toHaveBeenCalledTimes(1);
+      expect(requestSpy).toHaveBeenCalledWith('progress-marked');
+      const snap = await bundle.syncStore.loadLocalDoc();
+      expect(snap.maps.timelineCutoffMs).toBe(cutoff);
+      expect(snap.dirty.timelineCutoff).toBe(true);
+      expect(Object.keys(snap.maps.progress.items)).toHaveLength(0);
+
+      // Lower / equal values never regress and never re-trigger sync or events.
+      await bundle.host.progress.clearTimeline(cutoff - 1);
+      await bundle.host.progress.clearTimeline(cutoff);
+      expect(await bundle.host.progress.getTimelineCutoff()).toBe(cutoff);
+      expect(requestSpy).toHaveBeenCalledTimes(1);
+
+      // A sync merge that advanced the cutoff emits the cutoff-only progress-changed.
+      await (
+        bundle.syncEngine as unknown as { onDecisions: (d: ApplyDecisions) => void | Promise<void> }
+      ).onDecisions({
+        resumeHints: [],
+        feedsToRefresh: [],
+        changed: { subscriptions: false, queue: false, progress: false, timelineCutoffMs: cutoff + 5 },
+      });
+
+      expect(
+        events.filter((e) => e.type === 'progress-changed' && e.timelineCutoffMs !== undefined),
+      ).toEqual([
+        { type: 'progress-changed', episodeKey: '', timelineCutoffMs: cutoff },
+        { type: 'progress-changed', episodeKey: '', timelineCutoffMs: cutoff + 5 },
+      ]);
       await bundle.host.dispose();
     });
   });

@@ -10,7 +10,7 @@ import {
   type SyncQueueEntry,
   type SyncSubscription,
 } from '../types';
-import { canonicalizeValue, computeEntityMapsHlcMax } from './schema';
+import { canonicalizeValue, computeEntityMapsHlcMax, isValidTimelineCutoff } from './schema';
 
 const PROGRESS_STATE_RANK: Readonly<Record<ProgressState, number>> = {
   NEW: 0,
@@ -176,6 +176,13 @@ export function mergeSyncDocuments(a: SyncDocument, b: SyncDocument): SyncDocume
   const queue = mergeMap(a.queue, b.queue, pickQueueEntry);
   const progress = mergeMap(a.progress, b.progress, pickProgress);
 
+  // Monotone-max watermark (join-semilattice: commutative, associative, idempotent).
+  // Invalid values (NaN, negative, > MAX_SAFE_INTEGER) are treated as absent on both sides.
+  const timelineCutoffMs = Math.max(
+    isValidTimelineCutoff(a.timelineCutoffMs) ? Math.trunc(a.timelineCutoffMs) : 0,
+    isValidTimelineCutoff(b.timelineCutoffMs) ? Math.trunc(b.timelineCutoffMs) : 0,
+  );
+
   const entityHlcMax = computeEntityMapsHlcMax({ subscriptions, queue, progress });
   const hlcMax = Math.max(a.hlcMax, b.hlcMax, entityHlcMax);
 
@@ -207,5 +214,6 @@ export function mergeSyncDocuments(a: SyncDocument, b: SyncDocument): SyncDocume
     subscriptions,
     queue,
     progress,
+    ...(timelineCutoffMs > 0 ? { timelineCutoffMs } : {}),
   };
 }

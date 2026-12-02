@@ -10,14 +10,19 @@ import {
   generateDeviceId,
   HLC_MAX_FORWARD_SKEW_MS,
   HybridLogicalClock,
+  isValidTimelineCutoff,
+  normalizeSyncProgress,
+  syncProgressEqual,
   toSyncQueueEntry,
   type ApplyDecisions,
   type DeviceId,
   type EpisodeKey,
+  type EpochMs,
   type FeedKey,
   type HlcMs,
   type LocalSyncSnapshot,
   type MiniPodErrorShape,
+  type ProgressRestamp,
   type RestampBelowFloorOptions,
   type SyncDevice,
   type SyncDocument,
@@ -56,6 +61,8 @@ interface SyncStateRow {
   remote_devices_json?: string | null;
   last_remote_fingerprint?: string | null;
   pending_lineage_reset?: number | null;
+  timeline_cutoff_ms?: number | null;
+  timeline_cutoff_dirty?: number | null;
 }
 
 export interface SqliteSyncStoreDeps {
@@ -114,8 +121,9 @@ function feedRowToSyncSubscription(row: FeedDbRow, fallbackDeviceId: DeviceId): 
   };
 }
 
+/** Canonical slim sync form of a local progress row (`PLAYED` drops identity/duration, never `playedAt: null`). */
 function progressRowToSyncProgress(row: ProgressDbRow): SyncProgress {
-  return {
+  return normalizeSyncProgress({
     feedKey: row.feed_key,
     positionMs: row.position_ms,
     state: row.state,
@@ -124,7 +132,7 @@ function progressRowToSyncProgress(row: ProgressDbRow): SyncProgress {
     deviceId: row.device_id,
     ...(row.identity !== null ? { identity: row.identity } : {}),
     ...(row.duration_ms !== null ? { durationMs: row.duration_ms } : {}),
-  };
+  });
 }
 
 function parseRemoteDevicesJson(json: string | null | undefined): Readonly<Record<DeviceId, SyncDevice>> | undefined {
@@ -368,7 +376,46 @@ export class SqliteSyncStore implements SyncStore {
         .prepare("SELECT COUNT(*) AS c FROM progress WHERE sync_dirty = 1 AND feed_key NOT LIKE 'l_%'")
         .get() as { c: number }
     ).c;
-    return subCount + queueCount + progCount;
+    const cutoffDirty = this.readTimelineCutoffRow().dirty ? 1 : 0;
+    return subCount + queueCount + progCount + cutoffDirty;
+  }
+
+  private readTimelineCutoffRow(): { readonly cutoffMs: EpochMs; readonly dirty: boolean } {
+    const row = this.db
+      .prepare('SELECT timeline_cutoff_ms AS c, timeline_cutoff_dirty AS d FROM sync_state WHERE id = 1')
+      .get() as { c: number | null; d: number | null } | undefined;
+    const cutoffMs = row?.c ?? 0;
+    return { cutoffMs, dirty: cutoffMs > 0 && (row?.d ?? 0) !== 0 };
+  }
+
+  /** Current synced 「全部标为已播」 timeline watermark (`0` when never cleared). */
+  getTimelineCutoffSync(): EpochMs {
+    this.ensureSyncStateRow('MiniPod Desktop');
+    return this.readTimelineCutoffRow().cutoffMs;
+  }
+
+  async getTimelineCutoff(): Promise<EpochMs> {
+    return this.getTimelineCutoffSync();
+  }
+
+  /**
+   * Monotone-max advance of the local timeline watermark. Returns `true` (and marks it sync-dirty)
+   * only when `cutoffMs` is strictly greater than the stored value.
+   */
+  async advanceTimelineCutoff(cutoffMs: EpochMs): Promise<boolean> {
+    if (!isValidTimelineCutoff(cutoffMs)) return false;
+    const next = Math.trunc(cutoffMs);
+    let advanced = false;
+    transaction(this.db, () => {
+      this.ensureSyncStateRow('MiniPod Desktop');
+      const res = this.db
+        .prepare(
+          'UPDATE sync_state SET timeline_cutoff_ms = ?, timeline_cutoff_dirty = 1 WHERE id = 1 AND timeline_cutoff_ms < ?',
+        )
+        .run(next, next);
+      advanced = Number(res.changes) > 0;
+    });
+    return advanced;
   }
 
   private getLocalFeedKeySet(): Set<FeedKey> {
@@ -424,11 +471,14 @@ export class SqliteSyncStore implements SyncStore {
       }
     }
 
+    const cutoff = this.readTimelineCutoffRow();
+
     return {
       maps: {
         subscriptions: { floor: state.floors.subscriptions, items: subItems },
         queue: { floor: state.floors.queue, items: queueItems },
         progress: { floor: state.floors.progress, items: progItems },
+        ...(cutoff.cutoffMs > 0 ? { timelineCutoffMs: cutoff.cutoffMs } : {}),
       },
       device: {
         name: state.deviceName,
@@ -439,6 +489,7 @@ export class SqliteSyncStore implements SyncStore {
         subscriptions: dirtySubs,
         queue: dirtyQueue,
         progress: dirtyProg,
+        ...(cutoff.dirty ? { timelineCutoff: true } : {}),
       },
     };
   }
@@ -554,6 +605,7 @@ export class SqliteSyncStore implements SyncStore {
     let progressChanged = false;
     const changedProgressKeys = new Set<EpisodeKey>();
     let hasConcurrentLocalEdits = false;
+    let advancedTimelineCutoff: EpochMs | undefined;
 
     transaction(this.db, () => {
       const state = this.getSyncStateSync();
@@ -830,14 +882,12 @@ export class SqliteSyncStore implements SyncStore {
             if (preP.sync_dirty !== 0 && coreMatch) {
               continue;
             }
+            // Compare in canonical slim form: a slim remote `PLAYED` entry (no identity/durationMs,
+            // implicit `playedAt === updatedAt`) equals the fat local row -> no rewrite, no event.
             if (
               preP.sync_dirty === 0 &&
               coreMatch &&
-              preP.device_id === winP.deviceId &&
-              preP.feed_key === winP.feedKey &&
-              (preP.duration_ms ?? undefined) === winP.durationMs &&
-              (preP.played_at ?? null) === (winP.playedAt ?? null) &&
-              (preP.identity ?? undefined) === winP.identity
+              syncProgressEqual(progressRowToSyncProgress(preP), winP)
             ) {
               continue;
             }
@@ -851,6 +901,12 @@ export class SqliteSyncStore implements SyncStore {
             (winP.updatedAt === preP.updated_at &&
               (winP.positionMs !== preP.position_ms || winP.state !== preP.state)));
 
+        // Slim `PLAYED` winners carry no identity/durationMs: keep the local values (from the RSS
+        // feed / episodes table) instead of nulling them.
+        const keepLocalMeta = winP.state === 'PLAYED' && preP !== undefined;
+        const durationMs =
+          winP.durationMs ?? (keepLocalMeta ? (preP.duration_ms ?? undefined) : undefined);
+        const identity = winP.identity ?? (keepLocalMeta ? (preP.identity ?? undefined) : undefined);
         this.progressRepo.upsert(
           {
             episodeKey: epKey,
@@ -859,10 +915,10 @@ export class SqliteSyncStore implements SyncStore {
             state: winP.state,
             updatedAt: winP.updatedAt,
             deviceId: winP.deviceId,
-            ...(winP.durationMs !== undefined ? { durationMs: winP.durationMs } : {}),
+            ...(durationMs !== undefined ? { durationMs } : {}),
             ...(winP.playedAt !== undefined && winP.playedAt !== null ? { playedAt: winP.playedAt } : {}),
           },
-          { syncDirty: false, identity: winP.identity, fromSync: true },
+          { syncDirty: false, identity, fromSync: true },
         );
         progressChanged = true;
         changedProgressKeys.add(epKey);
@@ -885,6 +941,25 @@ export class SqliteSyncStore implements SyncStore {
           progressChanged = true;
           changedProgressKeys.add(localP.episode_key);
         }
+      }
+
+      // 4. Timeline watermark: monotone max (never regresses a newer local, possibly dirty, value).
+      const mergedCutoff = isValidTimelineCutoff(merged.timelineCutoffMs)
+        ? Math.trunc(merged.timelineCutoffMs)
+        : 0;
+      if (mergedCutoff > 0) {
+        const res = this.db
+          .prepare('UPDATE sync_state SET timeline_cutoff_ms = ? WHERE id = 1 AND timeline_cutoff_ms < ?')
+          .run(mergedCutoff, mergedCutoff);
+        if (Number(res.changes) > 0) {
+          advancedTimelineCutoff = mergedCutoff;
+        }
+      }
+      // A dirty local watermark strictly above the merged one can only come from a `clearTimeline`
+      // that raced `provider.read()` (merged >= the loaded local value): re-merge in-cycle.
+      const localCutoff = this.readTimelineCutoffRow();
+      if (localCutoff.dirty && localCutoff.cutoffMs > mergedCutoff) {
+        hasConcurrentLocalEdits = true;
       }
 
       // Raise floors monotonically and persist bounded local HLC
@@ -923,6 +998,7 @@ export class SqliteSyncStore implements SyncStore {
         queue: queueChanged,
         progress: progressChanged,
         progressEpisodeKeys: [...changedProgressKeys],
+        ...(advancedTimelineCutoff !== undefined ? { timelineCutoffMs: advancedTimelineCutoff } : {}),
       },
       hasConcurrentLocalEdits,
     };
@@ -950,6 +1026,28 @@ export class SqliteSyncStore implements SyncStore {
       for (const [epKey, p] of Object.entries(pushed.progress.items)) {
         clearProg.run(epKey, p.updatedAt);
       }
+
+      // Clear the watermark dirty flag only when the pushed value covers the local one (a cutoff
+      // advanced concurrently during upload stays dirty for the next cycle).
+      const pushedCutoff = pushed.timelineCutoffMs ?? 0;
+      this.db
+        .prepare(
+          'UPDATE sync_state SET timeline_cutoff_dirty = 0 WHERE id = 1 AND timeline_cutoff_dirty != 0 AND timeline_cutoff_ms <= ?',
+        )
+        .run(pushedCutoff);
+    });
+  }
+
+  async applyProgressRestamps(restamps: readonly ProgressRestamp[]): Promise<void> {
+    if (restamps.length === 0) return;
+    transaction(this.db, () => {
+      const stmt = this.db.prepare(
+        "UPDATE progress SET updated_at = ? WHERE episode_key = ? AND updated_at = ? AND state != 'PLAYED'",
+      );
+      for (const r of restamps) {
+        if (r.toUpdatedAt <= r.fromUpdatedAt) continue;
+        stmt.run(r.toUpdatedAt, r.episodeKey, r.fromUpdatedAt);
+      }
     });
   }
 
@@ -971,6 +1069,11 @@ export class SqliteSyncStore implements SyncStore {
           }
           downloadsToDelete.push(...this.collectFeedDownloadPaths(cand.id));
           this.db.prepare('DELETE FROM feeds WHERE id = ?').run(cand.id);
+          // NOTE: progress rows of the hard-deleted feed are intentionally KEPT. Clean local progress
+          // must mirror the remote map 1:1 (a 304 + dirty upload is built from local rows only), so a
+          // local-only delete would silently drop them remotely without raising `progress.floor` and
+          // ping-pong with replicas that still hold them. Slim PLAYED rows are bounded by the
+          // `PROGRESS_MAX_ENTRIES` soft cap and leave via `progress.floor` eviction instead.
         }
       }
       if (floors.queue > 0) {
@@ -1006,6 +1109,9 @@ export class SqliteSyncStore implements SyncStore {
         .run();
       this.db
         .prepare("UPDATE progress SET sync_dirty = 1 WHERE feed_key NOT LIKE 'l_%'")
+        .run();
+      this.db
+        .prepare('UPDATE sync_state SET timeline_cutoff_dirty = 1 WHERE id = 1 AND timeline_cutoff_ms > 0')
         .run();
     });
   }

@@ -14,7 +14,7 @@ import {
 } from '../../types';
 import { bytesToHex } from '../../util/sha1';
 import { mergeSyncDocuments } from '../merge';
-import { parseSyncDocument, serializeSyncDocument } from '../schema';
+import { parseSyncDocumentBytes, serializeSyncDocumentBytes } from '../schema';
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
@@ -452,7 +452,7 @@ export class GoogleDriveProvider implements CloudFileProvider {
       }
       const bytes = await dlResp.bytes();
       try {
-        const doc = parseSyncDocument(bytes);
+        const doc = await parseSyncDocumentBytes(bytes);
         mergedEntries.push({ meta: f, doc });
       } catch (err) {
         // NEVER swallow `newerSchemaVersion`: abort immediately with ZERO deletions (§9.3, SYNC-P1-02)
@@ -478,7 +478,7 @@ export class GoogleDriveProvider implements CloudFileProvider {
     for (let i = 1; i < mergedEntries.length; i++) {
       merged = mergeSyncDocuments(merged, mergedEntries[i]!.doc);
     }
-    const mergedBytes = serializeSyncDocument(merged);
+    const mergedBytes = await serializeSyncDocumentBytes(merged);
     const updateResp = await this.authedRequest({
       url: `${this.uploadBase}/files/${encodeURIComponent(survivor.id)}?uploadType=media&fields=${encodeURIComponent('id,md5Checksum,version,modifiedTime,parents')}`,
       method: 'PATCH',

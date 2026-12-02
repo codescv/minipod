@@ -41,6 +41,7 @@ import {
   mergeSyncDocuments,
   needsKeyRebalance,
   parseSyncDocument,
+  parseSyncDocumentBytes,
   serializeSyncDocument,
   stringifySyncDocument,
 } from './index';
@@ -733,7 +734,7 @@ describe('sync/providers contract suite (HostFile, GoogleDrive, WebDAV, GitHubGi
     expect(firstRun.uploaded).toBe(true);
     expect(firstRun.status.phase).toBe('idle');
     expect(firstRun.status.lastError).toBeUndefined();
-    const writtenDoc = parseSyncDocument(await zeroByteSaf.read());
+    const writtenDoc = await parseSyncDocumentBytes(await zeroByteSaf.read());
     expect(writtenDoc.rev).toBe(1);
     expect(writtenDoc.subscriptions.items['f_saf_pod']?.url).toBe('https://saf-pod.example/rss.xml');
   });
@@ -918,7 +919,7 @@ describe('sync/providers contract suite (HostFile, GoogleDrive, WebDAV, GitHubGi
     expect(healed.kind).toBe('blob');
     expect([...srv.files.keys()]).toEqual(['file_a']);
     if (healed.kind === 'blob') {
-      const mergedDoc = parseSyncDocument(healed.bytes);
+      const mergedDoc = await parseSyncDocumentBytes(healed.bytes);
       expect(Object.keys(mergedDoc.subscriptions.items).sort()).toEqual(['f_a', 'f_b']);
     }
   });
@@ -1082,7 +1083,7 @@ describe('sync/SyncEngine & SyncScheduler', () => {
 
     // Long-offline dirty row on B sitting below remote floor gets restamped and survives merge!
     const highFloorDoc: SyncDocument = {
-      ...parseSyncDocument(await cloudFile.read()),
+      ...(await parseSyncDocumentBytes(await cloudFile.read())),
       rev: 2,
       subscriptions: {
         floor: now + 50_000,
@@ -1096,7 +1097,7 @@ describe('sync/SyncEngine & SyncScheduler', () => {
     });
     const resB2 = await engineB.run('manual');
     expect(resB2.uploaded).toBe(true);
-    const afterFloorRestamp = parseSyncDocument(await cloudFile.read());
+    const afterFloorRestamp = await parseSyncDocumentBytes(await cloudFile.read());
     expect(afterFloorRestamp.subscriptions.items['f_offline_new']).toBeDefined();
     expect(afterFloorRestamp.subscriptions.items['f_offline_new']!.updatedAt).toBeGreaterThan(
       highFloorDoc.subscriptions.floor,
@@ -1185,9 +1186,13 @@ describe('sync/SyncEngine & SyncScheduler', () => {
         }
         next.fn();
         await new Promise((r) => setTimeout(r, 0));
+        // Uploads now gzip via CompressionStream (off-thread zlib), so a cycle can outlive one
+        // macrotask under load: wait for the in-flight cycle to settle deterministically.
+        await engine.drainActiveCycle();
       }
       now = target;
       await new Promise((r) => setTimeout(r, 0));
+      await engine.drainActiveCycle();
     };
 
     const store = new InMemorySyncStore('d_1', 'Phone');

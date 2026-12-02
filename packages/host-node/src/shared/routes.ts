@@ -6,6 +6,7 @@ import type {
   Chapter,
   CountryCode,
   EpisodeFilter,
+  EpochMs,
   EpisodeKey,
   EpisodeRow,
   Feed,
@@ -151,6 +152,14 @@ export const ROUTES = {
     { readonly episodeKey: EpisodeKey; readonly played: boolean },
     null
   >('POST', '/api/progress/mark-played'),
+  progressClearTimeline: route<{ readonly cutoffMs: EpochMs }, null>(
+    'POST',
+    '/api/progress/clear-timeline',
+  ),
+  progressTimelineCutoff: route<void, { readonly cutoffMs: EpochMs }>(
+    'GET',
+    '/api/progress/timeline-cutoff',
+  ),
 
   playbackSource: route<{ readonly episodeKey: EpisodeKey }, MediaSource>(
     'GET',

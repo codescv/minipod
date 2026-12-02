@@ -4,6 +4,7 @@
  * (`ARCHITECTURE.md §3.1`, `§3.2`).
  */
 import {
+  isValidTimelineCutoff,
   buildQueueStub,
    buildUserAgent,
   ChapterLoader,
@@ -82,7 +83,7 @@ import { SettingsStore } from '../settings/store';
 import { NodeSyncService } from '../sync/scheduler-host';
 import { applyNodeUpdate, checkNodeUpdate } from '../updater/self-updater';
 
-export const MINIPOD_VERSION = '0.1.37';
+export const MINIPOD_VERSION = '0.1.38';
 
 const DESKTOP_CAPABILITIES: HostCapabilities = {
   nativeAudio: false,
@@ -1029,6 +1030,18 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
         if (!isLocal) {
           syncService.request('progress-marked');
         }
+      },
+
+      async clearTimeline(cutoffMs: number): Promise<void> {
+        if (!isValidTimelineCutoff(cutoffMs)) return;
+        const advanced = await syncStore.advanceTimelineCutoff(Math.floor(cutoffMs));
+        if (!advanced) return;
+        emit({ type: 'progress-changed', episodeKey: '', timelineCutoffMs: syncStore.getTimelineCutoffSync() });
+        syncService.request('progress-marked');
+      },
+
+      async getTimelineCutoff(): Promise<number> {
+        return syncStore.getTimelineCutoff();
       },
     },
 

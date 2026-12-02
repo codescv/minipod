@@ -18,7 +18,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type TouchEvent as ReactTouchEvent,
 } from 'react';
-import type { EpisodeKey, EpisodeRow as EpisodeRowModel, Feed, FeedKey } from '@minipod/core';
+import type { EpisodeKey, EpisodeRow as EpisodeRowModel, Feed, FeedKey, PlatformHost } from '@minipod/core';
 import { useRouteStore } from '../../app/routes';
 import {
   ArtworkImage,
@@ -55,6 +55,16 @@ export const AUTO_REFRESH_MIN_INTERVAL_MS = 30 * 60_000;
 const TIMELINE_PAGE_SIZE = DEFAULT_TIMELINE_LIMIT;
 const LONG_PRESS_DELAY_MS = 450;
 const LONG_PRESS_MOVE_SLOP_PX = 10;
+
+/** Synced timeline watermark, `0` when the host lacks it or the read fails (keeps the local value). */
+async function readSyncedTimelineCutoff(host: PlatformHost): Promise<number> {
+  try {
+    const v = await host.progress.getTimelineCutoff();
+    return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+  } catch {
+    return 0;
+  }
+}
 
 export function computeSubscriptionsGridCols(
   viewportWidth: number,
@@ -363,7 +373,7 @@ export function SubscriptionsGrid() {
         return;
       }
 
-      const [perFeed, latestQueue] = await Promise.all([
+      const [perFeed, latestQueue, syncedCutoffMs] = await Promise.all([
         Promise.all(
           list.map(async (feed) => {
             try {
@@ -375,9 +385,15 @@ export function SubscriptionsGrid() {
           }),
         ),
         host.queue.list().catch(() => null),
+        readSyncedTimelineCutoff(host),
       ]);
 
       if (seq !== loadSeqRef.current) return;
+
+      // Hydrate the synced 「全部标为已播」 watermark; never regress a local optimistic cutoff.
+      if (syncedCutoffMs > viewCache.timelineClearedCutoffMs) {
+        viewCache.timelineClearedCutoffMs = syncedCutoffMs;
+      }
 
       if (latestQueue !== null) {
         viewCache.queueRows = latestQueue;
@@ -437,6 +453,12 @@ export function SubscriptionsGrid() {
   });
 
   useHostEvents((ev) => {
+    if (ev.type === 'progress-changed' && ev.timelineCutoffMs !== undefined) {
+      const c = getHostViewCache(host);
+      if (ev.timelineCutoffMs > c.timelineClearedCutoffMs) {
+        c.timelineClearedCutoffMs = ev.timelineCutoffMs;
+      }
+    }
     if (ev.type === 'download-updated') {
       if (shouldReloadList(ev)) {
         applyDownloadStateToViewCache(host, ev.episodeKey, ev.state, undefined, ev.progress);
@@ -515,14 +537,16 @@ export function SubscriptionsGrid() {
         maxPubDate = item.row.episode.pubDate ?? 0;
       }
     }
-    viewCache.timelineClearedCutoffMs = maxPubDate;
-    const itemsToMark = [...timelineItems];
+    viewCache.timelineClearedCutoffMs = Math.max(viewCache.timelineClearedCutoffMs, maxPubDate);
     inlineUndoKeysRef.current.clear();
     viewCache.timelineItems = [];
     setTimelineItems([]);
-    await Promise.all(
-      itemsToMark.map((item) => host.progress.markPlayed(item.row.episode.episodeKey, true)),
-    );
+    // One synced monotone watermark instead of N per-episode PLAYED records.
+    try {
+      await host.progress.clearTimeline(maxPubDate);
+    } catch {
+      // Keep the local optimistic cutoff; the list reload below still reflects it.
+    }
     await loadFeedsAndTimeline();
   }, [host, loadFeedsAndTimeline, timelineItems]);
 

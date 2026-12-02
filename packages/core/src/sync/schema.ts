@@ -1,4 +1,5 @@
 import { MiniPodError } from '../errors';
+import { gzipCompress, gzipDecompress, isGzipBytes } from '../util/gzip';
 import {
   SYNC_SCHEMA_ID,
   SYNC_SCHEMA_VERSION,
@@ -182,8 +183,12 @@ function parseProgressMap(raw: unknown): SyncMap<SyncProgress> {
       throw new MiniPodError('sync-schema', `Invalid progress entry "${key}"`);
     }
     const feedKey = expectString(item['feedKey'], `progress.items.${key}.feedKey`);
-    const positionMs = expectNonNegInt(item['positionMs'], `progress.items.${key}.positionMs`);
     const state = parseProgressState(item['state'], key);
+    // Slim wire form (§7.1): `PLAYED` entries omit `positionMs` when it is `0`.
+    const positionMs =
+      state === 'PLAYED' && item['positionMs'] === undefined
+        ? 0
+        : expectNonNegInt(item['positionMs'], `progress.items.${key}.positionMs`);
     const updatedAt = expectNonNegInt(item['updatedAt'], `progress.items.${key}.updatedAt`);
     const deviceId = expectString(item['deviceId'], `progress.items.${key}.deviceId`);
     const identity = typeof item['identity'] === 'string' ? item['identity'] : undefined;
@@ -198,7 +203,7 @@ function parseProgressMap(raw: unknown): SyncMap<SyncProgress> {
           ? Math.trunc(item['playedAt'])
           : undefined;
 
-    items[key] = {
+    items[key] = normalizeSyncProgress({
       feedKey,
       positionMs,
       state,
@@ -207,9 +212,105 @@ function parseProgressMap(raw: unknown): SyncMap<SyncProgress> {
       ...(identity !== undefined ? { identity } : {}),
       ...(durationMs !== undefined ? { durationMs } : {}),
       ...(playedAt !== undefined ? { playedAt } : {}),
-    };
+    });
   }
   return { floor, items };
+}
+
+/**
+ * Canonical in-memory form of a progress entry (slim `PLAYED`, ARCHITECTURE.md §7.1):
+ * - `PLAYED`: only `feedKey`, `positionMs`, `state`, `updatedAt`, `deviceId`, and a numeric `playedAt`
+ *   (defaults to `updatedAt` when missing/null). `identity` / `durationMs` are dropped: they come from the
+ *   RSS feed / local `episodes` table and are only needed to resume unfinished episodes.
+ * - non-`PLAYED`: never carries `playedAt: null`; keeps `identity` / `durationMs` (feed-redirect resume).
+ *
+ * Every producer of sync maps (parse, stores' `loadLocalDoc`, engine local doc) emits this form so
+ * `entityMapsEqual`, `pickProgress`, `applyMerged`, and `markClean` agree byte-for-byte (zero ping-pong).
+ * Pure and idempotent: `normalizeSyncProgress(normalizeSyncProgress(p))` deep-equals `normalizeSyncProgress(p)`.
+ */
+export function normalizeSyncProgress(p: SyncProgress): SyncProgress {
+  if (p.state === 'PLAYED') {
+    const playedAt = typeof p.playedAt === 'number' ? p.playedAt : p.updatedAt;
+    if (p.identity === undefined && p.durationMs === undefined && p.playedAt === playedAt) {
+      const keys = Object.keys(p);
+      if (keys.length === 6) return p;
+    }
+    return {
+      feedKey: p.feedKey,
+      positionMs: p.positionMs,
+      state: p.state,
+      updatedAt: p.updatedAt,
+      deviceId: p.deviceId,
+      playedAt,
+    };
+  }
+  if (p.playedAt === null || ('playedAt' in p && p.playedAt === undefined)) {
+    const { playedAt: _dropped, ...rest } = p;
+    return rest;
+  }
+  return p;
+}
+
+/** Canonical (slim-form, key-order independent) equality of two progress entries. */
+export function syncProgressEqual(a: SyncProgress, b: SyncProgress): boolean {
+  return (
+    JSON.stringify(canonicalizeValue(normalizeSyncProgress(a))) ===
+    JSON.stringify(canonicalizeValue(normalizeSyncProgress(b)))
+  );
+}
+
+/** Normalizes every entry of a progress map (returns the same map when already canonical). */
+export function normalizeProgressMap(map: SyncMap<SyncProgress>): SyncMap<SyncProgress> {
+  let changed = false;
+  const items: Record<string, SyncProgress> = {};
+  for (const [key, p] of Object.entries(map.items)) {
+    const n = normalizeSyncProgress(p);
+    if (n !== p) changed = true;
+    items[key] = n;
+  }
+  return changed ? { floor: map.floor, items } : map;
+}
+
+/** Wire form of a canonical progress entry: `PLAYED` omits `positionMs === 0` and `playedAt === updatedAt`. */
+function toWireProgress(p: SyncProgress): Record<string, unknown> {
+  const n = normalizeSyncProgress(p);
+  if (n.state !== 'PLAYED') return { ...n };
+  return {
+    feedKey: n.feedKey,
+    state: n.state,
+    updatedAt: n.updatedAt,
+    deviceId: n.deviceId,
+    ...(n.positionMs !== 0 ? { positionMs: n.positionMs } : {}),
+    ...(n.playedAt !== n.updatedAt ? { playedAt: n.playedAt } : {}),
+  };
+}
+
+function progressItemsToWire(items: Readonly<Record<string, SyncProgress>>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, p] of Object.entries(items)) {
+    out[key] = toWireProgress(p);
+  }
+  return out;
+}
+
+/**
+ * `true` for a usable 「全部标为已播」 watermark: a positive finite number whose truncation is a safe
+ * integer (rejects NaN/Infinity/negatives and bogus huge floats such as `1e30` that would otherwise
+ * permanently poison the monotone-max watermark).
+ */
+export function isValidTimelineCutoff(val: unknown): val is number {
+  return (
+    typeof val === 'number' &&
+    Number.isFinite(val) &&
+    val > 0 &&
+    Number.isSafeInteger(Math.trunc(val)) &&
+    Math.trunc(val) > 0
+  );
+}
+
+function parseTimelineCutoff(raw: unknown): number | undefined {
+  // Optional, lenient (forward-compatible): unknown/invalid encodings are ignored rather than fatal.
+  return isValidTimelineCutoff(raw) ? Math.trunc(raw) : undefined;
 }
 
 /**
@@ -249,6 +350,7 @@ export function parseSyncDocument(input: string | Uint8Array): SyncDocument {
     );
   }
 
+  const timelineCutoffMs = parseTimelineCutoff(raw['timelineCutoffMs']);
   return {
     schema: SYNC_SCHEMA_ID,
     schemaVersion: version,
@@ -260,7 +362,35 @@ export function parseSyncDocument(input: string | Uint8Array): SyncDocument {
     subscriptions: parseSubscriptionsMap(raw['subscriptions']),
     queue: parseQueueMap(raw['queue']),
     progress: parseProgressMap(raw['progress']),
+    ...(timelineCutoffMs !== undefined ? { timelineCutoffMs } : {}),
   };
+}
+
+/**
+ * Async byte-level parser used by `SyncEngine` and providers: transparently gunzips payloads that
+ * start with the gzip magic (`1f 8b`, bounded by `MAX_DECOMPRESSED_SYNC_BYTES`), otherwise parses plain
+ * UTF-8 JSON (100% backward compatible with legacy uncompressed `minipod-sync-v1.json`).
+ */
+export async function parseSyncDocumentBytes(bytes: Uint8Array): Promise<SyncDocument> {
+  if (!isGzipBytes(bytes)) {
+    return parseSyncDocument(bytes);
+  }
+  let plain: Uint8Array;
+  try {
+    plain = await gzipDecompress(bytes);
+  } catch (err) {
+    if (err instanceof MiniPodError && err.code === 'unsupported') {
+      // A newer MiniPod wrote a compressed file this runtime cannot inflate: treat like a newer
+      // schema (read-only, never archived as corrupt, never overwritten) until the app/WebView updates.
+      throw new MiniPodError(
+        'sync-schema',
+        'Sync file is gzip-compressed but this runtime lacks DecompressionStream. Please update MiniPod.',
+        { cause: err, details: { newerSchemaVersion: true, unsupportedEncoding: 'gzip' } },
+      );
+    }
+    throw MiniPodError.wrap(err, 'sync-schema');
+  }
+  return parseSyncDocument(plain);
 }
 
 export function canonicalizeValue(val: unknown): unknown {
@@ -282,6 +412,7 @@ export function canonicalizeValue(val: unknown): unknown {
  * Serializes a `SyncDocument` into canonical, deterministically ordered UTF-8 JSON.
  */
 export function stringifySyncDocument(doc: SyncDocument): string {
+  const timelineCutoffMs = doc.timelineCutoffMs ?? 0;
   const ordered = {
     schema: doc.schema,
     schemaVersion: doc.schemaVersion,
@@ -300,14 +431,42 @@ export function stringifySyncDocument(doc: SyncDocument): string {
     },
     progress: {
       floor: doc.progress.floor,
-      items: canonicalizeValue(doc.progress.items),
+      items: canonicalizeValue(progressItemsToWire(doc.progress.items)),
     },
+    ...(timelineCutoffMs > 0 ? { timelineCutoffMs } : {}),
   };
-  return `${JSON.stringify(ordered, null, 2)}\n`;
+  // Compact (no indentation): deterministic key order comes from `canonicalizeValue`.
+  return JSON.stringify(ordered);
 }
 
 export function serializeSyncDocument(doc: SyncDocument): Uint8Array {
   return utf8Encoder.encode(stringifySyncDocument(doc));
+}
+
+export interface SerializeSyncDocumentOptions {
+  /** Default `true`: gzip when `CompressionStream` exists and the result is strictly smaller. */
+  readonly compress?: boolean;
+}
+
+/**
+ * Async byte-level serializer used by `SyncEngine` and providers: compact canonical UTF-8 JSON,
+ * gzip-compressed when `CompressionStream` is available and compression strictly shrinks the payload;
+ * otherwise (or on any compression failure) falls back cleanly to plain UTF-8 JSON.
+ */
+export async function serializeSyncDocumentBytes(
+  doc: SyncDocument,
+  options?: SerializeSyncDocumentOptions,
+): Promise<Uint8Array> {
+  const raw = serializeSyncDocument(doc);
+  if (options?.compress === false || typeof CompressionStream === 'undefined') {
+    return raw;
+  }
+  try {
+    const compressed = await gzipCompress(raw);
+    return compressed.byteLength < raw.byteLength ? compressed : raw;
+  } catch {
+    return raw;
+  }
 }
 
 export function createEmptySyncDocument(deviceId: DeviceId = 'd_00000000000000000000000000000000', writtenAt: EpochMs = 0): SyncDocument {
@@ -327,6 +486,7 @@ export function createEmptySyncDocument(deviceId: DeviceId = 'd_0000000000000000
 
 /**
  * Computes the maximum HLC timestamp across all entity records and floors in `maps`.
+ * `timelineCutoffMs` is a wall-clock `pubDate` watermark (not an HLC) and is deliberately excluded.
  */
 export function computeEntityMapsHlcMax(maps: SyncEntityMaps): HlcMs {
   let max = Math.max(maps.subscriptions.floor, maps.queue.floor, maps.progress.floor, 0);
@@ -352,16 +512,18 @@ export function entityMapsEqual(a: SyncEntityMaps, b: SyncEntityMaps): boolean {
   if (
     a.subscriptions.floor !== b.subscriptions.floor ||
     a.queue.floor !== b.queue.floor ||
-    a.progress.floor !== b.progress.floor
+    a.progress.floor !== b.progress.floor ||
+    (a.timelineCutoffMs ?? 0) !== (b.timelineCutoffMs ?? 0)
   ) {
     return false;
   }
+  // Progress is compared in canonical slim form so legacy fat `PLAYED` entries never cause ping-pong.
   return (
     JSON.stringify(canonicalizeValue(a.subscriptions.items)) ===
       JSON.stringify(canonicalizeValue(b.subscriptions.items)) &&
     JSON.stringify(canonicalizeValue(a.queue.items)) ===
       JSON.stringify(canonicalizeValue(b.queue.items)) &&
-    JSON.stringify(canonicalizeValue(a.progress.items)) ===
-      JSON.stringify(canonicalizeValue(b.progress.items))
+    JSON.stringify(canonicalizeValue(normalizeProgressMap(a.progress).items)) ===
+      JSON.stringify(canonicalizeValue(normalizeProgressMap(b.progress).items))
   );
 }

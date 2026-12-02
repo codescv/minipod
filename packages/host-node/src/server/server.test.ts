@@ -1,4 +1,4 @@
-import { SYNC_FILE_NAME, type HostEvent } from '@minipod/core';
+import { SYNC_FILE_NAME, type ApplyDecisions, type HostEvent } from '@minipod/core';
 import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -402,5 +402,77 @@ describe('MiniPod Hono server + REST client integration', () => {
     await env.clientHost.episodes.cancelAllDownloads!();
     await Promise.all(downloads);
     await env.shutdown();
+  });
+
+  it('REST progress.clearTimeline / getTimelineCutoff: monotone watermark, sync-dirty + progress-marked, cutoff-only SSE, and merge-advanced emit', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'minipod-srv-cutoff-'));
+    tempDirs.push(dataDir);
+    const srv = await startServer({ dataDir });
+    runningServers.push(srv);
+    const clientHost = await connectRestPlatformHost({ baseUrl: srv.url });
+    const events: HostEvent[] = [];
+    const unsub = clientHost.subscribe((ev) => events.push(ev));
+    await new Promise((r) => setTimeout(r, 60));
+    const requestSpy = vi.spyOn(srv.bundle.syncService, 'request');
+
+    expect(await clientHost.progress.getTimelineCutoff()).toBe(0);
+
+    const cutoff = 1_800_000_000_000;
+    await clientHost.progress.clearTimeline(cutoff);
+    expect(await clientHost.progress.getTimelineCutoff()).toBe(cutoff);
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+    expect(requestSpy).toHaveBeenCalledWith('progress-marked');
+    const snap = await srv.bundle.syncStore.loadLocalDoc();
+    expect(snap.maps.timelineCutoffMs).toBe(cutoff);
+    expect(snap.dirty.timelineCutoff).toBe(true);
+    // No per-episode progress records were written.
+    expect(Object.keys(snap.maps.progress.items)).toHaveLength(0);
+
+    // Lower / equal values never regress and never re-trigger sync or events.
+    await clientHost.progress.clearTimeline(cutoff - 1);
+    await clientHost.progress.clearTimeline(cutoff);
+    expect(await clientHost.progress.getTimelineCutoff()).toBe(cutoff);
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+
+    // Invalid payload -> 400 invalid-argument.
+    const bad = await fetch(`${srv.url}/api/progress/clear-timeline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cutoffMs: 'soon' }),
+    });
+    expect(bad.status).toBe(400);
+    // Bogus huge / negative / non-finite (JSON null) values are rejected and never poison the watermark.
+    for (const cutoffMs of [1e30, Number.MAX_SAFE_INTEGER + 2, -5, null]) {
+      const r = await fetch(`${srv.url}/api/progress/clear-timeline`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cutoffMs }),
+      });
+      expect(r.status).toBe(400);
+    }
+    await expect(clientHost.progress.clearTimeline(1e30)).rejects.toMatchObject({ code: 'invalid-argument' });
+    await expect(clientHost.progress.clearTimeline(Number.POSITIVE_INFINITY)).rejects.toMatchObject({ code: 'invalid-argument' });
+    // The host API itself ignores unsafe values even when called in-process.
+    await srv.bundle.host.progress.clearTimeline(1e30);
+    expect(await clientHost.progress.getTimelineCutoff()).toBe(cutoff);
+
+    // A sync merge that advanced the cutoff emits the cutoff-only progress-changed.
+    (srv.bundle.syncService as unknown as { handleDecisions(d: ApplyDecisions): void }).handleDecisions({
+      resumeHints: [],
+      feedsToRefresh: [],
+      changed: { subscriptions: false, queue: false, progress: false, timelineCutoffMs: cutoff + 5 },
+    });
+
+    await new Promise((r) => setTimeout(r, 80));
+    const cutoffEvents = events.filter(
+      (e) => e.type === 'progress-changed' && e.timelineCutoffMs !== undefined,
+    );
+    expect(cutoffEvents).toEqual([
+      { type: 'progress-changed', episodeKey: '', timelineCutoffMs: cutoff },
+      { type: 'progress-changed', episodeKey: '', timelineCutoffMs: cutoff + 5 },
+    ]);
+
+    unsub();
+    await clientHost.dispose();
   });
 });

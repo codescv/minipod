@@ -194,6 +194,11 @@ export class NodeSyncService {
       }
     }
 
+    // A merge that advanced the synced 「全部标为已播」 watermark: cutoff-only progress-changed.
+    if (changed?.timelineCutoffMs !== undefined) {
+      this.emit({ type: 'progress-changed', episodeKey: '', timelineCutoffMs: changed.timelineCutoffMs });
+    }
+
     if (decisions.feedsToRefresh.length > 0) {
       this.onRefreshFeeds(decisions.feedsToRefresh);
     }

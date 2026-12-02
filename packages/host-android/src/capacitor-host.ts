@@ -5,6 +5,7 @@
  */
 import type { PluginListenerHandle } from '@capacitor/core';
 import {
+  isValidTimelineCutoff,
   APP_SETTINGS_SCHEMA_VERSION,
   BasicAuth,
   buildQueueStub,
@@ -104,7 +105,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.37';
+export const CAPACITOR_HOST_VERSION = '0.1.38';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -858,6 +859,10 @@ export async function createCapacitorPlatformHost(
             emit({ type: 'progress-changed', episodeKey: epKey });
           }
         }
+      }
+      // A merge that advanced the synced 「全部标为已播」 watermark: cutoff-only progress-changed.
+      if (changed?.timelineCutoffMs !== undefined) {
+        emit({ type: 'progress-changed', episodeKey: '', timelineCutoffMs: changed.timelineCutoffMs });
       }
       if (decisions.feedsToRefresh.length > 0) {
         refreshFeedsFn?.(decisions.feedsToRefresh);
@@ -2404,6 +2409,22 @@ export async function createCapacitorPlatformHost(
         if (!feedKey.startsWith('l_')) {
           syncScheduler.request('progress-marked');
         }
+      },
+
+      async clearTimeline(cutoffMs: number): Promise<void> {
+        if (!isValidTimelineCutoff(cutoffMs)) return;
+        const advanced = await syncStore.advanceTimelineCutoff(Math.floor(cutoffMs));
+        if (!advanced) return;
+        emit({
+          type: 'progress-changed',
+          episodeKey: '',
+          timelineCutoffMs: await syncStore.getTimelineCutoff(),
+        });
+        syncScheduler.request('progress-marked');
+      },
+
+      async getTimelineCutoff(): Promise<number> {
+        return syncStore.getTimelineCutoff();
       },
     },
 

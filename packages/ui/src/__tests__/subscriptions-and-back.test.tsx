@@ -686,6 +686,15 @@ describe('Subscriptions, Unplayed Timeline, Conditional Manage Downloads & LIFO 
       .getAllByTestId(/^episode-row-/)
       .map((el) => el.getAttribute('data-testid')!.replace('episode-row-', ''));
     expect(initialTimelineKeys).toHaveLength(4);
+    let maxTimelinePubDate = 0;
+    for (const epKey of initialTimelineKeys) {
+      maxTimelinePubDate = Math.max(maxTimelinePubDate, (await host.episodes.get(epKey)).episode.pubDate ?? 0);
+    }
+    expect(await host.progress.getTimelineCutoff()).toBe(0);
+
+    const markPlayedSpy = vi.spyOn(host.progress, 'markPlayed');
+    const saveSpy = vi.spyOn(host.progress, 'save');
+    const clearTimelineSpy = vi.spyOn(host.progress, 'clearTimeline');
 
     fireEvent.click(markAllBtn);
 
@@ -694,13 +703,18 @@ describe('Subscriptions, Unplayed Timeline, Conditional Manage Downloads & LIFO 
     expect(await screen.findByTestId('subs-timeline-empty')).toBeInTheDocument();
     expect(screen.getByTestId('subs-mark-all-played-btn')).toBeDisabled();
 
-    // Every episode previously in `最新单集` is marked PLAYED
+    // ONE synced watermark advance (>= max timeline pubDate) instead of N per-episode PLAYED records
     await waitFor(async () => {
-      for (const epKey of initialTimelineKeys) {
-        const row = await host.episodes.get(epKey);
-        expect(row.progress?.state).toBe('PLAYED');
-      }
+      expect(await host.progress.getTimelineCutoff()).toBeGreaterThanOrEqual(maxTimelinePubDate);
     });
+    expect(clearTimelineSpy).toHaveBeenCalledTimes(1);
+    expect(markPlayedSpy).not.toHaveBeenCalled();
+    expect(saveSpy).not.toHaveBeenCalled();
+    for (const epKey of initialTimelineKeys) {
+      const row = await host.episodes.get(epKey);
+      expect(row.progress?.state).not.toBe('PLAYED');
+      expect(row.progress).toBeUndefined();
+    }
 
     // Removing an older unstarted episode from Queue (`pubDate <= timelineClearedCutoffMs`) does NOT admit it back into `最新单集`
     const queueBefore = await host.queue.list();
@@ -739,6 +753,69 @@ describe('Subscriptions, Unplayed Timeline, Conditional Manage Downloads & LIFO 
     );
     expect(freshRows).toHaveLength(1);
     expect(screen.getByTestId('subs-mark-all-played-btn')).not.toBeDisabled();
+  });
+
+  it('hides older Latest Episodes when a synced timeline cutoff arrives from another device, and never regresses to a lower remote/stale cutoff', async () => {
+    const { host } = renderMiniPod({ width: 1024 });
+    expect(await screen.findByText('Syntax & Signal')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('4');
+    });
+
+    const keys = within(screen.getByTestId('subs-timeline-list'))
+      .getAllByTestId(/^episode-row-/)
+      .map((el) => el.getAttribute('data-testid')!.replace('episode-row-', ''));
+    const pubDates = new Map<string, number>();
+    for (const k of keys) pubDates.set(k, (await host.episodes.get(k)).episode.pubDate ?? 0);
+    // Rows are pubDate DESC: a remote cutoff at the 2nd row's pubDate keeps only strictly newer rows.
+    const cutoff = pubDates.get(keys[1]!)!;
+    const expectedVisible = keys.filter((k) => pubDates.get(k)! > cutoff);
+    expect(expectedVisible.length).toBeGreaterThanOrEqual(1);
+    expect(expectedVisible.length).toBeLessThan(4);
+
+    const markPlayedSpy = vi.spyOn(host.progress, 'markPlayed');
+    await act(async () => {
+      host.simulateRemoteTimelineCutoff(cutoff);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent(String(expectedVisible.length));
+    });
+    const visibleAfterRemote = within(screen.getByTestId('subs-timeline-list'))
+      .getAllByTestId(/^episode-row-/)
+      .map((el) => el.getAttribute('data-testid')!.replace('episode-row-', ''));
+    expect(visibleAfterRemote).toEqual(expectedVisible);
+    expect(markPlayedSpy).not.toHaveBeenCalled();
+    for (const k of keys) {
+      expect((await host.episodes.get(k)).progress).toBeUndefined();
+    }
+
+    // A lower remote value is a monotone no-op on the host...
+    await act(async () => {
+      host.simulateRemoteTimelineCutoff(cutoff - 86_400_000);
+    });
+    expect(await host.progress.getTimelineCutoff()).toBe(cutoff);
+
+    // ...and a stale/lower cutoff event (or a lagging/failing host read) never regresses the UI.
+    const getCutoffSpy = vi.spyOn(host.progress, 'getTimelineCutoff').mockResolvedValue(0);
+    await act(async () => {
+      host.emit({ type: 'progress-changed', episodeKey: '', timelineCutoffMs: 1 });
+    });
+    await waitFor(() => {
+      expect(getCutoffSpy).toHaveBeenCalled();
+    });
+    expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent(String(expectedVisible.length));
+
+    getCutoffSpy.mockRejectedValue(new Error('offline'));
+    await act(async () => {
+      host.emit({ type: 'feeds-changed' });
+    });
+    await waitFor(() => {
+      expect(getCutoffSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent(String(expectedVisible.length));
+    for (const k of keys.filter((k) => !expectedVisible.includes(k))) {
+      expect(screen.queryByTestId(`episode-row-${k}`)).not.toBeInTheDocument();
+    }
   });
 
   it('disables downward pull-to-refresh on Subscriptions and enforces the 30-minute AUTO_REFRESH_MIN_INTERVAL_MS cooldown on entry while manual refresh always runs', async () => {

@@ -4,7 +4,7 @@ import {
   feedKey,
   HLC_MAX_FORWARD_SKEW_MS,
   HybridLogicalClock,
-  parseSyncDocument,
+  parseSyncDocumentBytes,
   serializeSyncDocument,
   SYNC_FILE_NAME,
   SyncEngine,
@@ -184,7 +184,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-node)', () => {
     });
     // Concurrent local PLAYED progress MUST survive and be uploaded!
     expect(progressRepo.get(ek)?.state).toBe('PLAYED');
-    const uploadedDoc = parseSyncDocument(uploadedBytes!);
+    const uploadedDoc = await parseSyncDocumentBytes(uploadedBytes!);
     expect(uploadedDoc.queue.items[ek]?.removed).toBe(false);
     expect(uploadedDoc.progress.items[ek]?.state).toBe('PLAYED');
 
@@ -375,6 +375,9 @@ describe('Stage 3 sync audit regressions (@minipod/host-node)', () => {
       const expiredTombTs = Date.now() - TOMBSTONE_TTL_QUEUE_MS - 60_000;
       const oldActiveTs = expiredTombTs - 10_000;
       await hostA.host.queue.remove(ek);
+      // Let any in-flight background cycle (e.g. a watcher-triggered pull of B's heartbeat upload) settle
+      // before rewriting rows/file underneath it: async gzip uploads widen that race window.
+      await hostA.syncService.engine.drainActiveCycle();
       hostA.db
         .prepare('UPDATE queue SET updated_at = ?, sync_dirty = 1 WHERE episode_key = ?')
         .run(expiredTombTs, ek);
@@ -382,7 +385,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-node)', () => {
         .prepare('UPDATE queue SET updated_at = ?, sync_dirty = 0 WHERE episode_key = ?')
         .run(oldActiveTs, ek);
       const syncFilePath = join(dirA, SYNC_FILE_NAME);
-      const preGcDoc = parseSyncDocument(readFileSync(syncFilePath));
+      const preGcDoc = await parseSyncDocumentBytes(readFileSync(syncFilePath));
       const oldDeviceIdB = hostB.syncStore.getSyncStateSync().deviceId;
       const agedDevices = {
         ...preGcDoc.devices,
@@ -405,7 +408,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-node)', () => {
       );
       await hostA.syncStore.setSyncState({ remoteEtag: null });
       await hostA.host.sync.syncNow();
-      const postGcDoc = parseSyncDocument(readFileSync(syncFilePath));
+      const postGcDoc = await parseSyncDocumentBytes(readFileSync(syncFilePath));
       expect(postGcDoc.queue.floor).toBeGreaterThanOrEqual(expiredTombTs);
       expect(postGcDoc.queue.items[ek]).toBeUndefined();
 
@@ -820,7 +823,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-node)', () => {
     expect(feedsConc.getRaw(fkUnsub)?.subscribed).toBe(0);
     expect(progConc.get(ekProg)?.positionMs).toBe(40_000);
     expect(feedsConc.getRaw(fkClean)?.sync_dirty).toBe(0); // clean row with equal updatedAt NOT falsely dirtied!
-    const upDoc = parseSyncDocument(concUploaded!);
+    const upDoc = await parseSyncDocumentBytes(concUploaded!);
     expect(upDoc.subscriptions.items[fkUnsub]?.deleted).toBe(true);
     expect(upDoc.progress.items[ekProg]?.positionMs).toBe(40_000);
     dbConc.close();
@@ -862,7 +865,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-node)', () => {
       // P1-07: unsubscribe-only remote change emits `feeds-changed`!
       const unsubEvents: HostEvent[] = [];
       host.host.subscribe((e) => unsubEvents.push(e));
-      const curRemote = parseSyncDocument(readFileSync(join(dirNew, SYNC_FILE_NAME)));
+      const curRemote = await parseSyncDocumentBytes(readFileSync(join(dirNew, SYNC_FILE_NAME)));
       const unsubRemote: SyncDocument = {
         ...curRemote,
         rev: curRemote.rev + 1,

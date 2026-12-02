@@ -8,6 +8,7 @@
  * unified queue fractional reordering, chapters, sleep timer, and zero-cost cloud sync.
  */
 import {
+  isValidTimelineCutoff,
   COUNTRY_CODE_UNSET,
   LOCAL_FOLDER_URL_PREFIX,
   MiniPodError,
@@ -178,6 +179,8 @@ export class MockPlatformHost implements PlatformHost {
   private syncStatusState: SyncStatus;
   private lastSecret: SyncProviderSecret | undefined;
   private hlcCounter = 1_760_000_000_000;
+  /** Synced monotone-max 「全部标为已播」 timeline watermark (`0` = never cleared). */
+  private timelineCutoffMs = 0;
   private readonly nowFn: () => number;
 
   /** Recorded external URLs & saved files for assertions in UI tests. */
@@ -204,7 +207,7 @@ export class MockPlatformHost implements PlatformHost {
     this.info = {
       platform,
       os: platform === 'android' ? 'Android 15' : 'Linux x86_64',
-      appVersion: options?.appVersion ?? '0.1.37',
+      appVersion: options?.appVersion ?? '0.1.38',
       capabilities,
       deviceId: 'd_0123456789abcdef0123456789abcdef',
       deviceName,
@@ -277,6 +280,17 @@ export class MockPlatformHost implements PlatformHost {
 
   getStoredSecret(): SyncProviderSecret | undefined {
     return this.lastSecret;
+  }
+
+  /**
+   * Test & dev helper: simulate a sync merge that advanced the synced timeline watermark on another
+   * device (monotone-max, like the real stores). Emits the cutoff-only `progress-changed` when it
+   * advanced; a lower/equal remote value is a no-op.
+   */
+  simulateRemoteTimelineCutoff(cutoffMs: number): void {
+    if (!isValidTimelineCutoff(cutoffMs) || cutoffMs <= this.timelineCutoffMs) return;
+    this.timelineCutoffMs = Math.floor(cutoffMs);
+    this.emit({ type: 'progress-changed', episodeKey: '', timelineCutoffMs: this.timelineCutoffMs });
   }
 
   /**
@@ -1342,6 +1356,14 @@ export class MockPlatformHost implements PlatformHost {
         ...(ep?.durationMs !== undefined ? { durationMs: ep.durationMs } : {}),
       });
     },
+
+    clearTimeline: async (cutoffMs) => {
+      if (!isValidTimelineCutoff(cutoffMs) || cutoffMs <= this.timelineCutoffMs) return;
+      this.timelineCutoffMs = Math.floor(cutoffMs);
+      this.emit({ type: 'progress-changed', episodeKey: '', timelineCutoffMs: this.timelineCutoffMs });
+    },
+
+    getTimelineCutoff: async () => this.timelineCutoffMs,
   };
 
   readonly playback: PlatformHost['playback'] = {

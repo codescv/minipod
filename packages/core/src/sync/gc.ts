@@ -34,10 +34,11 @@ export interface SyncGcOptions {
  * 2. Subscription tombstones (`deleted === true`) older than `180d` and Queue tombstones
  *    (`removed === true`) older than `30d` are GC'd **only** when every remaining device
  *    has `lastSeenAt > tombstone.updatedAt`, raising the map's `floor`.
- * 3. Progress entries exceeding `PROGRESS_MAX_ENTRIES` (`50_000`) evict oldest `PLAYED`
- *    entries first; `progress.floor` is raised only to
- *    `min(maxEvictedUpdatedAt, oldestRetainedNonPlayedUpdatedAt - 1)` so no retained
- *    `IN_PROGRESS` / `NEW` entry ever sits at or below `progress.floor`.
+ * 3. Progress entries exceeding `PROGRESS_MAX_ENTRIES` (`5_000`) evict the oldest `PLAYED`
+ *    entries as a bucket-aligned timestamp prefix and raise `progress.floor` to the max evicted
+ *    `updatedAt`. Ancient `IN_PROGRESS` / `NEW` entries never block eviction: any retained one at/below
+ *    the floor is kept and its `updatedAt` bumped to `floor + 1` (writers persist these bumps locally via
+ *    `SyncStore.applyProgressRestamps` after a successful upload).
  */
 export function gcSyncDocument(doc: SyncDocument, options: SyncGcOptions): SyncDocument {
   const nowMs = options.nowMs;
@@ -148,35 +149,33 @@ export function gcSyncDocument(doc: SyncDocument, options: SyncGcOptions): SyncD
     queueItems[k] = v;
   }
 
-  // 4. Progress soft-cap eviction (50,000 entries):
-  // Pure prefix eviction — only evict `PLAYED` entries strictly older than the oldest retained
-  // non-`PLAYED` (`IN_PROGRESS`/`NEW`) entry, keeping whole timestamp buckets intact so every
-  // evicted entry satisfies `evicted.updatedAt <= newFloor < retained.updatedAt` (zero ping-pong).
+  // 4. Progress soft-cap eviction (`PROGRESS_MAX_ENTRIES`, 5,000 entries):
+  // Evict the oldest `PLAYED` entries as a pure timestamp prefix, keeping whole timestamp buckets
+  // intact so every evicted entry satisfies `evicted.updatedAt <= newFloor < retainedPlayed.updatedAt`
+  // (zero ping-pong). Retained `IN_PROGRESS` / `NEW` entries no longer pin the floor (head-of-line
+  // blocking fix): any of them at/below the floor is preserved and bumped to `floor + 1`.
   let progressFloor = doc.progress.floor;
   const allProgress = Object.entries(doc.progress.items);
-  let retainedProgress = allProgress;
+  let retainedProgress: [string, SyncProgress][] = allProgress;
 
   if (allProgress.length > maxProgress) {
     const excessCount = allProgress.length - maxProgress;
-    let oldestNonPlayed = Number.POSITIVE_INFINITY;
-    for (const [, p] of allProgress) {
-      if (p.state !== 'PLAYED' && p.updatedAt < oldestNonPlayed) {
-        oldestNonPlayed = p.updatedAt;
-      }
-    }
-
+    // `allDevicesHaveSeen(ts)` is monotone in `ts`, so oldest-first ordering already prefers
+    // entries every active device has observed when choosing the eviction prefix.
     const eligiblePlayed = allProgress
-      .filter(([, p]) => p.state === 'PLAYED' && p.updatedAt < oldestNonPlayed)
+      .filter(([, p]) => p.state === 'PLAYED')
       .sort((a, b) =>
         a[1].updatedAt !== b[1].updatedAt
           ? a[1].updatedAt - b[1].updatedAt
           : a[0] < b[0]
             ? -1
-            : 1,
+            : a[0] > b[0]
+              ? 1
+              : 0,
       );
 
-    // Determine largest eviction prefix <= excessCount whose boundary timestamp does not split
-    // a bucket with a retained `PLAYED` entry (ensuring `maxEvicted < oldestRetained`).
+    // Largest eviction prefix <= excessCount whose boundary timestamp does not split a bucket with a
+    // retained `PLAYED` entry (ensuring `maxEvicted < oldestRetainedPlayed`).
     let cutCount = Math.min(excessCount, eligiblePlayed.length);
     if (cutCount > 0 && cutCount < eligiblePlayed.length) {
       const boundaryTs = eligiblePlayed[cutCount - 1]![1].updatedAt;
@@ -204,6 +203,29 @@ export function gcSyncDocument(doc: SyncDocument, options: SyncGcOptions): SyncD
       if (maxEvictedUpdatedAt > progressFloor) {
         progressFloor = maxEvictedUpdatedAt;
       }
+    }
+  }
+
+  // Invariant: no retained non-`PLAYED` entry ever sits at/below `progress.floor` (otherwise a replica
+  // lacking it would drop it via the floor rule). Bump such entries to `floor + 1`: strictly above the
+  // floor yet still far in the past, so genuinely recent offline edits on other devices keep winning LWW.
+  // Retained `PLAYED` entries are always `> maxEvicted` (bucket-aligned prefix), so `floor + 1` never
+  // collides with an evicted bucket. Idempotent: a second pass finds nothing at/below the floor.
+  if (progressFloor > 0) {
+    const bumpedTs = progressFloor + 1;
+    let anyBumped = false;
+    const bumped: [string, SyncProgress][] = [];
+    for (const entry of retainedProgress) {
+      const p = entry[1];
+      if (p.state !== 'PLAYED' && p.updatedAt <= progressFloor) {
+        anyBumped = true;
+        bumped.push([entry[0], { ...p, updatedAt: bumpedTs }]);
+      } else {
+        bumped.push(entry);
+      }
+    }
+    if (anyBumped) {
+      retainedProgress = bumped;
     }
   }
 

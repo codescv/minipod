@@ -38,6 +38,7 @@ import {
   md5Hex,
   mergeSyncDocuments,
   parseSyncDocument,
+  parseSyncDocumentBytes,
   pickProgress,
   pickQueueEntry,
   pickSubscription,
@@ -320,7 +321,7 @@ describe('Stage 3 sync audit regressions (@minipod/core)', () => {
     // AND restamp `f_lagging_new` strictly above `floors.subscriptions`!
     const res = await engineA.run('subscriptions-changed');
     expect(res.uploaded).toBe(true);
-    const uploaded = parseSyncDocument(remoteBytes!);
+    const uploaded = await parseSyncDocumentBytes(remoteBytes!);
     expect(Object.keys(uploaded.devices).sort()).toEqual(['d_A', 'd_B']);
     expect(uploaded.queue.items['e_tomb']).toBeDefined();
     expect(uploaded.subscriptions.items['f_lagging_new']!.updatedAt).toBeGreaterThan(
@@ -380,7 +381,7 @@ describe('Stage 3 sync audit regressions (@minipod/core)', () => {
     });
     const res1 = await engineNew.run('configured');
     expect(res1.uploaded).toBe(true);
-    const afterNew = parseSyncDocument(remoteBytes);
+    const afterNew = await parseSyncDocumentBytes(remoteBytes);
     // Clean live local sub absent from remote survived & was restamped above floor
     expect(afterNew.subscriptions.items['f_local_live']?.deleted).toBe(false);
     expect(afterNew.subscriptions.items['f_local_live']!.updatedAt).toBeGreaterThan(subFloor);
@@ -407,7 +408,7 @@ describe('Stage 3 sync audit regressions (@minipod/core)', () => {
       now: () => now,
     });
     await engineRet.run('manual');
-    const afterRet = parseSyncDocument(remoteBytes);
+    const afterRet = await parseSyncDocumentBytes(remoteBytes);
     // Clean stale item below remote floor MUST NOT resurrect on same lineage!
     expect(afterRet.subscriptions.items['f_gced_while_offline']).toBeUndefined();
   });
@@ -803,7 +804,7 @@ describe('Stage 3 sync audit regressions (@minipod/core)', () => {
     expect(dfHardDeletes).toBe(0);
     expect(dfTrashed.sort()).toEqual(['file_2', 'folder_2']);
     if (dfRead.kind === 'blob') {
-      const mergedDoc = parseSyncDocument(dfRead.bytes);
+      const mergedDoc = await parseSyncDocumentBytes(dfRead.bytes);
       expect(Object.keys(mergedDoc.subscriptions.items).sort()).toEqual(['f_a', 'f_b']);
     }
 
@@ -856,7 +857,7 @@ describe('Stage 3 sync audit regressions (@minipod/core)', () => {
     const rAfterB2 = await driveB2.read(null);
     expect(rAfterB2.kind).toBe('blob');
     if (rAfterB2.kind === 'blob') {
-      expect(Object.keys(parseSyncDocument(rAfterB2.bytes).subscriptions.items).sort()).toEqual(['f_a', 'f_b']);
+      expect(Object.keys((await parseSyncDocumentBytes(rAfterB2.bytes)).subscriptions.items).sort()).toEqual(['f_a', 'f_b']);
     }
 
     // (d) Missing `md5Checksum` falls back to `${id}:${version}` so changes & conflicts are still detected
@@ -1157,7 +1158,7 @@ describe('Stage 3 sync audit regressions (@minipod/core)', () => {
     }
   });
 
-  it('[SYNC-P1-13] 50k progress soft-cap GC never evicts PLAYED above oldestNonPlayed (zero resurrection ping-pong)', () => {
+  it('[SYNC-P1-13 + HOL fix] progress soft-cap GC evicts oldest PLAYED past an ancient IN_PROGRESS and bumps it to floor + 1', () => {
     const now = 1_800_000_000_000;
     const doc: SyncDocument = {
       ...createEmptySyncDocument('d_1', now),
@@ -1171,10 +1172,14 @@ describe('Stage 3 sync audit regressions (@minipod/core)', () => {
         },
       },
     };
-    // Because IN_PROGRESS@100 is older than all PLAYED entries, NO PLAYED entry can be covered by floor -> soft cap preserves all 4
+    // Ancient IN_PROGRESS@100 no longer pins the floor (head-of-line blocking fix): the 2 oldest PLAYED
+    // entries are evicted, the floor rises to 1001, and IN_PROGRESS is preserved & bumped to floor + 1.
     const gced = gcSyncDocument(doc, { nowMs: now, writerDeviceId: 'd_1', maxProgressEntries: 2 });
-    expect(Object.keys(gced.progress.items).sort()).toEqual(['e_inprog', 'e_p1', 'e_p2', 'e_p3']);
-    expect(gced.progress.floor).toBe(0);
+    expect(Object.keys(gced.progress.items).sort()).toEqual(['e_inprog', 'e_p3']);
+    expect(gced.progress.floor).toBe(1001);
+    expect(gced.progress.items['e_inprog']).toMatchObject({ state: 'IN_PROGRESS', positionMs: 5000, updatedAt: 1002, deviceId: 'd_1' });
+    // Idempotent: a second GC pass is a no-op.
+    expect(gcSyncDocument(gced, { nowMs: now, writerDeviceId: 'd_1', maxProgressEntries: 2 })).toEqual(gced);
   });
 
   it('[SYNC-P1-14 & SYNC-P2-08] WebDAV weak/missing ETag & multi-challenge Digest; Gist 404 recreate, updated_at consistency, 403 rate-limit & auto-discovery', async () => {
@@ -1427,6 +1432,6 @@ describe('Stage 3 sync audit regressions (@minipod/core)', () => {
     etag = 'e_changed_again';
     const r3 = await engine.run('periodic');
     expect(r3.uploaded).toBe(true);
-    expect(parseSyncDocument(bytes).devices['d_ro']?.lastSeenAt).toBe(now);
+    expect((await parseSyncDocumentBytes(bytes)).devices['d_ro']?.lastSeenAt).toBe(now);
   });
 });

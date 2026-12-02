@@ -3,6 +3,7 @@
  * plus binary chapter `APIC` slice and local-folder cover image endpoints.
  */
 import {
+  isValidTimelineCutoff,
   MiniPodError,
   type AppSettings,
   type EpisodeFilter,
@@ -356,6 +357,23 @@ export function createApiRoutes(host: PlatformHost, mediaProxy: MediaProxy): Hon
       await host.progress.markPlayed(body.episodeKey, body.played);
       return null;
     }),
+  );
+
+  api.post('/progress/clear-timeline', (c) =>
+    handleApi(c, async () => {
+      const body = await readJsonBody<{ cutoffMs?: number }>(c);
+      // 0 = no-op; anything else must be a positive safe-integer epoch (rejects NaN/Infinity/negative/1e30).
+      if (body.cutoffMs !== 0 && !isValidTimelineCutoff(body.cutoffMs)) {
+        throw new MiniPodError('invalid-argument', 'Invalid clear-timeline payload');
+      }
+      await host.progress.clearTimeline(body.cutoffMs);
+      return null;
+    }),
+  );
+
+  // Registered before `/progress/:episodeKey` so the literal path wins.
+  api.get('/progress/timeline-cutoff', (c) =>
+    handleApi(c, async () => ({ cutoffMs: await host.progress.getTimelineCutoff() })),
   );
 
   api.get('/progress/:episodeKey', (c) =>

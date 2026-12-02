@@ -338,6 +338,20 @@ export function createRestPlatformHost(options?: CreateRestPlatformHostOptions):
           body: { episodeKey, played },
         });
       },
+
+      async clearTimeline(cutoffMs: number): Promise<void> {
+        await client.request(ROUTES.progressClearTimeline.method, ROUTES.progressClearTimeline.path, {
+          body: { cutoffMs },
+        });
+      },
+
+      async getTimelineCutoff(): Promise<number> {
+        const res = await client.request<{ readonly cutoffMs: number }>(
+          ROUTES.progressTimelineCutoff.method,
+          ROUTES.progressTimelineCutoff.path,
+        );
+        return typeof res.cutoffMs === 'number' ? res.cutoffMs : 0;
+      },
     },
 
     playback: {

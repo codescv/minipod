@@ -11,7 +11,7 @@ import {
   type WriteResult,
 } from '../../types';
 import { decodeBase64, encodeBase64 } from '../../util/base64';
-import { gzipCompress, gzipDecompress, isGzipBase64 } from '../../util/gzip';
+import { gzipCompress, gzipDecompress, isGzipBase64, isGzipBytes } from '../../util/gzip';
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8');
@@ -72,8 +72,10 @@ async function isGitHubRateLimit403(resp: HttpResponse): Promise<boolean> {
  * - Uses `If-None-Match` / `ETag` (304 responses do not count against GitHub's rate limit)
  *   and consistent `updated_at` (or normalized ETag) conflict tags across `head`/`read`/`write`.
  * - Fetches `raw_url` **with the same `Authorization` header** whenever `truncated === true`.
- * - Stores raw UTF-8 JSON up to `GIST_GZIP_THRESHOLD_BYTES` (800 KB), and seamlessly switches
- *   to `CompressionStream('gzip')` + Base64 (`H4sI...`) above 800 KB.
+ * - Stores already-gzipped payloads as Base64 (`H4sI...`) without re-compressing; plain JSON payloads
+ *   are stored as raw UTF-8 up to `GIST_GZIP_THRESHOLD_BYTES` (800 KB) and switch to
+ *   `CompressionStream('gzip')` + Base64 above it. `read()` always returns decompressed JSON bytes
+ *   (bounded by `MAX_DECOMPRESSED_SYNC_BYTES`), which `parseSyncDocumentBytes` parses as plain JSON.
  * - Auto-discovers an existing secret Gist containing `SYNC_FILE_NAME` when `gistId` is omitted,
  *   and clears `gistId` on 404 so the next write can recreate cleanly.
  */
@@ -201,12 +203,23 @@ export class GitHubGistProvider implements CloudFileProvider {
     }
     if (isGzipBase64(trimmed)) {
       const compressed = decodeBase64(trimmed);
+      if (typeof DecompressionStream === 'undefined') {
+        // Hand the raw gzip bytes to `parseSyncDocumentBytes`, which maps the missing runtime support
+        // to read-only `sync-schema` (`newerSchemaVersion`) like every other provider, instead of a
+        // retryable `unsupported` error thrown from inside `read()`.
+        return compressed;
+      }
       return gzipDecompress(compressed);
     }
     throw new MiniPodError('sync-schema', 'Unrecognized Gist sync file payload encoding');
   }
 
   private async encodePayload(bytes: Uint8Array): Promise<string> {
+    // Gist `content` is a UTF-8 string: already-gzipped sync payloads (from
+    // `serializeSyncDocumentBytes`) are Base64-encoded as-is (`H4sI...`), never double-gzipped.
+    if (isGzipBytes(bytes)) {
+      return encodeBase64(bytes);
+    }
     if (bytes.byteLength <= this.gzipThresholdBytes) {
       return utf8Decoder.decode(bytes);
     }

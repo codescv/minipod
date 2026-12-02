@@ -8,7 +8,7 @@ import {
   feedKey,
   HLC_MAX_FORWARD_SKEW_MS,
   HybridLogicalClock,
-  parseSyncDocument,
+  parseSyncDocumentBytes,
   serializeSyncDocument,
   SyncEngine,
   TOMBSTONE_TTL_QUEUE_MS,
@@ -223,7 +223,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-android)', () => {
     expect((await store.getEpisodeRecord(ek))?.downloadPath).toBe('/data/ep1.mp3');
     // Remote feed tombstone persisted `deviceId = 'd_remote'` (SYNC-P1-12)
     expect((await store.getFeedRecord(fk))?.deviceId).toBe('d_remote');
-    expect(parseSyncDocument(uploadedBytes!).queue.items[ek]?.removed).toBe(false);
+    expect((await parseSyncDocumentBytes(uploadedBytes!)).queue.items[ek]?.removed).toBe(false);
 
     // Remote unsubscribe (T1) + remote re-queue (T2 > T1) in the same doc keeps active queue item
     const fk2 = feedKey('https://requeue.example/rss');
@@ -671,7 +671,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-android)', () => {
     await bundleA.db.put('queue', { ...oldQRecA!, updatedAt: expiredTombTs, syncDirty: 1 });
     const oldQRecB = await bundleB.db.get('queue', ek);
     await bundleB.db.put('queue', { ...oldQRecB!, updatedAt: oldActiveTs, syncDirty: 0 });
-    const preGcDoc = parseSyncDocument(safFiles.get(safUri)!.bytes);
+    const preGcDoc = await parseSyncDocumentBytes(safFiles.get(safUri)!.bytes);
     const devB = (await bundleB.syncStore.getSyncState()).deviceId;
     safFiles.set(safUri, {
       bytes: serializeSyncDocument({
@@ -692,7 +692,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-android)', () => {
     });
     await bundleA.syncStore.setSyncState({ remoteEtag: null });
     await bundleA.host.sync.syncNow();
-    const postGcDoc = parseSyncDocument(safFiles.get(safUri)!.bytes);
+    const postGcDoc = await parseSyncDocumentBytes(safFiles.get(safUri)!.bytes);
     expect(postGcDoc.queue.floor).toBeGreaterThanOrEqual(expiredTombTs);
     expect(postGcDoc.queue.items[ek]).toBeUndefined();
 
@@ -714,7 +714,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-android)', () => {
     // onDecisions deduplicates `resumeHints` AND emits progress-only + unsub-only events (SYNC-P1-07)
     const progEventsB: HostEvent[] = [];
     const unsubProgEv = bundleB.host.subscribe((e) => progEventsB.push(e));
-    const curDoc = parseSyncDocument(safFiles.get(safUri)!.bytes);
+    const curDoc = await parseSyncDocumentBytes(safFiles.get(safUri)!.bytes);
     const tProg = Date.now() + 20_000;
     const ekOther = episodeKey(feed.feedKey, 'ep-other');
     safFiles.set(safUri, {
@@ -760,7 +760,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-android)', () => {
 
     // Unsubscribe-only remote change emits `feeds-changed`
     progEventsB.length = 0;
-    const curDoc2 = parseSyncDocument(safFiles.get(safUri)!.bytes);
+    const curDoc2 = await parseSyncDocumentBytes(safFiles.get(safUri)!.bytes);
     safFiles.set(safUri, {
       bytes: serializeSyncDocument({
         ...curDoc2,
@@ -1118,7 +1118,7 @@ describe('Stage 3 sync audit regressions (@minipod/host-android)', () => {
     expect((await storeConc.getFeedRecord(fkEq))?.syncDirty).toBe(0); // clean == row NOT falsely dirtied
     expect((await storeConc.getProgress(ekP))?.positionMs).toBe(45_000);
     expect((await storeConc.getProgress(ekM))?.state).toBe('PLAYED');
-    const uploadedConc = parseSyncDocument(cloudBytes);
+    const uploadedConc = await parseSyncDocumentBytes(cloudBytes);
     expect(uploadedConc.subscriptions.items[fkU]?.deleted).toBe(true);
     expect(uploadedConc.progress.items[ekP]?.positionMs).toBe(45_000);
     expect(uploadedConc.progress.items[ekM]?.state).toBe('PLAYED');

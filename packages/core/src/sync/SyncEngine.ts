@@ -8,6 +8,7 @@ import type {
   HlcMs,
   LocalSyncSnapshot,
   MiniPodErrorShape,
+  ProgressRestamp,
   SyncDevice,
   SyncDocument,
   SyncReason,
@@ -16,14 +17,15 @@ import type {
   SyncStore,
 } from '../types';
 import { SYNC_SCHEMA_ID, SYNC_SCHEMA_VERSION } from '../types';
-import { gcSyncDocument } from './gc';
+import { gcSyncDocument, type SyncGcOptions } from './gc';
 import type { HybridLogicalClock } from './hlc';
 import { mergeSyncDocuments } from './merge';
 import {
   computeEntityMapsHlcMax,
   entityMapsEqual,
-  parseSyncDocument,
-  serializeSyncDocument,
+  normalizeProgressMap,
+  parseSyncDocumentBytes,
+  serializeSyncDocumentBytes,
 } from './schema';
 
 const MAX_CONFLICT_ATTEMPTS = 3;
@@ -45,6 +47,8 @@ export interface SyncEngineDeps {
    * so file-capable hosts can archive `minipod-sync-v1.json.corrupt-<ts>` without overwriting.
    */
   readonly onCorruptRemote?: (bytes: Uint8Array, error: MiniPodError) => void | Promise<void>;
+  /** Writer-side GC overrides (tests / tuning); `nowMs` and `writerDeviceId` are always supplied by the engine. */
+  readonly gcOptions?: Omit<SyncGcOptions, 'nowMs' | 'writerDeviceId'>;
 }
 
 export interface SyncRunResult {
@@ -58,8 +62,24 @@ function countDirty(snap: LocalSyncSnapshot): number {
   return (
     snap.dirty.subscriptions.size +
     snap.dirty.queue.size +
-    snap.dirty.progress.size
+    snap.dirty.progress.size +
+    (snap.dirty.timelineCutoff ? 1 : 0)
   );
+}
+
+/**
+ * Progress entries whose `updatedAt` writer-side GC bumped (retained non-`PLAYED` at/below the new
+ * `progress.floor` -> `floor + 1`), so the engine can persist them locally after a successful upload.
+ */
+function collectGcProgressRestamps(before: SyncDocument, after: SyncDocument): ProgressRestamp[] {
+  const restamps: ProgressRestamp[] = [];
+  for (const [episodeKey, p] of Object.entries(after.progress.items)) {
+    const prev = before.progress.items[episodeKey];
+    if (prev && prev.updatedAt !== p.updatedAt) {
+      restamps.push({ episodeKey, fromUpdatedAt: prev.updatedAt, toUpdatedAt: p.updatedAt });
+    }
+  }
+  return restamps;
 }
 
 function hasDirtyBelowFloors(
@@ -88,7 +108,8 @@ function shouldNotifyDecisions(decisions: ApplyDecisions): boolean {
     Boolean(
       decisions.changed?.subscriptions ||
         decisions.changed?.queue ||
-        decisions.changed?.progress,
+        decisions.changed?.progress ||
+        decisions.changed?.timelineCutoffMs !== undefined,
     )
   );
 }
@@ -112,6 +133,7 @@ function buildLocalSyncDocument(
   };
   const entityHlc = computeEntityMapsHlcMax(snap.maps);
   const hlcMax = Math.max(hlcCurrent, state.hlcLast, entityHlc);
+  const timelineCutoffMs = snap.maps.timelineCutoffMs ?? 0;
 
   return {
     schema: SYNC_SCHEMA_ID,
@@ -123,7 +145,9 @@ function buildLocalSyncDocument(
     devices,
     subscriptions: snap.maps.subscriptions,
     queue: snap.maps.queue,
-    progress: snap.maps.progress,
+    // Canonical slim `PLAYED` form regardless of how the store materialised rows (zero ping-pong).
+    progress: normalizeProgressMap(snap.maps.progress),
+    ...(timelineCutoffMs > 0 ? { timelineCutoffMs } : {}),
   };
 }
 
@@ -184,6 +208,7 @@ export class SyncEngine {
   private readonly onStatusChanged?: (status: SyncStatus) => void;
   private readonly onDecisions?: (decisions: ApplyDecisions) => void | Promise<void>;
   private readonly onCorruptRemote?: (bytes: Uint8Array, error: MiniPodError) => void | Promise<void>;
+  private readonly gcOptions: Omit<SyncGcOptions, 'nowMs' | 'writerDeviceId'>;
 
   private syncing = false;
   private providerEpoch = 0;
@@ -217,6 +242,7 @@ export class SyncEngine {
     if (deps.onCorruptRemote !== undefined) {
       this.onCorruptRemote = deps.onCorruptRemote;
     }
+    this.gcOptions = deps.gcOptions ?? {};
   }
 
   getProvider(): CloudFileProvider | null {
@@ -562,7 +588,7 @@ export class SyncEngine {
         } else {
           // `blob`
           try {
-            remoteDoc = parseSyncDocument(readResult.bytes);
+            remoteDoc = await parseSyncDocumentBytes(readResult.bytes);
           } catch (parseErr) {
             const schemaErr = MiniPodError.wrap(parseErr, 'sync-schema');
             // Never overwrite a corrupt or newer-schema remote document (§9.3)
@@ -745,6 +771,7 @@ export class SyncEngine {
         };
 
         const gced = gcSyncDocument(withFreshWriter, {
+          ...this.gcOptions,
           nowMs: attemptNow,
           writerDeviceId: state.deviceId,
         });
@@ -763,7 +790,7 @@ export class SyncEngine {
           hlcMax: nextHlcMax,
         };
 
-        const payload = serializeSyncDocument(docToUpload);
+        const payload = await serializeSyncDocumentBytes(docToUpload);
         const writeRes = await provider.write(payload, currentEtag, cycleAbort.signal);
         if (isStale()) return await returnStale();
 
@@ -773,6 +800,13 @@ export class SyncEngine {
           // `newFloors` by GC are marked clean before `purgeBelowFloors` deletes them (SYNC-P1-04).
           await this.store.markClean(withFreshWriter);
           if (isStale()) return await returnStale();
+          // Persist GC `updatedAt` bumps of retained non-PLAYED progress so a later 304 + dirty upload
+          // never re-emits the stale pre-bump `updatedAt <= progress.floor`.
+          const gcRestamps = collectGcProgressRestamps(withFreshWriter, gced);
+          if (gcRestamps.length > 0 && this.store.applyProgressRestamps) {
+            await this.store.applyProgressRestamps(gcRestamps);
+            if (isStale()) return await returnStale();
+          }
           const newFloors = {
             subscriptions: docToUpload.subscriptions.floor,
             queue: docToUpload.queue.floor,

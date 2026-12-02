@@ -16,8 +16,11 @@ import {
   generateDeviceId,
   HLC_MAX_FORWARD_SKEW_MS,
   HybridLogicalClock,
+  isValidTimelineCutoff,
   MiniPodError,
+  normalizeSyncProgress,
   pickProgress,
+  syncProgressEqual,
   toSyncQueueEntry,
   type ApplyDecisions,
   type Chapter,
@@ -37,6 +40,7 @@ import {
   type ParsedEpisode,
   type ParsedFeed,
   type ProgressRecord,
+  type ProgressRestamp,
   type QueueEntry,
   type QueueRow,
   type QueueStub,
@@ -169,8 +173,9 @@ function subscriptionFullyMatches(
   return true;
 }
 
+/** Canonical slim sync form of a local progress record (`PLAYED` drops identity/duration, never `playedAt: null`). */
 function idbProgressToSyncProgress(p: IdbProgressRecord): SyncProgress {
-  return {
+  return normalizeSyncProgress({
     feedKey: p.feedKey,
     positionMs: p.positionMs,
     state: p.state,
@@ -179,7 +184,12 @@ function idbProgressToSyncProgress(p: IdbProgressRecord): SyncProgress {
     deviceId: p.deviceId,
     ...(p.identity !== undefined ? { identity: p.identity } : {}),
     ...(p.durationMs !== undefined ? { durationMs: p.durationMs } : {}),
-  };
+  });
+}
+
+function timelineCutoffOf(row: IdbSyncStateRecord | undefined): { readonly cutoffMs: EpochMs; readonly dirty: boolean } {
+  const cutoffMs = row?.timelineCutoffMs ?? 0;
+  return { cutoffMs, dirty: cutoffMs > 0 && row?.timelineCutoffDirty === 1 };
 }
 
 function toSyncStateModel(row: IdbSyncStateRecord): SyncState {
@@ -408,6 +418,9 @@ export class IdbSyncStore implements SyncStore {
       ...(remoteDevices !== undefined ? { remoteDevices } : {}),
       ...(lastRemoteFingerprint !== undefined ? { lastRemoteFingerprint } : {}),
       ...(pendingLineageReset ? { pendingLineageReset: true } : {}),
+      // Timeline watermark is owned by `advanceTimelineCutoff` / `applyMerged` / `markClean`.
+      ...(current.timelineCutoffMs !== undefined ? { timelineCutoffMs: current.timelineCutoffMs } : {}),
+      ...(current.timelineCutoffDirty !== undefined ? { timelineCutoffDirty: current.timelineCutoffDirty } : {}),
     };
 
     await store.put(updated);
@@ -416,11 +429,12 @@ export class IdbSyncStore implements SyncStore {
   }
 
   async getDirtyCount(): Promise<number> {
-    const tx = this.db.transaction(['feeds', 'queue', 'progress'], 'readonly');
-    const [dirtyFeeds, dirtyQueueCount, dirtyProgCount] = await Promise.all([
+    const tx = this.db.transaction(['feeds', 'queue', 'progress', 'syncState'], 'readonly');
+    const [dirtyFeeds, dirtyQueueCount, dirtyProgCount, stateRow] = await Promise.all([
       tx.objectStore('feeds').index('bySyncDirty').getAll(1),
       tx.objectStore('queue').index('bySyncDirty').count(1),
       tx.objectStore('progress').index('bySyncDirty').count(1),
+      tx.objectStore('syncState').get(1),
     ]);
     await tx.done;
     let dirtySubsCount = 0;
@@ -433,7 +447,37 @@ export class IdbSyncStore implements SyncStore {
         dirtySubsCount += 1;
       }
     }
-    return dirtySubsCount + dirtyQueueCount + dirtyProgCount;
+    const cutoffDirty = timelineCutoffOf(stateRow).dirty ? 1 : 0;
+    return dirtySubsCount + dirtyQueueCount + dirtyProgCount + cutoffDirty;
+  }
+
+  /** Current synced 「全部标为已播」 timeline watermark (`0` when never cleared). */
+  async getTimelineCutoff(): Promise<EpochMs> {
+    const tx = this.db.transaction(['syncState'], 'readonly');
+    const row = await tx.objectStore('syncState').get(1);
+    await tx.done;
+    return timelineCutoffOf(row).cutoffMs;
+  }
+
+  /**
+   * Monotone-max advance of the local timeline watermark. Returns `true` (and marks it sync-dirty)
+   * only when `cutoffMs` is strictly greater than the stored value.
+   */
+  async advanceTimelineCutoff(cutoffMs: EpochMs): Promise<boolean> {
+    if (!isValidTimelineCutoff(cutoffMs)) return false;
+    const next = Math.trunc(cutoffMs);
+    const tx = this.db.transaction(['syncState'], 'readwrite');
+    const store = tx.objectStore('syncState');
+    const current = await this.ensureStateInStore(store);
+    let advanced = false;
+    if (next > (current.timelineCutoffMs ?? 0)) {
+      const updated: IdbSyncStateRecord = { ...current, timelineCutoffMs: next, timelineCutoffDirty: 1 };
+      await store.put(updated);
+      this.cachedSyncState = updated;
+      advanced = true;
+    }
+    await tx.done;
+    return advanced;
   }
 
   async loadLocalDoc(): Promise<LocalSyncSnapshot> {
@@ -520,11 +564,14 @@ export class IdbSyncStore implements SyncStore {
       }
     }
 
+    const cutoff = timelineCutoffOf(stateRow);
+
     return {
       maps: {
         subscriptions: { floor: stateRow.floorSubscriptions, items: subItems },
         queue: { floor: stateRow.floorQueue, items: queueItems },
         progress: { floor: stateRow.floorProgress, items: progItems },
+        ...(cutoff.cutoffMs > 0 ? { timelineCutoffMs: cutoff.cutoffMs } : {}),
       },
       device: {
         name: stateRow.deviceName,
@@ -535,6 +582,7 @@ export class IdbSyncStore implements SyncStore {
         subscriptions: dirtySubs,
         queue: dirtyQueue,
         progress: dirtyProg,
+        ...(cutoff.dirty ? { timelineCutoff: true } : {}),
       },
     };
   }
@@ -1031,14 +1079,12 @@ export class IdbSyncStore implements SyncStore {
           if (preP.syncDirty === 1 && coreMatch) {
             continue;
           }
+          // Compare in canonical slim form: a slim remote `PLAYED` entry (no identity/durationMs,
+          // implicit `playedAt === updatedAt`) equals the fat local record -> no rewrite, no event.
           if (
             preP.syncDirty === 0 &&
             coreMatch &&
-            preP.deviceId === winP.deviceId &&
-            preP.feedKey === winP.feedKey &&
-            preP.durationMs === winP.durationMs &&
-            (preP.playedAt ?? null) === (winP.playedAt ?? null) &&
-            preP.identity === winP.identity
+            syncProgressEqual(idbProgressToSyncProgress(preP), winP)
           ) {
             continue;
           }
@@ -1064,8 +1110,17 @@ export class IdbSyncStore implements SyncStore {
         // so an unreplayed newer native playback checkpoint still wins reconciliation (SYNC-P0-03).
         localWrittenAt: Math.min(writeWallMs, winP.updatedAt),
         syncDirty: 0,
-        ...(winP.identity !== undefined ? { identity: winP.identity } : {}),
-        ...(winP.durationMs !== undefined ? { durationMs: winP.durationMs } : {}),
+        // Slim `PLAYED` winners carry no identity/durationMs: keep the local values instead of dropping them.
+        ...(winP.identity !== undefined
+          ? { identity: winP.identity }
+          : winP.state === 'PLAYED' && preP?.identity !== undefined
+            ? { identity: preP.identity }
+            : {}),
+        ...(winP.durationMs !== undefined
+          ? { durationMs: winP.durationMs }
+          : winP.state === 'PLAYED' && preP?.durationMs !== undefined
+            ? { durationMs: preP.durationMs }
+            : {}),
       };
       progressMap.set(epKey, nextP);
       await progressStore.put(nextP);
@@ -1095,8 +1150,20 @@ export class IdbSyncStore implements SyncStore {
 
     // Raise floors monotonically and persist bounded local HLC inside the same transaction
     const maxAllowedHlc = writeWallMs + HLC_MAX_FORWARD_SKEW_MS;
+    // Timeline watermark: monotone max (never regresses a newer local, possibly dirty, value).
+    const mergedCutoff = isValidTimelineCutoff(merged.timelineCutoffMs)
+      ? Math.trunc(merged.timelineCutoffMs)
+      : 0;
+    const advancedTimelineCutoff =
+      mergedCutoff > (stateRow.timelineCutoffMs ?? 0) ? mergedCutoff : undefined;
+    // A dirty local watermark strictly above the merged one can only come from a `clearTimeline`
+    // that raced `provider.read()` (merged >= the loaded local value): re-merge in-cycle.
+    if (timelineCutoffOf(stateRow).dirty && (stateRow.timelineCutoffMs ?? 0) > mergedCutoff) {
+      hasConcurrentLocalEdits = true;
+    }
     const nextState: IdbSyncStateRecord = {
       ...stateRow,
+      ...(advancedTimelineCutoff !== undefined ? { timelineCutoffMs: advancedTimelineCutoff } : {}),
       floorSubscriptions: Math.max(stateRow.floorSubscriptions, merged.subscriptions.floor),
       floorQueue: Math.max(stateRow.floorQueue, merged.queue.floor),
       floorProgress: Math.max(stateRow.floorProgress, merged.progress.floor),
@@ -1122,13 +1189,14 @@ export class IdbSyncStore implements SyncStore {
         queue: queueChanged,
         progress: progressChanged,
         progressEpisodeKeys: [...changedProgressKeys],
+        ...(advancedTimelineCutoff !== undefined ? { timelineCutoffMs: advancedTimelineCutoff } : {}),
       },
       hasConcurrentLocalEdits,
     };
   }
 
   async markClean(pushed: SyncEntityMaps): Promise<void> {
-    const tx = this.db.transaction(['feeds', 'queue', 'progress'], 'readwrite');
+    const tx = this.db.transaction(['feeds', 'queue', 'progress', 'syncState'], 'readwrite');
     const feedsStore = tx.objectStore('feeds');
     const queueStore = tx.objectStore('queue');
     const progStore = tx.objectStore('progress');
@@ -1154,6 +1222,34 @@ export class IdbSyncStore implements SyncStore {
       }
     }
 
+    // Clear the watermark dirty flag only when the pushed value covers the local one (a cutoff
+    // advanced concurrently during upload stays dirty for the next cycle).
+    const syncStateStore = tx.objectStore('syncState');
+    const stateRow = await syncStateStore.get(1);
+    if (
+      stateRow &&
+      stateRow.timelineCutoffDirty === 1 &&
+      (stateRow.timelineCutoffMs ?? 0) <= (pushed.timelineCutoffMs ?? 0)
+    ) {
+      const updated: IdbSyncStateRecord = { ...stateRow, timelineCutoffDirty: 0 };
+      await syncStateStore.put(updated);
+      this.cachedSyncState = updated;
+    }
+
+    await tx.done;
+  }
+
+  async applyProgressRestamps(restamps: readonly ProgressRestamp[]): Promise<void> {
+    if (restamps.length === 0) return;
+    const tx = this.db.transaction(['progress'], 'readwrite');
+    const progStore = tx.objectStore('progress');
+    for (const r of restamps) {
+      if (r.toUpdatedAt <= r.fromUpdatedAt) continue;
+      const localP = await progStore.get(r.episodeKey);
+      if (localP && localP.state !== 'PLAYED' && localP.updatedAt === r.fromUpdatedAt) {
+        await progStore.put({ ...localP, updatedAt: r.toUpdatedAt });
+      }
+    }
     await tx.done;
   }
 
@@ -1196,6 +1292,11 @@ export class IdbSyncStore implements SyncStore {
             await chaptersStore.delete(ep.episodeKey);
           }
           await feedsStore.delete(f.feedKey);
+          // NOTE: progress rows of the hard-deleted feed are intentionally KEPT. Clean local progress
+          // must mirror the remote map 1:1 (a 304 + dirty upload is built from local rows only), so a
+          // local-only delete would silently drop them remotely without raising `progress.floor` and
+          // ping-pong with replicas that still hold them. Slim PLAYED rows are bounded by the
+          // `PROGRESS_MAX_ENTRIES` soft cap and leave via `progress.floor` eviction instead.
         }
       }
     }
@@ -1231,7 +1332,7 @@ export class IdbSyncStore implements SyncStore {
    * transaction so switching/configuring a new sync provider pushes all local state.
    */
   async markAllDirty(): Promise<void> {
-    const tx = this.db.transaction(['feeds', 'queue', 'progress'], 'readwrite');
+    const tx = this.db.transaction(['feeds', 'queue', 'progress', 'syncState'], 'readwrite');
     const feedsStore = tx.objectStore('feeds');
     const queueStore = tx.objectStore('queue');
     const progStore = tx.objectStore('progress');
@@ -1262,6 +1363,14 @@ export class IdbSyncStore implements SyncStore {
       if (p.syncDirty !== 1) {
         await progStore.put({ ...p, syncDirty: 1 });
       }
+    }
+
+    const syncStateStore = tx.objectStore('syncState');
+    const stateRow = await syncStateStore.get(1);
+    if (stateRow && (stateRow.timelineCutoffMs ?? 0) > 0 && stateRow.timelineCutoffDirty !== 1) {
+      const updated: IdbSyncStateRecord = { ...stateRow, timelineCutoffDirty: 1 };
+      await syncStateStore.put(updated);
+      this.cachedSyncState = updated;
     }
 
     await tx.done;

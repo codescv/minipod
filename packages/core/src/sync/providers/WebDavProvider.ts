@@ -13,6 +13,10 @@ import type {
   WriteResult,
 } from '../../types';
 import { bytesToHex } from '../../util/sha1';
+import { isGzipBytes } from '../../util/gzip';
+
+/** `Accept` for sync-file GETs: compact JSON or gzip (`application/octet-stream`) bodies. */
+export const WEBDAV_READ_ACCEPT = 'application/json, application/octet-stream;q=0.9, */*;q=0.8';
 
 export interface WebDavProviderDeps {
   readonly fileUrl: string;
@@ -179,7 +183,8 @@ function buildDigestAuthorization(
 }
 
 /**
- * WebDAV `CloudFileProvider` storing raw UTF-8 JSON (never gzipped) with native
+ * WebDAV `CloudFileProvider` storing the sync payload bytes verbatim (compact JSON, or gzip bytes
+ * from `serializeSyncDocumentBytes` — sent as `application/octet-stream`, never re-encoded) with native
  * `ETag`, `If-None-Match`, and `If-Match` / `If-None-Match: *` preconditions
  * (ARCHITECTURE.md §7.1, §8.2).
  */
@@ -315,7 +320,8 @@ export class WebDavProvider implements CloudFileProvider {
 
   async read(ifNoneMatch: string | null, signal?: AbortSignal): Promise<ReadResult> {
     const headers: Record<string, string> = {
-      Accept: 'application/json',
+      // Gzip payloads are stored as `application/octet-stream`: never let strict servers 406 them.
+      Accept: WEBDAV_READ_ACCEPT,
     };
     if (ifNoneMatch !== null) {
       headers['If-None-Match'] = ifNoneMatch;
@@ -352,7 +358,9 @@ export class WebDavProvider implements CloudFileProvider {
   async write(bytes: Uint8Array, ifMatch: string | null, signal?: AbortSignal): Promise<WriteResult> {
     try {
       const headers: Record<string, string> = {
-        'Content-Type': 'application/json; charset=utf-8',
+        // Gzip payloads are opaque binary: never label them as UTF-8 JSON (and never set
+        // `Content-Encoding`, so servers/clients cannot transparently inflate them).
+        'Content-Type': isGzipBytes(bytes) ? 'application/octet-stream' : 'application/json; charset=utf-8',
       };
       if (ifMatch === null) {
         // Avoid `If-None-Match: *` 412 deadlock when remote already exists without a strong ETag (SYNC-P1-14).
