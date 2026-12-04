@@ -5,10 +5,9 @@
   "description": "MiniPod — ultra-minimalist podcast app (Android + PC Web App) with every AntennaPod discovery/feed source and zero-cost cloud file sync. 100% TypeScript, zero native Node addons.",
   "license": "MIT",
   "type": "module",
-  "packageManager": "pnpm@10.32.1",
   "engines": {
     "node": ">=22.5.0",
-    "pnpm": ">=10"
+    "pnpm": ">=10.34.5"
   },
   "scripts": {
     "typecheck": "pnpm -r exec tsc --noEmit",

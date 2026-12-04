@@ -73,7 +73,7 @@ minipod/
 
 ### Prerequisites
 - **Node.js `>= 22.5.0`** (tested on `v22.22.1`; required for built-in `node:sqlite`)
-- **pnpm `>= 10`** (tested on `10.32.1`)
+- **pnpm `>= 10.34.5`** (unpinned; uses local latest pnpm)
 
 ### Install, Build & Run
 
