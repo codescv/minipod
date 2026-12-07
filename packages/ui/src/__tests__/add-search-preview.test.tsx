@@ -56,11 +56,38 @@ describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / O
     });
     expect((await host.feeds.list()).length).toBe(initialSubCount);
 
-    // Context menu Add-to-Queue on episode 1 in FeedPreview also works without subscribing
+    // Context menu Add-to-Queue on episode 1 in FeedPreview also works without subscribing,
+    // and is silent: NO pop-up snackbar (v0.1.40)
+    const queueKeysBefore = new Set((await host.queue.list()).map((r) => r.episode.episodeKey));
     fireEvent.contextMenu(screen.getByTestId('preview-ep-row-1'), { clientX: 160, clientY: 220 });
     expect(await screen.findByTestId('preview-ep-context-menu')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('preview-ep-queue-1'));
-    expect(await screen.findByTestId('snackbar')).toHaveTextContent('Added to queue');
+    let addedKey = '';
+    await waitFor(async () => {
+      const added = (await host.queue.list()).filter(
+        (r) => !queueKeysBefore.has(r.episode.episodeKey),
+      );
+      expect(added).toHaveLength(1);
+      addedKey = added[0]!.episode.episodeKey;
+    });
+    expect(screen.queryByTestId('snackbar')).toBeNull();
+    expect((await host.feeds.list()).length).toBe(initialSubCount);
+
+    // Context menu `Play next` on episode 1 moves it to the queue head, also with NO snackbar
+    const idxBeforePlayNext = (await host.queue.list()).findIndex(
+      (r) => r.episode.episodeKey === addedKey,
+    );
+    expect(idxBeforePlayNext).toBeGreaterThan(1);
+    fireEvent.contextMenu(screen.getByTestId('preview-ep-row-1'), { clientX: 160, clientY: 260 });
+    expect(await screen.findByTestId('preview-ep-context-menu')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('preview-ep-play-next-1'));
+    await waitFor(async () => {
+      const q = await host.queue.list();
+      const idx = q.findIndex((r) => r.episode.episodeKey === addedKey);
+      expect(idx).toBeGreaterThanOrEqual(0);
+      expect(idx).toBeLessThanOrEqual(1);
+    });
+    expect(screen.queryByTestId('snackbar')).toBeNull();
     expect((await host.feeds.list()).length).toBe(initialSubCount);
 
     // Swipe-left on episode 0 in FeedPreview triggers Play Next with in-place row Undo (no snackbar)

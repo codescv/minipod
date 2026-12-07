@@ -489,14 +489,7 @@ const PreviewEpisodeRow = memo(function PreviewEpisodeRow({
     try {
       await host.queue.playNext(epKey);
       await onQueueChanged();
-      showSnackbar(t('detail.addedPlayNext'), {
-        action: {
-          label: t('common.undo'),
-          run: () => {
-            void host.queue.remove(epKey).then(onQueueChanged);
-          },
-        },
-      });
+      // v0.1.40: silent — no pop-up snackbar when adding to the queue head.
     } catch (err) {
       showSnackbar(err instanceof Error ? err.message : String(err));
     }
@@ -530,15 +523,8 @@ const PreviewEpisodeRow = memo(function PreviewEpisodeRow({
       if (inQueue) {
         await host.queue.remove(epKey);
       } else {
+        // v0.1.40: silent — no pop-up snackbar when adding to the queue.
         await host.queue.add(epKey);
-        showSnackbar(t('detail.addedToQueue'), {
-          action: {
-            label: t('common.undo'),
-            run: () => {
-              void host.queue.remove(epKey).then(onQueueChanged);
-            },
-          },
-        });
       }
       await onQueueChanged();
     } catch (err) {

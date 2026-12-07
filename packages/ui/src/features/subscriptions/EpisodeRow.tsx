@@ -198,20 +198,8 @@ export const EpisodeRow = memo(function EpisodeRow({
     }
     await host.queue.add(episode.episodeKey);
     onChanged();
-    showSnackbar(t('detail.addedToQueue'), {
-      action: {
-        label: t('common.undo'),
-        run: () => {
-          void (async () => {
-            await host.queue.remove(episode.episodeKey);
-            if (removeWhenQueued) {
-              onUndoRemove?.(episode.episodeKey);
-            }
-            onChanged();
-          })();
-        },
-      },
-    });
+    // v0.1.40: adding to the queue is silent — no pop-up snackbar (the row's queue state
+    // reflects the change; swipe gestures keep their in-place row Undo).
   };
 
   const handleToggleQueue = async () => {

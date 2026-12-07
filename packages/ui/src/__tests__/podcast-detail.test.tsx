@@ -138,13 +138,13 @@ describe('Podcast Detail, Gesture-Driven EpisodeRow & RFC 5005 Pagination', () =
     expect(screen.queryByTestId(`ep-download-${ep39.episodeKey}`)).not.toBeInTheDocument();
     expect(screen.queryByTestId(`ep-mark-played-${ep39.episodeKey}`)).not.toBeInTheDocument();
 
-    // Add to queue from context menu and verify Undo / toggle
+    // Add to queue from context menu: silent (NO pop-up snackbar, v0.1.40), then toggle back
     fireEvent.click(screen.getByTestId(`ep-queue-btn-${ep39.episodeKey}`));
-    expect(await screen.findByTestId('snackbar')).toHaveTextContent('Added to queue');
     await waitFor(async () => {
       const q = await host.queue.list();
       expect(q.some((r) => r.episode.episodeKey === ep39.episodeKey)).toBe(true);
     });
+    expect(screen.queryByTestId('snackbar')).toBeNull();
 
     // Remove from queue via right-click context menu
     fireEvent.contextMenu(screen.getByTestId(`episode-row-${ep39.episodeKey}`), {
@@ -158,6 +158,37 @@ describe('Podcast Detail, Gesture-Driven EpisodeRow & RFC 5005 Pagination', () =
     await waitFor(async () => {
       const q = await host.queue.list();
       expect(q.some((r) => r.episode.episodeKey === ep39.episodeKey)).toBe(false);
+    });
+
+    // `加入队列` inside `episode-detail-sheet` also adds silently (NO snackbar), then toggle back
+    fireEvent.contextMenu(screen.getByTestId(`episode-row-${ep39.episodeKey}`), {
+      clientX: 200,
+      clientY: 260,
+    });
+    fireEvent.click(await screen.findByTestId(`ep-view-details-${ep39.episodeKey}`));
+    expect(await screen.findByTestId('episode-detail-sheet')).toHaveTextContent(ep39.title);
+    expect(screen.getByTestId(`ep-detail-queue-${ep39.episodeKey}`)).toHaveTextContent(
+      'Add to queue',
+    );
+    fireEvent.click(screen.getByTestId(`ep-detail-queue-${ep39.episodeKey}`));
+    await waitFor(async () => {
+      const q = await host.queue.list();
+      expect(q.some((r) => r.episode.episodeKey === ep39.episodeKey)).toBe(true);
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId(`ep-detail-queue-${ep39.episodeKey}`)).toHaveTextContent(
+        'Remove from queue',
+      );
+    });
+    expect(screen.queryByTestId('snackbar')).toBeNull();
+    fireEvent.click(screen.getByTestId(`ep-detail-queue-${ep39.episodeKey}`));
+    await waitFor(async () => {
+      const q = await host.queue.list();
+      expect(q.some((r) => r.episode.episodeKey === ep39.episodeKey)).toBe(false);
+    });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByTestId('episode-detail-sheet')).not.toBeInTheDocument();
     });
 
     // Clicking `ep-view-details-*` opens `episode-detail-sheet` with Shownotes, Play/Pause, and Queue toggle

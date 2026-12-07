@@ -208,6 +208,54 @@ describe('Subscriptions, Unplayed Timeline, Conditional Manage Downloads & LIFO 
     expect(screen.queryByTestId('subs-timeline-load-more')).not.toBeInTheDocument();
   });
 
+  it('adds a Latest Episodes timeline episode to the queue via context menu / details sheet silently (removed from timeline, NO pop-up snackbar)', async () => {
+    const { host } = renderMiniPod({ width: 1024 });
+
+    expect(await screen.findByText('Syntax & Signal')).toBeInTheDocument();
+    await screen.findByTestId('subs-timeline-section');
+    await waitFor(() => {
+      expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('4');
+    });
+    expect(screen.queryByTestId('snackbar')).toBeNull();
+
+    // Context menu `Add to queue` on the first timeline row
+    const rows = within(screen.getByTestId('subs-timeline-list')).getAllByTestId(/^episode-row-/);
+    const firstKey = rows[0]!.getAttribute('data-testid')!.replace('episode-row-', '');
+    const secondKey = rows[1]!.getAttribute('data-testid')!.replace('episode-row-', '');
+    fireEvent.contextMenu(rows[0]!, { clientX: 180, clientY: 220 });
+    expect(await screen.findByTestId('ep-context-menu')).toBeInTheDocument();
+    expect(screen.getByTestId(`ep-queue-btn-${firstKey}`)).toHaveTextContent('Add to queue');
+    fireEvent.click(screen.getByTestId(`ep-queue-btn-${firstKey}`));
+
+    await waitFor(async () => {
+      const q = await host.queue.list();
+      expect(q.some((r) => r.episode.episodeKey === firstKey)).toBe(true);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId(`episode-row-${firstKey}`)).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('3');
+    expect(screen.queryByTestId('snackbar')).toBeNull();
+
+    // `Add to queue` from the episode details sheet is silent too
+    fireEvent.contextMenu(screen.getByTestId(`episode-row-${secondKey}`), {
+      clientX: 180,
+      clientY: 220,
+    });
+    fireEvent.click(await screen.findByTestId(`ep-view-details-${secondKey}`));
+    expect(await screen.findByTestId('episode-detail-sheet')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId(`ep-detail-queue-${secondKey}`));
+    await waitFor(async () => {
+      const q = await host.queue.list();
+      expect(q.some((r) => r.episode.episodeKey === secondKey)).toBe(true);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId(`episode-row-${secondKey}`)).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('2');
+    expect(screen.queryByTestId('snackbar')).toBeNull();
+  });
+
   it('conditionally displays Manage Downloads button in top-right appbar ONLY when >= 1 downloaded episode exists and opens DownloadsPage to delete downloads with swipe hint', async () => {
     const { host } = renderMiniPod({
       width: 1024,
