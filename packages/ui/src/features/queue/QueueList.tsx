@@ -49,7 +49,7 @@ import {
 } from '../../player/usePlayer';
 import { useEpisodeDownloadStatus } from '../../hooks/useEpisodeDownloadStatus';
 import { useListReloadFilter } from '../../hooks/useListReloadFilter';
-import { showSnackbar, useSnackbarStore } from '../../stores/snackbar';
+import { INLINE_UNDO_DURATION_MS, showSnackbar, useSnackbarStore } from '../../stores/snackbar';
 import {
   applyDownloadProgressToViewCache,
   applyDownloadStateToViewCache,
@@ -524,7 +524,7 @@ export function QueueList() {
       undoTimerRef.current = setTimeout(() => {
         undoTimerRef.current = null;
         setPendingUndo(null);
-      }, 4500);
+      }, INLINE_UNDO_DURATION_MS);
       await host.queue.remove(target.episode.episodeKey);
       await loadQueue();
     },

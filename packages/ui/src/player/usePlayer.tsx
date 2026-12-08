@@ -1275,7 +1275,6 @@ export function PlayerProvider({
                 engine.seekTo(remotePosMs);
               },
             },
-            durationMs: 8000,
           },
         );
         return;
@@ -1303,7 +1302,6 @@ export function PlayerProvider({
               void host.sync.undoResume(event.episodeKey, previousPositionMs).catch(() => undefined);
             },
           },
-          durationMs: 8000,
         },
       );
     }

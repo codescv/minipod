@@ -80,7 +80,13 @@ export {
 } from './app/back';
 export { useRouteStore, type RootTab, type ScreenRoute, type SidePanelTab } from './app/routes';
 export { useSettingsStore, DEFAULT_APP_SETTINGS } from './stores/settings';
-export { useSnackbarStore, showSnackbar } from './stores/snackbar';
+export {
+  useSnackbarStore,
+  showSnackbar,
+  SNACKBAR_DEFAULT_DURATION_MS,
+  SNACKBAR_ACTION_DURATION_MS,
+  INLINE_UNDO_DURATION_MS,
+} from './stores/snackbar';
 export { buildM3Tokens, applyM3Tokens, normaliseSeed, DEFAULT_SEED_COLOR } from './theme/m3-theme';
 export {
   clearArtworkCacheForTests,

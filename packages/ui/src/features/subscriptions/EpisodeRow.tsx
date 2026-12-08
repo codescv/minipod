@@ -36,7 +36,7 @@ import { useHost } from '../../host/HostContext';
 import { useLocale, useT } from '../../i18n';
 import { formatHumanDuration, formatShortDate, sanitizeShownotesHtml } from '../../lib/format';
 import { usePlayerLiveRemainingBucket, usePlayerState } from '../../player/usePlayer';
-import { showSnackbar, useSnackbarStore } from '../../stores/snackbar';
+import { INLINE_UNDO_DURATION_MS, showSnackbar, useSnackbarStore } from '../../stores/snackbar';
 import {
   clearDownloadStop,
   downloadRatioToPercent,
@@ -224,7 +224,7 @@ export const EpisodeRow = memo(function EpisodeRow({
       if (removeWhenQueued) {
         onRemove?.(episode.episodeKey);
       }
-    }, 4000);
+    }, INLINE_UNDO_DURATION_MS);
     await host.queue.playNext(episode.episodeKey);
     onChanged();
   };
@@ -239,7 +239,7 @@ export const EpisodeRow = memo(function EpisodeRow({
       inlineUndoTimerRef.current = null;
       setInlineUndo(null);
       onRemove?.(episode.episodeKey);
-    }, 4500);
+    }, INLINE_UNDO_DURATION_MS);
     await host.progress.markPlayed(episode.episodeKey, true);
     if (wasInQueue) {
       await host.queue.remove(episode.episodeKey);

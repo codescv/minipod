@@ -31,7 +31,7 @@ import { formatHumanDuration, formatShortDate, stripHtmlToText } from '../../lib
 import { deriveEpisodeKey } from '../../lib/identity';
 import { usePlayerState } from '../../player/usePlayer';
 import { useProgressiveLimit } from '../../hooks/useProgressiveLimit';
-import { showSnackbar, useSnackbarStore } from '../../stores/snackbar';
+import { INLINE_UNDO_DURATION_MS, showSnackbar, useSnackbarStore } from '../../stores/snackbar';
 
 export interface FeedPreviewScreenProps {
   readonly url: string;
@@ -505,7 +505,7 @@ const PreviewEpisodeRow = memo(function PreviewEpisodeRow({
       inlineUndoTimerRef.current = setTimeout(() => {
         inlineUndoTimerRef.current = null;
         setInlineUndo(false);
-      }, 4000);
+      }, INLINE_UNDO_DURATION_MS);
     } catch (err) {
       showSnackbar(err instanceof Error ? err.message : String(err));
     }

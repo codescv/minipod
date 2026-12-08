@@ -6,6 +6,13 @@ import { create } from 'zustand';
 
 export type SnackbarTone = 'info' | 'warning' | 'error';
 
+/** Auto-dismiss duration for plain bottom snackbars (no action button). */
+export const SNACKBAR_DEFAULT_DURATION_MS = 1000;
+/** Auto-dismiss duration for bottom snackbars with an action button (e.g. Undo / Jump). */
+export const SNACKBAR_ACTION_DURATION_MS = 3000;
+/** Unified auto-dismiss duration for in-place swipe inline Undo bars. */
+export const INLINE_UNDO_DURATION_MS = 3000;
+
 export interface SnackbarAction {
   readonly label: string;
   readonly run: () => void;

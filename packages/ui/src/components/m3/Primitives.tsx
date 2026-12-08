@@ -25,7 +25,11 @@ import {
 } from '../../lib/artwork-cache';
 import { clearTextSelection, suppressNativeContextMenu } from '../../lib/text-selection';
 import { useT } from '../../i18n';
-import { useSnackbarStore } from '../../stores/snackbar';
+import {
+  SNACKBAR_ACTION_DURATION_MS,
+  SNACKBAR_DEFAULT_DURATION_MS,
+  useSnackbarStore,
+} from '../../stores/snackbar';
 import { Icon, type IconName } from './Icon';
 
 export {
@@ -790,7 +794,8 @@ export function SnackbarHost() {
 
   useEffect(() => {
     if (!head) return;
-    const ms = head.durationMs ?? (head.action ? 7000 : 4000);
+    const ms =
+      head.durationMs ?? (head.action ? SNACKBAR_ACTION_DURATION_MS : SNACKBAR_DEFAULT_DURATION_MS);
     const timer = setTimeout(() => dismiss(head.id), ms);
     return () => clearTimeout(timer);
   }, [head, dismiss]);
