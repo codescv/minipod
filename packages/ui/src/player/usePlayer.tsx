@@ -1062,8 +1062,21 @@ export function PlayerProvider({
             .save({ episodeKey: ev.from, positionMs: 0, state: 'PLAYED' })
             .catch(() => undefined);
         }
-        void (async () => {
+        // Serialized with queue removals / remote switches (`enqueueReconcile`) so a native
+        // transition can never interleave with an in-flight removal jump (v0.1.41: a swipe-removed
+        // loaded episode was resurrected and moved to the end of the queue).
+        enqueueReconcile(async () => {
           try {
+            if (!ev.completed) {
+              // A transition merely inferred from `media-state` (notification / controller "next")
+              // is only genuine while the engine is still on `ev.to` and `ev.to` is still queued.
+              // A stale one (e.g. pointing at a just-removed episode) must never re-insert `ev.to`
+              // or defer `ev.from` to the tail.
+              if (engine.getSnapshot().episodeKey !== ev.to) return;
+              const queued = await host.queue.list().catch(() => null);
+              if (queued === null || !queued.some((q) => q.episode.episodeKey === ev.to)) return;
+              if (engine.getSnapshot().episodeKey !== ev.to) return;
+            }
             // Native auto-advance / skip also moves the new episode to the head of the queue and
             // syncs it as the active episode.
             await host.queue.ensureAtHead(ev.to).catch(() => undefined);
@@ -1110,10 +1123,10 @@ export function PlayerProvider({
           } catch {
             // ignore
           }
-        })();
+        });
       }
     });
-  }, [engine, host, saveProgressSafe, isTransientZero, isProgrammaticSeekSuppressed, syncNativeQueue]);
+  }, [engine, host, saveProgressSafe, isTransientZero, isProgrammaticSeekSuppressed, syncNativeQueue, enqueueReconcile]);
 
   // Hydrate the current episode when the engine already has an active/paused track (e.g. the
   // WebView reloaded while `PlaybackService` kept a paused episode).

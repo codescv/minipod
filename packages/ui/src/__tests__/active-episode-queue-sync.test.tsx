@@ -687,3 +687,107 @@ describe('Req 1: synced active episode', () => {
     h.unmount();
   });
 });
+
+describe('v0.1.41: swiping the loaded (downloaded, paused) episode out of the queue removes it', () => {
+  /**
+   * Simulates the pre-fix native race: `engine.stop()` + `engine.load(B)` while a stale native
+   * `media-state(A)` arrives, which the old `NativeAudioEngine` turned into two bogus
+   * (non-completed) `nativeAdvanced` events: B -> A (resurrecting A), then A -> B.
+   */
+  function injectStaleNativeAdvances(engine: MockPlayerEngine, removedKey: () => EpisodeKey): void {
+    const originalLoad = engine.load.bind(engine);
+    let stopped = false;
+    const originalStop = engine.stop.bind(engine);
+    engine.stop = () => {
+      stopped = true;
+      originalStop();
+    };
+    engine.load = async (item) => {
+      const promise = originalLoad(item);
+      if (stopped) {
+        stopped = false;
+        const a = removedKey();
+        const b = item.episodeKey;
+        const snapB = engine.getSnapshot();
+        // Stale `media-state(A)` mid-load: engine snapshot briefly flips back to A.
+        engine.emitRawState({ ...snapB, episodeKey: a });
+        engine.emitEvent({ type: 'nativeAdvanced', from: b, to: a });
+        // Then load(B)'s own state flips it back to B.
+        engine.emitRawState(snapB);
+        engine.emitEvent({ type: 'nativeAdvanced', from: a, to: b });
+      }
+      return promise;
+    };
+  }
+
+  it('QueueList swipe-left on the loaded paused head: [A, B, C] -> [B, C], B loaded paused, A never resurrected', async () => {
+    const { host, engine } = renderMiniPod({ width: 1024 });
+    await screen.findByText('Syntax & Signal');
+    fireEvent.click(screen.getByTestId('nav-rail-queue'));
+    const [a, b, c] = (await host.queue.list()).map((r) => r.episode);
+    // Load A and pause it (a downloaded file is prepared to READY even while paused).
+    fireEvent.click(await screen.findByTestId('queue-row-0'));
+    await waitFor(() => expect(engine.getSnapshot()).toMatchObject({ episodeKey: a!.episodeKey, playing: true }));
+    act(() => {
+      engine.pause();
+    });
+    await flush();
+    expect(await queueKeys(host)).toEqual([a!.episodeKey, b!.episodeKey, c!.episodeKey]);
+    injectStaleNativeAdvances(engine, () => a!.episodeKey);
+
+    const row0 = screen.getByTestId('queue-row-0');
+    act(() => {
+      fireEvent.touchStart(row0, { touches: [{ clientX: 260, clientY: 120 }] });
+      fireEvent.touchMove(row0, { touches: [{ clientX: 140, clientY: 120 }] });
+      fireEvent.touchEnd(row0, { changedTouches: [{ clientX: 130, clientY: 120 }] });
+    });
+
+    await waitFor(() => expect(engine.getSnapshot()).toMatchObject({ episodeKey: b!.episodeKey, playing: false }));
+    await flush(80);
+    expect(await queueKeys(host)).toEqual([b!.episodeKey, c!.episodeKey]);
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: b!.episodeKey, playing: false });
+    expect(host.getActiveEpisodeKey()).toBe(b!.episodeKey);
+    await waitFor(() => expect(within(screen.getByTestId('queue-row-0')).getByText(b!.title)).toBeInTheDocument());
+    expect(screen.queryByText(a!.title)).toBeNull();
+  });
+
+  it('usePlayer: a stale non-completed nativeAdvanced pointing at a removed episode never re-queues it or moves the tail', async () => {
+    const h = renderPlayer();
+    const [a, b, c] = await queueEpisodes(h.host);
+    await playAndWait(h, a!);
+    act(() => {
+      h.player().pause();
+    });
+    await flush();
+    injectStaleNativeAdvances(h.engine, () => a!.episodeKey);
+    let moves = 0;
+    const originalMove = h.host.queue.move.bind(h.host.queue);
+    (h.host.queue as { move: typeof originalMove }).move = async (k, before) => {
+      moves += 1;
+      return originalMove(k, before);
+    };
+    const headMark = h.host.ensureAtHeadCalls.length;
+
+    await act(async () => {
+      await h.host.queue.remove(a!.episodeKey);
+    });
+    await waitFor(() => expect(h.player().episode?.episodeKey).toBe(b!.episodeKey));
+    await flush(80);
+
+    expect(await queueKeys(h.host)).toEqual([b!.episodeKey, c!.episodeKey]);
+    expect(h.host.ensureAtHeadCalls.slice(headMark)).not.toContain(a!.episodeKey);
+    expect(moves).toBe(0);
+    expect(h.engine.getSnapshot()).toMatchObject({ episodeKey: b!.episodeKey, playing: false });
+    expect(h.player().episode?.episodeKey).toBe(b!.episodeKey);
+    expect(h.host.getActiveEpisodeKey()).toBe(b!.episodeKey);
+
+    // A late stale event (engine already on B) for the removed A is ignored as well.
+    act(() => {
+      h.engine.emitEvent({ type: 'nativeAdvanced', from: b!.episodeKey, to: a!.episodeKey });
+    });
+    await flush(40);
+    expect(await queueKeys(h.host)).toEqual([b!.episodeKey, c!.episodeKey]);
+    expect(h.player().episode?.episodeKey).toBe(b!.episodeKey);
+    h.unmount();
+  });
+});

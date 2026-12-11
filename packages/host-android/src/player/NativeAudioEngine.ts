@@ -112,6 +112,23 @@ export class NativeAudioEngine implements PlayerEngine {
    * native player reports playing / a different episode.
    */
   private completedEpisodeKey: EpisodeKey | null = null;
+  /**
+   * Monotonic counter of episode-changing commands (`load` / `reloadAndPlay` / `stop`). Async
+   * results (`media.load()` return payloads, `getState()` reads, `play()` fallbacks) captured under an
+   * older value were superseded by a newer command and must not be applied.
+   */
+  private opSeq = 0;
+  /**
+   * Episode-changing command still in flight on the native side. While set, native `media-state`
+   * events still describing the previous episode (the synchronous `stop()` teardown emissions of
+   * older `PlaybackService` builds, or an in-flight 1 s tick) are stale: applying them would be
+   * misread as an autonomous advance and emit bogus `nativeAdvanced` events (v0.1.41: a
+   * swipe-removed loaded episode jumped to the end of the queue).
+   */
+  private pendingOp:
+    | { readonly kind: 'stop'; readonly seq: number }
+    | { readonly kind: 'load'; readonly seq: number; readonly episodeKey: EpisodeKey }
+    | null = null;
 
   constructor(options: NativeAudioEngineOptions) {
     this.plugin = options.plugin;
@@ -143,8 +160,9 @@ export class NativeAudioEngine implements PlayerEngine {
     this.handles.push(hState, hEnded, hError, hSleep);
 
     try {
+      const seq = this.opSeq;
       const initial = await this.plugin.media.getState();
-      if (!this.disposed && initial.episodeKey) {
+      if (!this.disposed && initial.episodeKey && this.opSeq === seq && this.pendingOp === null) {
         this.requestedEpisodeKey = initial.episodeKey;
         this.applySnapshotFromPayload(initial, false);
         // Publish the adopted native state (bc737679): subscribers (usePlayer) mounted before this
@@ -303,8 +321,26 @@ export class NativeAudioEngine implements PlayerEngine {
     };
   }
 
+  /**
+   * Whether a native `media-state` is stale because an episode-changing command is in flight.
+   * Clears a pending `stop` once the native idle (no episode) state arrives.
+   */
+  private isStaleDuringPendingOp(payload: NativeMediaStatePayload): boolean {
+    const op = this.pendingOp;
+    if (op === null) return false;
+    if (op.kind === 'stop') {
+      if (payload.episodeKey !== undefined) return true;
+      this.pendingOp = null;
+      return false;
+    }
+    // Pending load: only states of the episode being loaded are current (neither the previous
+    // track nor the intermediate idle of a preceding `stop()`).
+    return payload.episodeKey !== op.episodeKey;
+  }
+
   private handleNativeState(payload: NativeMediaStatePayload): void {
     if (this.disposed) return;
+    if (this.isStaleDuringPendingOp(payload)) return;
     let effective = payload;
     const completed = this.completedEpisodeKey;
     if (completed !== null) {
@@ -330,8 +366,15 @@ export class NativeAudioEngine implements PlayerEngine {
 
   private handleNativeEnded(payload: NativeMediaEndedPayload): void {
     if (this.disposed) return;
-    this.pendingSeek = null;
     this.onNativeActivity?.();
+    // The previous episode finished natively right as the user switched / stopped: the native
+    // journal (reconciled via `onNativeActivity`) records the completion, but its auto-advance or
+    // `ended` must not clobber the newer in-flight command.
+    const op = this.pendingOp;
+    if (op !== null && (op.kind === 'stop' || payload.episodeKey !== op.episodeKey)) {
+      return;
+    }
+    this.pendingSeek = null;
 
     if (payload.autoAdvancedTo) {
       this.requestedEpisodeKey = payload.autoAdvancedTo;
@@ -406,17 +449,35 @@ export class NativeAudioEngine implements PlayerEngine {
         ? { durationMs: item.metadata.durationMs }
         : {}),
     };
+    const seq = this.beginLoadOp(item.episodeKey);
     this.emit({ type: 'state', snapshot: this.snapshot });
 
-    const state = await this.plugin.media.load({
-      episodeKey: item.episodeKey,
-      source: item.source,
-      startMs,
-      speed,
-      metadata: item.metadata,
-      playWhenReady: false,
-    });
+    let state: NativeMediaStatePayload;
+    try {
+      state = await this.plugin.media.load({
+        episodeKey: item.episodeKey,
+        source: item.source,
+        startMs,
+        speed,
+        metadata: item.metadata,
+        playWhenReady: false,
+      });
+    } finally {
+      this.endOp(seq);
+    }
+    // Superseded by a newer `load()` / `stop()` while in flight: stale result.
+    if (this.disposed || this.opSeq !== seq) return;
     this.applySnapshotFromPayload(state, true);
+  }
+
+  private beginLoadOp(episodeKey: EpisodeKey): number {
+    const seq = ++this.opSeq;
+    this.pendingOp = { kind: 'load', seq, episodeKey };
+    return seq;
+  }
+
+  private endOp(seq: number): void {
+    if (this.pendingOp?.seq === seq) this.pendingOp = null;
   }
 
   async play(): Promise<void> {
@@ -427,7 +488,10 @@ export class NativeAudioEngine implements PlayerEngine {
       return;
     }
 
+    const seq = this.opSeq;
     const result = await this.plugin.media.play();
+    // A `load()` / `stop()` issued meanwhile owns the state now.
+    if (this.disposed || this.opSeq !== seq) return;
     if (item === null) {
       // Episode adopted from native state (WebView reconnect / cold boot), not `load()`ed here:
       // trust the native result instead of assuming playback started, so the caller can reload
@@ -444,6 +508,7 @@ export class NativeAudioEngine implements PlayerEngine {
         } catch {
           native = null;
         }
+        if (this.disposed || this.opSeq !== seq) return;
       }
       // `PlaybackService` was stopped/reset while paused in the background (nothing loaded, or
       // stuck idle): reload the last item at the paused position instead of staying at 0:00.
@@ -470,18 +535,26 @@ export class NativeAudioEngine implements PlayerEngine {
     this.pendingSeek = null;
     this.requestedEpisodeKey = item.episodeKey;
     this.lastLoadedItem = { ...item, startMs, speed };
-    const state = await this.plugin.media.load({
-      episodeKey: item.episodeKey,
-      source: item.source,
-      startMs,
-      speed,
-      metadata: item.metadata,
-      playWhenReady: true,
-    });
+    const seq = this.beginLoadOp(item.episodeKey);
+    let state: NativeMediaStatePayload;
+    try {
+      state = await this.plugin.media.load({
+        episodeKey: item.episodeKey,
+        source: item.source,
+        startMs,
+        speed,
+        metadata: item.metadata,
+        playWhenReady: true,
+      });
+    } finally {
+      this.endOp(seq);
+    }
+    if (this.disposed || this.opSeq !== seq) return;
     if (state) {
       this.applySnapshotFromPayload(state, true);
     }
     await this.plugin.media.play();
+    if (this.disposed || this.opSeq !== seq) return;
     this.snapshot = {
       ...this.snapshot,
       episodeKey: item.episodeKey,
@@ -497,8 +570,10 @@ export class NativeAudioEngine implements PlayerEngine {
    */
   async syncStateFromNative(): Promise<PlayerSnapshot> {
     try {
+      const seq = this.opSeq;
       const state = await this.plugin.media.getState();
-      if (!this.disposed && state) {
+      // Never let a foreground re-read clobber an in-flight / newer `load()` or `stop()`.
+      if (!this.disposed && state && this.opSeq === seq && this.pendingOp === null) {
         if (state.episodeKey !== undefined && this.requestedEpisodeKey === undefined) {
           this.requestedEpisodeKey = state.episodeKey;
         }
@@ -530,8 +605,13 @@ export class NativeAudioEngine implements PlayerEngine {
       positionMs: 0,
       speed: this.snapshot.speed,
     };
+    const seq = ++this.opSeq;
+    this.pendingOp = { kind: 'stop', seq };
     this.emit({ type: 'state', snapshot: this.snapshot });
-    void this.plugin.media.stop().catch(() => undefined);
+    void this.plugin.media
+      .stop()
+      .catch(() => undefined)
+      .then(() => this.endOp(seq));
   }
 
   seekTo(ms: number): void {

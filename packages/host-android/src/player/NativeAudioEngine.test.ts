@@ -518,6 +518,169 @@ describe('NativeAudioEngine', () => {
     });
   });
 
+  describe('stale native states while stop()/load() are in flight (v0.1.41 swipe-removed episode moved to queue end)', () => {
+    function item(key: string, durationMs = 600_000) {
+      return {
+        episodeKey: key,
+        source: { kind: 'file' as const, path: `/downloads/${key}.mp3` },
+        startMs: 0,
+        speed: 1,
+        metadata: { title: key, durationMs },
+        mediaType: 'AUDIO' as const,
+      };
+    }
+    function deferred<T>() {
+      let resolve!: (v: T) => void;
+      const promise = new Promise<T>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    }
+    const stateOf = (key: string, extra: Partial<{ playing: boolean; positionMs: number }> = {}) => ({
+      episodeKey: key,
+      playing: false,
+      buffering: false,
+      positionMs: 42_000,
+      durationMs: 600_000,
+      speed: 1,
+      ...extra,
+    });
+    const requestedKey = (engine: NativeAudioEngine) =>
+      (engine as unknown as { requestedEpisodeKey?: string }).requestedEpisodeKey;
+
+    async function loadedPaused(key: string) {
+      const harness = createMockMediaHarness();
+      const engine = new NativeAudioEngine({ plugin: harness.plugin, isVisible: () => true });
+      await new Promise((r) => setTimeout(r, 0));
+      await engine.load(item(key));
+      emitState(harness, stateOf(key));
+      const events: PlayerEvent[] = [];
+      engine.subscribe((ev) => events.push(ev));
+      return { ...harness, engine, events };
+    }
+    function emitState(h: ReturnType<typeof createMockMediaHarness>, s: ReturnType<typeof stateOf>) {
+      h.emitNative('media-state', s);
+    }
+
+    it('stop() then immediate load(B): a stale media-state(A) during load(B) emits no nativeAdvanced', async () => {
+      const h = await loadedPaused('e_A');
+      const stopDone = deferred<undefined>();
+      vi.mocked(h.media.stop).mockReturnValueOnce(stopDone.promise);
+      const loadDone = deferred<Awaited<ReturnType<typeof h.media.load>>>();
+      vi.mocked(h.media.load).mockReturnValueOnce(loadDone.promise);
+
+      h.engine.stop();
+      const loading = h.engine.load(item('e_B'));
+      // Old `PlaybackService.stopPlayback()`: `player.stop()` emitted A before clearing it, then idle.
+      emitState(h, stateOf('e_A'));
+      h.emitNative('media-state', { playing: false, buffering: false, positionMs: 0, speed: 1 });
+      stopDone.resolve(undefined);
+      emitState(h, stateOf('e_A', { positionMs: 43_000 })); // late in-flight tick of A
+      emitState(h, stateOf('e_B', { positionMs: 0 }));
+      loadDone.resolve(stateOf('e_B', { positionMs: 0 }));
+      await loading;
+
+      expect(h.events.filter((e) => e.type === 'nativeAdvanced')).toEqual([]);
+      expect(h.engine.getSnapshot()).toMatchObject({ episodeKey: 'e_B', playing: false, positionMs: 0 });
+      expect(requestedKey(h.engine)).toBe('e_B');
+      // No state event ever pointed back at A after the stop.
+      expect(
+        h.events.some((e) => e.type === 'state' && e.snapshot.episodeKey === 'e_A'),
+      ).toBe(false);
+      h.engine.dispose();
+    });
+
+    it('stop() on a 1-item queue: a stale media-state(A) before media.stop() resolves keeps the engine unloaded', async () => {
+      const h = await loadedPaused('e_A');
+      const stopDone = deferred<undefined>();
+      vi.mocked(h.media.stop).mockReturnValueOnce(stopDone.promise);
+
+      h.engine.stop();
+      emitState(h, stateOf('e_A'));
+      expect(h.engine.getSnapshot().episodeKey).toBeUndefined();
+      stopDone.resolve(undefined);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(h.engine.getSnapshot().episodeKey).toBeUndefined();
+      expect(h.events.filter((e) => e.type === 'nativeAdvanced')).toEqual([]);
+      expect(h.events.some((e) => e.type === 'position')).toBe(false);
+      h.engine.dispose();
+    });
+
+    it('load(B) while A plays: an in-flight 1 s media-state(A) tick before media.load(B) resolves emits no nativeAdvanced', async () => {
+      const h = await loadedPaused('e_A');
+      emitState(h, stateOf('e_A', { playing: true, positionMs: 50_000 }));
+      h.events.length = 0;
+      const loadDone = deferred<Awaited<ReturnType<typeof h.media.load>>>();
+      vi.mocked(h.media.load).mockReturnValueOnce(loadDone.promise);
+
+      const loading = h.engine.load(item('e_B'));
+      emitState(h, stateOf('e_A', { playing: true, positionMs: 51_000 }));
+      loadDone.resolve(stateOf('e_B', { positionMs: 0 }));
+      await loading;
+
+      expect(h.events.filter((e) => e.type === 'nativeAdvanced')).toEqual([]);
+      expect(h.engine.getSnapshot()).toMatchObject({ episodeKey: 'e_B', playing: false });
+      expect(requestedKey(h.engine)).toBe('e_B');
+
+      // A genuine autonomous advance afterwards (nothing in flight) is still reported.
+      emitState(h, stateOf('e_C', { playing: true, positionMs: 0 }));
+      expect(h.events).toContainEqual({ type: 'nativeAdvanced', from: 'e_B', to: 'e_C' });
+      h.engine.dispose();
+    });
+
+    it('a rapid load(B) superseded by load(C): the stale load(B) resolution is ignored', async () => {
+      const h = await loadedPaused('e_A');
+      const loadB = deferred<Awaited<ReturnType<typeof h.media.load>>>();
+      const loadC = deferred<Awaited<ReturnType<typeof h.media.load>>>();
+      vi.mocked(h.media.load).mockReturnValueOnce(loadB.promise).mockReturnValueOnce(loadC.promise);
+
+      const pB = h.engine.load(item('e_B'));
+      const pC = h.engine.load(item('e_C'));
+      emitState(h, stateOf('e_B', { positionMs: 0 }));
+      loadC.resolve(stateOf('e_C', { positionMs: 0 }));
+      await pC;
+      loadB.resolve(stateOf('e_B', { positionMs: 0 }));
+      await pB;
+
+      expect(h.events.filter((e) => e.type === 'nativeAdvanced')).toEqual([]);
+      expect(h.engine.getSnapshot()).toMatchObject({ episodeKey: 'e_C', playing: false });
+      expect(requestedKey(h.engine)).toBe('e_C');
+      h.engine.dispose();
+    });
+
+    it('a stale media-ended(A, autoAdvancedTo) during load(B) never reports a nativeAdvanced', async () => {
+      const h = await loadedPaused('e_A');
+      const loadDone = deferred<Awaited<ReturnType<typeof h.media.load>>>();
+      vi.mocked(h.media.load).mockReturnValueOnce(loadDone.promise);
+
+      const loading = h.engine.load(item('e_B'));
+      h.emitNative('media-ended', { episodeKey: 'e_A', autoAdvancedTo: 'e_X' });
+      loadDone.resolve(stateOf('e_B', { positionMs: 0 }));
+      await loading;
+
+      expect(h.events.filter((e) => e.type === 'nativeAdvanced' || e.type === 'ended')).toEqual([]);
+      expect(requestedKey(h.engine)).toBe('e_B');
+      h.engine.dispose();
+    });
+
+    it('syncStateFromNative() never clobbers an in-flight load()', async () => {
+      const h = await loadedPaused('e_A');
+      const loadDone = deferred<Awaited<ReturnType<typeof h.media.load>>>();
+      vi.mocked(h.media.load).mockReturnValueOnce(loadDone.promise);
+      vi.mocked(h.media.getState).mockResolvedValueOnce(stateOf('e_A'));
+
+      const loading = h.engine.load(item('e_B'));
+      await h.engine.syncStateFromNative();
+      expect(h.engine.getSnapshot().episodeKey).toBe('e_B');
+      loadDone.resolve(stateOf('e_B', { positionMs: 0 }));
+      await loading;
+
+      expect(h.events.filter((e) => e.type === 'nativeAdvanced')).toEqual([]);
+      expect(h.engine.getSnapshot()).toMatchObject({ episodeKey: 'e_B' });
+      h.engine.dispose();
+    });
+  });
+
   it('only reports native activity (journal reconcile) on real state changes, never on 1 s playing position ticks', async () => {
     const { plugin, emitNative } = createMockMediaHarness();
     const onNativeActivity = vi.fn();

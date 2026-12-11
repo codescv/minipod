@@ -202,6 +202,8 @@ public class PlaybackService extends MediaSessionService {
      * (journal reconciliation and `mediaGetState`).
      */
     private boolean positionFromSeek = false;
+    /** Suppresses intermediate `media-state` emissions during `stopPlayback()` teardown. */
+    private final StateEmissionGate stateEmissionGate = new StateEmissionGate();
 
     // Sleep timer state (main thread only)
     private String sleepMode = "off"; // "off" | "minutes" | "endOfEpisode" | "endOfChapter"
@@ -968,19 +970,31 @@ public class PlaybackService extends MediaSessionService {
         }
         acquireFlushWakeLock();
         sleepMode = "off";
-        player.setVolume(1.0f);
-        player.stop();
-        player.clearMediaItems();
-        activeEpisodeKey = null;
-        activeTrackSpec = null;
-        primaryTrackSpec = null;
-        queuedSpecs.clear();
-        lastKnownDurationMs = 0L;
-        lastKnownPositionMs = 0L;
-        positionFromSeek = false;
-        clearLastTrack(null);
-        clearPersistedQueue();
-        emitCurrentState();
+        // Forget the outgoing episode BEFORE tearing the player down, and suppress the synchronous
+        // `onIsPlayingChanged` / `onPlaybackStateChanged` emissions of `stop()`: a stale
+        // `media-state` still carrying the stopped `episodeKey` raced the WebView's next `load()`
+        // and was misread as an autonomous advance (swipe-removed episode moved to queue end).
+        StateEmissionGate.runStopSequence(
+            stateEmissionGate,
+            () -> {
+                activeEpisodeKey = null;
+                activeTrackSpec = null;
+                primaryTrackSpec = null;
+                queuedSpecs.clear();
+                startMsByEpisodeKey.clear();
+                lastKnownDurationMs = 0L;
+                lastKnownPositionMs = 0L;
+                positionFromSeek = false;
+                clearLastTrack(null);
+                clearPersistedQueue();
+            },
+            () -> {
+                player.setVolume(1.0f);
+                player.stop();
+                player.clearMediaItems();
+            },
+            this::emitCurrentState
+        );
     }
 
     public JSObject buildStateObject() {
@@ -1504,6 +1518,8 @@ public class PlaybackService extends MediaSessionService {
     }
 
     private void emitCurrentState() {
+        // Inside `stopPlayback()` teardown: the single clean idle state is emitted afterwards.
+        if (stateEmissionGate.isSuppressed()) return;
         if (player != null && player.getPlaybackState() == Player.STATE_ENDED) {
             lastKnownPositionMs = 0L;
         } else if (player != null && player.getMediaItemCount() > 0) {
