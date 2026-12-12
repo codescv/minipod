@@ -49,6 +49,25 @@ public class MiniPodDiagLogTest {
         assertTrue(tail.get(0).contains("[HTTPERR]"));
         assertTrue(tail.get(0).contains("line1\\nline2"));
         assertFalse(tail.get(0).contains("NeverLeakThis999"));
+
+        // B1 regression: secrets at the start of subsequent lines in multi-line messages must be redacted.
+        String multi = "err\npassword=nlPw123\napi_key=nlApiKey99\nBearer abcdefghijkl\nBasic dXNlcjpwYXNzMTIz"
+            + "\ntoken=nlTok12345\nhttps://u:pwSecret@dav.example.org/sync\nAIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234";
+        log.record("MULTI", multi);
+        String multiLine = log.snapshotTail(1).get(0);
+        assertTrue(multiLine.contains("password=<redacted>"));
+        assertTrue(multiLine.contains("api_key=<redacted>"));
+        assertTrue(multiLine.contains("Bearer <redacted>"));
+        assertTrue(multiLine.contains("Basic <redacted>"));
+        assertTrue(multiLine.contains("token=nlTo\u2026"));
+        assertTrue(multiLine.contains("https://u:<redacted>@dav.example.org/sync"));
+        assertFalse(multiLine.contains("nlPw123"));
+        assertFalse(multiLine.contains("nlApiKey99"));
+        assertFalse(multiLine.contains("abcdefghijkl"));
+        assertFalse(multiLine.contains("dXNlcjpwYXNzMTIz"));
+        assertFalse(multiLine.contains("nlTok12345"));
+        assertFalse(multiLine.contains("pwSecret"));
+        assertFalse(multiLine.contains("AIzaSy"));
     }
 
     @Test

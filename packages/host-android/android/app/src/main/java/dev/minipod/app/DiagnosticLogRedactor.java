@@ -19,29 +19,35 @@ final class DiagnosticLogRedactor {
             + "|api[_-]?key|x[_-](?:goog[_-])?api[_-]key|pin)";
 
     private static final Pattern WIFI_QR =
-        Pattern.compile("(WIFI:(?:[A-Za-z]{1,8}:(?:\\\\.|[^;\\\\])*;)*?P:)((?:\\\\.|[^;\\\\])+)");
+        Pattern.compile("(WIFI:(?:[A-Za-z]{1,8}:(?:\\\\.|[^;\\\\])*+;)*?P:)((?:\\\\.|[^;\\\\])++)");
 
     private static final Pattern AUTH_HEADER =
         Pattern.compile(
-            "(Authorization\\s*:\\s*(?:Bearer|Basic)\\s+)([^\\s,;'\"`<>]+)",
+            "(Authorization\\s*:\\s*(?:Bearer|Basic)\\s+)((?:(?!\\\\n)[^\\s,;'\"`<>])++)",
             Pattern.CASE_INSENSITIVE
         );
 
     private static final Pattern STANDALONE_BEARER_BASIC =
         Pattern.compile(
-            "\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{8,}",
+            "(?:(?<=\\\\n)|\\b)(Bearer|Basic)\\s+[A-Za-z0-9._~+/=-]{8,}",
             Pattern.CASE_INSENSITIVE
         );
 
     private static final Pattern URL_CREDENTIALS =
         Pattern.compile(
-            "\\b((?:https?|ftps?|webdavs?|wss?)://)([^/\\s:@]+):([^/\\s]+)@",
+            "(?:(?<=\\\\n)|\\b)((?:https?|ftps?|webdavs?|wss?)://)([^/\\s:@]+):([^/\\s]+)@",
             Pattern.CASE_INSENSITIVE
         );
 
     private static final Pattern JSON_SECRET =
         Pattern.compile(
-            "\"(" + SECRET_KEY_CORE + ")\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"",
+            "\"(" + SECRET_KEY_CORE + ")\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*+)\"",
+            Pattern.CASE_INSENSITIVE
+        );
+
+    private static final Pattern SINGLE_QUOTED_SECRET =
+        Pattern.compile(
+            "'(" + SECRET_KEY_CORE + ")'\\s*:\\s*'((?:\\\\.|[^'\\\\])*+)'",
             Pattern.CASE_INSENSITIVE
         );
 
@@ -49,29 +55,29 @@ final class DiagnosticLogRedactor {
         Pattern.compile(
             "([?&](?:key|api[_-]?key|access[_-]token|refresh[_-]token|id[_-]token"
                 + "|client[_-]secret|pass(?:word|phrase)?|passwd|pwd|secret|code)=)"
-                + "([^&\\s#\"'<>]+)",
+                + "((?:(?!\\\\n)[^&\\s#\"'<>])++)",
             Pattern.CASE_INSENSITIVE
         );
 
     private static final Pattern KV_SECRET =
         Pattern.compile(
-            "(?<![A-Za-z0-9_.-])(" + SECRET_KEY_CORE + ")(\\s*[:=]\\s*)"
-                + "(\"[^\"]+\"|'[^']+'|[^\\s&;,\\)\\]\\}\"'<>]+)",
+            "(?:(?<=\\\\n)|(?<![A-Za-z0-9_-]))(" + SECRET_KEY_CORE + ")(\\s*[:=]\\s*)"
+                + "(\"[^\"]++\"|'[^']++'|(?:(?!\\\\n)[^\\s&;,\\)\\]\\}\"'<>])++)",
             Pattern.CASE_INSENSITIVE
         );
 
     private static final Pattern GOOGLE_API_KEY =
-        Pattern.compile("(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}");
+        Pattern.compile("(?:(?<=\\\\n)|(?<![A-Za-z0-9_-]))AIza[0-9A-Za-z_-]{20,}");
 
     private static final Pattern JSON_SESSION_TOKEN =
         Pattern.compile(
-            "\"(tok|token)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"",
+            "\"(tok|token)\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*+)\"",
             Pattern.CASE_INSENSITIVE
         );
 
     private static final Pattern KV_SESSION_TOKEN =
         Pattern.compile(
-            "(?<![A-Za-z0-9_\"-])(tok|token)(\\s*[:=]\\s*)([^\\s&;,\\)\\]\\}\"'<>]+)",
+            "(?:(?<=\\\\n)|(?<![A-Za-z0-9_\"-]))(tok|token)(\\s*[:=]\\s*)((?:(?!\\\\n)[^\\s&;,\\)\\]\\}\"'<>])++)",
             Pattern.CASE_INSENSITIVE
         );
 
@@ -86,6 +92,7 @@ final class DiagnosticLogRedactor {
         out = replaceStandaloneBearerBasic(out);
         out = replaceUrlCredentials(out);
         out = replaceJsonSecret(out);
+        out = replaceSingleQuotedSecret(out);
         out = replaceGroupPrefix(QUERY_SECRET, out, "<redacted>");
         out = replaceKvSecret(out);
         out = GOOGLE_API_KEY.matcher(out).replaceAll("<redacted>");
@@ -154,6 +161,17 @@ final class DiagnosticLogRedactor {
         StringBuffer sb = new StringBuffer(input.length());
         while (m.find()) {
             String replacement = "\"" + m.group(1) + "\":\"<redacted>\"";
+            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static String replaceSingleQuotedSecret(String input) {
+        Matcher m = SINGLE_QUOTED_SECRET.matcher(input);
+        StringBuffer sb = new StringBuffer(input.length());
+        while (m.find()) {
+            String replacement = "'" + m.group(1) + "':'<redacted>'";
             m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
         }
         m.appendTail(sb);

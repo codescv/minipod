@@ -93,19 +93,20 @@ const SECRET_KEY_CORE =
   '(?:[A-Za-z0-9]+[_-])*(?:pass(?:word|phrase)?|passwd|pwd|psk|secret|client[_-]secret|access[_-]token|refresh[_-]token|id[_-]token|api[_-]?key|x[_-](?:goog[_-])?api[_-]key|pin)';
 
 const WIFI_QR_RE = /(WIFI:(?:[A-Za-z]{1,8}:(?:\\.|[^;\\])*;)*?P:)((?:\\.|[^;\\])+)/g;
-const AUTH_HEADER_RE = /(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s,;'"`<>]+)/gi;
-const STANDALONE_BEARER_BASIC_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
-const URL_CREDS_RE = /\b((?:https?|ftps?|webdavs?|wss?):\/\/)([^/\s:@]+):([^/\s]+)@/gi;
+const AUTH_HEADER_RE = /(Authorization\s*:\s*(?:Bearer|Basic)\s+)((?:(?!\\n)[^\s,;'"`<>])+)/gi;
+const STANDALONE_BEARER_BASIC_RE = /(?:(?<=\\n)|\b)(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const URL_CREDS_RE = /(?:(?<=\\n)|\b)((?:https?|ftps?|webdavs?|wss?):\/\/)([^/\s:@]+):([^/\s]+)@/gi;
 const JSON_SECRET_RE = new RegExp(`"(${SECRET_KEY_CORE})"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`, 'gi');
+const SINGLE_QUOTED_SECRET_RE = new RegExp(`'(${SECRET_KEY_CORE})'\\s*:\\s*'((?:\\\\.|[^'\\\\])*)'`, 'gi');
 const QUERY_SECRET_RE =
-  /([?&](?:key|api[_-]?key|access[_-]token|refresh[_-]token|id[_-]token|client[_-]secret|pass(?:word|phrase)?|passwd|pwd|secret|code)=)([^&\s#"'<>]+)/gi;
+  /([?&](?:key|api[_-]?key|access[_-]token|refresh[_-]token|id[_-]token|client[_-]secret|pass(?:word|phrase)?|passwd|pwd|secret|code)=)((?:(?!\\n)[^&\s#"'<>])+)/gi;
 const KV_SECRET_RE = new RegExp(
-  `(?<![A-Za-z0-9_.-])(${SECRET_KEY_CORE})(\\s*[:=]\\s*)("[^"]+"|'[^']+'|[^\\s&;,\\)\\]\\}"'<>]+)`,
+  `(?:(?<=\\\\n)|(?<![A-Za-z0-9_-]))(${SECRET_KEY_CORE})(\\s*[:=]\\s*)("[^"]+"|'[^']+'|(?:(?!\\\\n)[^\\s&;,\\)\\]\\}"'<>])+)`,
   'gi',
 );
-const GOOGLE_API_KEY_RE = /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{20,}/g;
+const GOOGLE_API_KEY_RE = /(?:(?<=\\n)|(?<![A-Za-z0-9_-]))AIza[0-9A-Za-z_-]{20,}/g;
 const JSON_SESSION_TOKEN_RE = /"(tok|token)"\s*:\s*"((?:\\.|[^"\\])*)"/gi;
-const KV_SESSION_TOKEN_RE = /(?<![A-Za-z0-9_"-])(tok|token)(\s*[:=]\s*)([^\s&;,\)\]\}"'<>]+)/gi;
+const KV_SESSION_TOKEN_RE = /(?:(?<=\\n)|(?<![A-Za-z0-9_"-]))(tok|token)(\s*[:=]\s*)((?:(?!\\n)[^\s&;,\)\]\}"'<>])+)/gi;
 
 function maskSessionToken(raw: string): string {
   if (!raw) return '';
@@ -127,6 +128,7 @@ export function redactWebLog(input: string): string {
   out = out.replace(STANDALONE_BEARER_BASIC_RE, '$1 <redacted>');
   out = out.replace(URL_CREDS_RE, '$1$2:<redacted>@');
   out = out.replace(JSON_SECRET_RE, (_m, key: string) => `"${key}":"<redacted>"`);
+  out = out.replace(SINGLE_QUOTED_SECRET_RE, (_m, key: string) => `'${key}':'<redacted>'`);
   out = out.replace(QUERY_SECRET_RE, '$1<redacted>');
   out = out.replace(KV_SECRET_RE, (full, key: string, sep: string, val: string) => {
     if (val === '<redacted>' || val === '"<redacted>"' || val === "'<redacted>'") {
@@ -256,9 +258,9 @@ let rejectionListener: ((event: PromiseRejectionEvent) => void) | null = null;
 /** Records a single redacted diagnostic breadcrumb into the in-memory ring buffer. */
 export function recordWebDiag(tag: string, message: string, nowMs = Date.now()): void {
   const safeTag = sanitizeTag(tag);
-  const collapsed = String(message ?? '').replace(/\r\n|\r|\n/g, '\\n');
-  const redacted = redactWebLog(collapsed);
-  const truncated = truncateSafeChars(redacted, WEB_DIAG_MAX_MESSAGE_CHARS);
+  const redacted = redactWebLog(String(message ?? ''));
+  const collapsed = redacted.replace(/\r\n|\r|\n/g, '\\n');
+  const truncated = truncateSafeChars(collapsed, WEB_DIAG_MAX_MESSAGE_CHARS);
   const line = `${formatWebDiagTimestamp(nowMs)} [${safeTag}] ${truncated}`;
   const bytes = utf8ByteLength(line) + 1;
 

@@ -35,6 +35,16 @@ public class DiagnosticLogRedactorTest {
             { "{\"tok\":\"abcdef1234\",\"token\":\"1234\"}", "{\"tok\":\"abcd\u2026\",\"token\":\"\u2026\"}" },
             { "join tok=xyzw9876 token=ab", "join tok=xyzw\u2026 token=\u2026" },
             { "dollar secret password=$1\\secret$9", "dollar secret password=<redacted>" },
+            { "user.password=dotPw", "user.password=<redacted>" },
+            { "{'password': 'singlePw'}", "{'password':'<redacted>'}" },
+            { "access-token: hypToken99", "access-token: <redacted>" },
+            { "err\\npassword=nlPw\\nnext", "err\\npassword=<redacted>\\nnext" },
+            { "err\\napi_key=nlApiKey99", "err\\napi_key=<redacted>" },
+            { "err\\nBearer abcdefghijkl", "err\\nBearer <redacted>" },
+            { "err\\nBasic dXNlcjpwYXNzMTIz", "err\\nBasic <redacted>" },
+            { "err\\ntoken=nlTok12345\\nmore", "err\\ntoken=nlTo\u2026\\nmore" },
+            { "err\\nhttps://u:pw@dav.example.org/p", "err\\nhttps://u:<redacted>@dav.example.org/p" },
+            { "err\\nAIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234\\nend", "err\\n<redacted>\\nend" },
         };
 
         for (String[] tc : cases) {
@@ -42,6 +52,11 @@ public class DiagnosticLogRedactorTest {
             assertEquals("input: " + tc[0], tc[1], once);
             assertEquals("idempotent: " + once, once, DiagnosticLogRedactor.redact(once));
         }
+
+        // Large 4 KiB JSON secret must not overflow JVM regex stack.
+        StringBuilder hugeVal = new StringBuilder(4096);
+        for (int i = 0; i < 4096; i++) hugeVal.append('a');
+        assertEquals("{\"secret\":\"<redacted>\"}", DiagnosticLogRedactor.redact("{\"secret\":\"" + hugeVal + "\"}"));
     }
 
     @Test

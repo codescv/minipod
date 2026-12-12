@@ -52,6 +52,17 @@ describe('Web Diagnostic Ring Buffer & Secret Redactor (web-diag-log)', () => {
       // Session / announce tokens (4-char prefix + ellipsis; <=4 chars -> ellipsis)
       ['{"tok":"abcdef1234","token":"1234"}', '{"tok":"abcd…","token":"…"}'],
       ['join tok=xyzw9876 token=ab', 'join tok=xyzw… token=…'],
+      // Dotted keys, single-quoted dicts, hyphenated keys, and already-escaped \\n boundaries (B1 defense in depth)
+      ['user.password=dotPw', 'user.password=<redacted>'],
+      ["{'password': 'singlePw'}", "{'password':'<redacted>'}"],
+      ['access-token: hypToken99', 'access-token: <redacted>'],
+      ['err\\npassword=nlPw\\nnext', 'err\\npassword=<redacted>\\nnext'],
+      ['err\\napi_key=nlApiKey99', 'err\\napi_key=<redacted>'],
+      ['err\\nBearer abcdefghijkl', 'err\\nBearer <redacted>'],
+      ['err\\nBasic dXNlcjpwYXNzMTIz', 'err\\nBasic <redacted>'],
+      ['err\\ntoken=nlTok12345\\nmore', 'err\\ntoken=nlTo…\\nmore'],
+      ['err\\nhttps://u:pw@dav.example.org/p', 'err\\nhttps://u:<redacted>@dav.example.org/p'],
+      ['err\\nAIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234\\nend', 'err\\n<redacted>\\nend'],
     ] as const;
 
     for (const [input, expected] of samples) {
@@ -59,6 +70,35 @@ describe('Web Diagnostic Ring Buffer & Secret Redactor (web-diag-log)', () => {
       expect(once).toBe(expected);
       expect(redactWebLog(once)).toBe(once);
     }
+  });
+
+  it('redacts secrets at the start of subsequent lines in multi-line messages (B1 regression)', () => {
+    const now = 1_760_000_000_000;
+    const multiline = [
+      'err',
+      'password=nlPw123',
+      'api_key=nlApiKey99',
+      'Bearer abcdefghijkl',
+      'Basic dXNlcjpwYXNzMTIz',
+      'token=nlTok12345',
+      'https://u:pwSecret@dav.example.org/sync',
+      'AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234',
+    ].join('\n');
+    recordWebDiag('MULTILINE', multiline, now);
+    const exported = exportRecentWebLogs(600_000, 48 * 1024, now + 1000);
+    expect(exported).toContain('password=<redacted>');
+    expect(exported).toContain('api_key=<redacted>');
+    expect(exported).toContain('Bearer <redacted>');
+    expect(exported).toContain('Basic <redacted>');
+    expect(exported).toContain('token=nlTo…');
+    expect(exported).toContain('https://u:<redacted>@dav.example.org/sync');
+    expect(exported).not.toContain('nlPw123');
+    expect(exported).not.toContain('nlApiKey99');
+    expect(exported).not.toContain('abcdefghijkl');
+    expect(exported).not.toContain('dXNlcjpwYXNzMTIz');
+    expect(exported).not.toContain('nlTok12345');
+    expect(exported).not.toContain('pwSecret');
+    expect(exported).not.toContain('AIzaSy');
   });
 
   it('formats timestamps with local numeric UTC offset (never Z), collapses newlines, and redacts before truncating', () => {

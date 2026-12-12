@@ -104,9 +104,9 @@ final class MiniPodDiagLog {
 
     void recordAt(String tag, String message, long epochMs) {
         String safeTag = sanitizeTag(tag);
-        String collapsed = collapseNewlines(message);
-        String redacted = DiagnosticLogRedactor.redact(collapsed);
-        String bounded = DiagnosticLogRedactor.truncateCharsSafe(redacted, MAX_MESSAGE_CHARS);
+        String redacted = DiagnosticLogRedactor.redact(message == null ? "" : message);
+        String collapsed = collapseNewlines(redacted);
+        String bounded = DiagnosticLogRedactor.truncateCharsSafe(collapsed, MAX_MESSAGE_CHARS);
         String line = formatIsoTimestamp(epochMs, timeZone) + " [" + safeTag + "] " + bounded;
         int lineBytes = utf8Length(line) + 1;
 
@@ -206,12 +206,12 @@ final class MiniPodDiagLog {
         // 1. Header & User Report (always preserved)
         StringBuilder header = new StringBuilder(512);
         header.append("# ").append(nonEmpty(o.appDisplayName, "Podcasts")).append(" Diagnostic Log\n");
-        String safeSubject = DiagnosticLogRedactor.redact(collapseNewlines(o.subject));
+        String safeSubject = collapseNewlines(DiagnosticLogRedactor.redact(o.subject == null ? "" : o.subject));
         if (!safeSubject.isEmpty()) {
             header.append("Subject: ").append(safeSubject).append('\n');
         }
         header.append("Project: ").append(nonEmpty(o.projectAlias, "minipod")).append('\n');
-        String safeTitle = DiagnosticLogRedactor.redact(collapseNewlines(o.userTitle)).trim();
+        String safeTitle = collapseNewlines(DiagnosticLogRedactor.redact(o.userTitle == null ? "" : o.userTitle)).trim();
         if (!safeTitle.isEmpty()) {
             header.append("User Title: ").append(safeTitle).append('\n');
         }
@@ -245,7 +245,7 @@ final class MiniPodDiagLog {
             .append(" dropped=").append(currentDropped).append('\n');
         if (o.stateSummary != null && !o.stateSummary.trim().isEmpty()) {
             header.append("# state: ")
-                .append(DiagnosticLogRedactor.redact(collapseNewlines(o.stateSummary.trim())))
+                .append(collapseNewlines(DiagnosticLogRedactor.redact(o.stateSummary.trim())))
                 .append('\n');
         }
 
