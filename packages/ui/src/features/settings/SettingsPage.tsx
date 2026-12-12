@@ -14,6 +14,7 @@ import {
   readAgentFeedbackImage,
   saveAgentFeedbackEmail,
 } from './agent-feedback';
+import { exportRecentWebLogs, recordWebDiag } from './web-diag-log';
 import { isGoogleDriveSafUri } from './CloudSyncSetup';
 import { dispatchBackNavigation } from '../../app/back';
 import { useRouteStore } from '../../app/routes';
@@ -23,7 +24,7 @@ import { useHost } from '../../host/HostContext';
 import { useHostEvents } from '../../host/useHostEvents';
 import { useLocale, useT } from '../../i18n';
 import { formatBytes, formatRelativeMinutes } from '../../lib/format';
-import { isIosCapacitorRuntime } from '../../lib/platform-runtime';
+import { isIosCapacitorRuntime, isNativeCapacitorRuntime } from '../../lib/platform-runtime';
 import { useSettingsStore } from '../../stores/settings';
 import { showSnackbar } from '../../stores/snackbar';
 import { getHostViewCache } from '../../stores/view-cache';
@@ -69,6 +70,7 @@ export function SettingsPage() {
   const [feedbackTitle, setFeedbackTitle] = useState('');
   const [feedbackText, setFeedbackText] = useState('');
   const [feedbackImage, setFeedbackImage] = useState<AgentFeedbackImage | null>(null);
+  const [feedbackIncludeLogs, setFeedbackIncludeLogs] = useState(true);
   const [feedbackSending, setFeedbackSending] = useState(false);
   const feedbackImageInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -225,6 +227,7 @@ export function SettingsPage() {
   const resetFeedbackDraft = () => {
     setFeedbackTitle('');
     setFeedbackText('');
+    setFeedbackIncludeLogs(true);
     handleRemoveFeedbackImage();
   };
 
@@ -246,24 +249,42 @@ export function SettingsPage() {
       os: host.info.os,
       attachmentName: feedbackImage?.name,
     });
+    const isNative = isNativeCapacitorRuntime() || host.info.platform === 'android';
+    const shouldUseNative =
+      Boolean(host.files.sendFeedbackEmail) &&
+      (Boolean(feedbackImage) || (isNative && feedbackIncludeLogs));
     setFeedbackSending(true);
     try {
-      if (feedbackImage && host.files.sendFeedbackEmail) {
-        await host.files.sendFeedbackEmail({
+      if (shouldUseNative && host.files.sendFeedbackEmail) {
+        const webLogText = feedbackIncludeLogs ? exportRecentWebLogs() : undefined;
+        const result = await host.files.sendFeedbackEmail({
           to: email.to,
           subject: email.subject,
           body: email.body,
           mailtoUrl: email.mailtoUrl,
-          attachment: {
-            name: feedbackImage.name,
-            mimeType: feedbackImage.mimeType,
-            base64: feedbackImage.base64,
-          },
+          ...(feedbackImage
+            ? {
+                attachment: {
+                  name: feedbackImage.name,
+                  mimeType: feedbackImage.mimeType,
+                  base64: feedbackImage.base64,
+                },
+              }
+            : {}),
+          includeLogs: feedbackIncludeLogs,
+          ...(webLogText ? { webLogText } : {}),
         });
+        if (result?.mode === 'share' && result?.copiedRecipient) {
+          showSnackbar(t('feedback.iosShareCopiedSnack'), { durationMs: 5000 });
+        }
       } else {
         await host.files.openExternal(email.mailtoUrl);
       }
-    } catch {
+    } catch (err) {
+      recordWebDiag(
+        'FEEDBACK',
+        `sendFeedbackEmail failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
       if (typeof window !== 'undefined' && typeof window.location?.assign === 'function') {
         window.location.assign(email.mailtoUrl);
       }
@@ -764,6 +785,21 @@ export function SettingsPage() {
             )}
           </div>
           <span className="m-field__hint">{t('feedback.imageHint')}</span>
+        </div>
+
+        <div className="m-field" data-testid="settings-feedback-include-logs-row">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+              <span className="m-field__label">{t('feedback.includeLogsLabel')}</span>
+              <span className="m-field__hint">{t('feedback.includeLogsHint')}</span>
+            </div>
+            <Switch
+              checked={feedbackIncludeLogs}
+              onChange={setFeedbackIncludeLogs}
+              label={t('feedback.includeLogsLabel')}
+              testId="settings-feedback-include-logs-switch"
+            />
+          </div>
         </div>
       </Dialog>
     </div>

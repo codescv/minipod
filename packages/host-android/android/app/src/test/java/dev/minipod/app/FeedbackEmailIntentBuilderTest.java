@@ -236,4 +236,101 @@ public class FeedbackEmailIntentBuilderTest {
             // ok
         }
     }
+
+    @Test
+    public void sendTypeCandidates_textPlainNeverProbesImageWildcard() {
+        assertEquals(
+            Arrays.asList("text/plain", "text/*", "*/*", "message/rfc822"),
+            FeedbackEmailIntentBuilder.sendTypeCandidates("text/plain")
+        );
+        assertFalse(FeedbackEmailIntentBuilder.sendTypeCandidates("text/plain").contains("image/*"));
+    }
+
+    @Test
+    public void planForAttachments_zeroAttachmentsUsesSendToThenRfc822Chooser() {
+        List<FeedbackEmailIntentBuilder.Spec> plan = FeedbackEmailIntentBuilder.planForAttachments(
+            Collections.<FeedbackEmailIntentBuilder.SendTarget>emptyList(),
+            "agent@example.com",
+            Collections.<String>emptyList()
+        );
+        assertEquals(2, plan.size());
+        assertEquals(FeedbackEmailIntentBuilder.Strategy.SENDTO, plan.get(0).strategy);
+        assertEquals(FeedbackEmailIntentBuilder.ACTION_SENDTO, plan.get(0).action);
+        assertEquals("mailto:agent@example.com", plan.get(0).selectorMailto);
+        assertFalse(plan.get(0).hasSelector());
+        assertEquals(FeedbackEmailIntentBuilder.Strategy.CHOOSER, plan.get(1).strategy);
+        assertEquals("message/rfc822", plan.get(1).type);
+    }
+
+    @Test
+    public void resolveTargetsAndPlan_supportsTextPlainSingleAndMixedMultipleAttachments() {
+        // 1 text/plain attachment -> ACTION_SEND with type text/plain
+        List<FeedbackEmailIntentBuilder.SendTarget> singleTextTargets = FeedbackEmailIntentBuilder.resolveTargets(
+            Collections.singletonList("com.google.android.gm"),
+            Collections.singleton("com.google.android.gm.ComposeActivityGmailExternal"),
+            Collections.singletonList("text/plain"),
+            (pkg, action, mime) -> {
+                assertEquals(FeedbackEmailIntentBuilder.ACTION_SEND, action);
+                if ("com.google.android.gm".equals(pkg) && "text/plain".equals(mime)) {
+                    return Collections.singletonList("com.google.android.gm.ComposeActivityGmailExternal");
+                }
+                return Collections.emptyList();
+            }
+        );
+        assertEquals(1, singleTextTargets.size());
+        assertEquals("text/plain", singleTextTargets.get(0).type);
+        assertEquals(FeedbackEmailIntentBuilder.ACTION_SEND, singleTextTargets.get(0).action);
+
+        // 2 mixed attachments (image/png + text/plain) -> ACTION_SEND_MULTIPLE with type */*
+        // Default email app lacks ACTION_SEND_MULTIPLE; Gmail declares a distinct MultiComposeActivity!
+        List<FeedbackEmailIntentBuilder.SendTarget> multiTargets = FeedbackEmailIntentBuilder.resolveTargets(
+            Arrays.asList("com.legacy.mail", "com.google.android.gm"),
+            Collections.singleton("com.google.android.gm.ComposeActivityGmailExternal"),
+            Arrays.asList("image/png", "text/plain"),
+            (pkg, action, mime) -> {
+                assertEquals(FeedbackEmailIntentBuilder.ACTION_SEND_MULTIPLE, action);
+                if ("com.legacy.mail".equals(pkg)) {
+                    return Collections.emptyList(); // omits SEND_MULTIPLE
+                }
+                if ("com.google.android.gm".equals(pkg) && "*/*".equals(mime)) {
+                    return Collections.singletonList("com.google.android.gm.MultiComposeActivity");
+                }
+                return Collections.emptyList();
+            }
+        );
+        assertEquals(1, multiTargets.size());
+        assertEquals("com.google.android.gm", multiTargets.get(0).packageName);
+        assertEquals("com.google.android.gm.MultiComposeActivity", multiTargets.get(0).className);
+        assertEquals("*/*", multiTargets.get(0).type);
+        assertEquals(FeedbackEmailIntentBuilder.ACTION_SEND_MULTIPLE, multiTargets.get(0).action);
+
+        List<FeedbackEmailIntentBuilder.Spec> multiPlan = FeedbackEmailIntentBuilder.planForAttachments(
+            multiTargets,
+            "agent@example.com",
+            Arrays.asList("image/png", "text/plain")
+        );
+        assertEquals(2, multiPlan.size());
+        assertEquals(FeedbackEmailIntentBuilder.Strategy.DIRECT_PACKAGE, multiPlan.get(0).strategy);
+        assertEquals(FeedbackEmailIntentBuilder.ACTION_SEND_MULTIPLE, multiPlan.get(0).action);
+        assertEquals("*/*", multiPlan.get(0).type);
+        assertEquals("com.google.android.gm.MultiComposeActivity", multiPlan.get(0).className);
+        assertFalse(multiPlan.get(0).hasSelector());
+
+        assertEquals(FeedbackEmailIntentBuilder.Strategy.CHOOSER, multiPlan.get(1).strategy);
+        assertEquals(FeedbackEmailIntentBuilder.ACTION_SEND_MULTIPLE, multiPlan.get(1).action);
+        assertEquals("*/*", multiPlan.get(1).type);
+        assertFalse(multiPlan.get(1).hasSelector());
+
+        // When no package supports ACTION_SEND_MULTIPLE, falls directly to ACTION_SEND_MULTIPLE chooser
+        List<FeedbackEmailIntentBuilder.Spec> fallbackPlan = FeedbackEmailIntentBuilder.planForAttachments(
+            Collections.<FeedbackEmailIntentBuilder.SendTarget>emptyList(),
+            "agent@example.com",
+            Arrays.asList("image/png", "text/plain")
+        );
+        assertEquals(1, fallbackPlan.size());
+        assertEquals(FeedbackEmailIntentBuilder.Strategy.CHOOSER, fallbackPlan.get(0).strategy);
+        assertEquals(FeedbackEmailIntentBuilder.ACTION_SEND_MULTIPLE, fallbackPlan.get(0).action);
+        assertEquals("*/*", fallbackPlan.get(0).type);
+        assertFalse(fallbackPlan.get(0).hasSelector());
+    }
 }

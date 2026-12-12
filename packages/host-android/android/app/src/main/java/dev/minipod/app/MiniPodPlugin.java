@@ -18,6 +18,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
@@ -72,6 +73,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TimeZone;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -140,6 +142,10 @@ public class MiniPodPlugin extends Plugin {
 
             @Override
             public void onMediaError(JSObject error) {
+                MiniPodDiagLog.shared().record(
+                    "PLAYBACK",
+                    "media-error " + (error != null ? error.toString() : "unknown")
+                );
                 notifyListeners("media-error", error);
             }
 
@@ -153,6 +159,7 @@ public class MiniPodPlugin extends Plugin {
     public void load() {
         super.load();
         activeInstance = this;
+        MiniPodDiagLog.shared().record("APP", "MiniPodPlugin loaded");
         PlaybackService.addEventListener(serviceListener);
         EpisodeDownloadManager.get(getContext()).addSink(downloadSink);
     }
@@ -277,11 +284,23 @@ public class MiniPodPlugin extends Plugin {
         }
     }
 
+    private static final long FEEDBACK_CACHE_TTL_MS = 24L * 60L * 60_000L;
+
+    private static final class StagedAttachment {
+        final Uri uri;
+        final String mimeType;
+
+        StagedAttachment(Uri uri, String mimeType) {
+            this.uri = uri;
+            this.mimeType = mimeType;
+        }
+    }
+
     /**
-     * v0.1.23 Agent Feedback email. With an image attachment, writes the decoded bytes to
-     * {@code cache/feedback/<safeName>}, shares them through the app FileProvider, and starts
-     * {@code ACTION_SEND} directly in the resolved email app (v0.1.25, see {@link #launchFeedbackEmail}).
-     * Without an attachment, launches a plain {@code mailto:} {@code ACTION_SENDTO} as before.
+     * Agent Feedback email supporting 0 attachments ({@code mailto:}), 1 attachment (image OR
+     * {@code text/plain} diagnostic log via {@code ACTION_SEND}), and 2+ attachments (image +
+     * diagnostic log via {@code ACTION_SEND_MULTIPLE}). Preserves sibling files in
+     * {@code cache/feedback/} (only purging entries older than 24 hours).
      */
     @PluginMethod
     public void sendFeedbackEmail(PluginCall call) {
@@ -291,9 +310,17 @@ public class MiniPodPlugin extends Plugin {
         final String attachmentBase64 = call.getString("attachmentBase64");
         final String attachmentName = call.getString("attachmentName");
         final String attachmentMimeType = call.getString("attachmentMimeType");
+        final boolean includeLogs = Boolean.TRUE.equals(call.getBoolean("includeLogs", false));
+        final String webLogText = call.getString("webLogText");
         final Context context = getContext();
 
-        if (attachmentBase64 == null || attachmentBase64.trim().isEmpty()) {
+        final boolean hasImage = attachmentBase64 != null && !attachmentBase64.trim().isEmpty();
+        MiniPodDiagLog.shared().record(
+            "FEEDBACK",
+            "sendFeedbackEmail hasImage=" + hasImage + " includeLogs=" + includeLogs
+        );
+
+        if (!hasImage && !includeLogs) {
             Uri mailto = Uri.parse(
                 "mailto:" + to + "?subject=" + Uri.encode(subject) + "&body=" + Uri.encode(body)
             );
@@ -301,7 +328,10 @@ public class MiniPodPlugin extends Plugin {
                 Intent sendToIntent = new Intent(Intent.ACTION_SENDTO, mailto);
                 sendToIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 context.startActivity(sendToIntent);
-                call.resolve();
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put("mode", "mailto");
+                call.resolve(res);
             } catch (ActivityNotFoundException e) {
                 call.reject("No email application available", "unsupported", e);
             } catch (Exception e) {
@@ -311,34 +341,65 @@ public class MiniPodPlugin extends Plugin {
         }
 
         ioPool.execute(() -> {
-            final Uri contentUri;
-            final String mimeType = FeedbackAttachmentNames.normalizeMime(attachmentMimeType);
+            final List<StagedAttachment> staged = new ArrayList<>(2);
+            final long nowMs = System.currentTimeMillis();
             try {
-                byte[] bytes = Base64.decode(
-                    FeedbackAttachmentNames.stripDataUrlPrefix(attachmentBase64),
-                    Base64.DEFAULT
-                );
                 File dir = new File(context.getCacheDir(), "feedback");
                 if (!dir.isDirectory() && !dir.mkdirs()) {
                     throw new IOException("Cannot create feedback cache directory");
                 }
-                File[] stale = dir.listFiles();
-                if (stale != null) {
-                    for (File f : stale) {
-                        //noinspection ResultOfMethodCallIgnored
-                        f.delete();
+                purgeStaleFeedbackFiles(dir, nowMs);
+
+                if (hasImage) {
+                    String imageMime = FeedbackAttachmentNames.normalizeMime(attachmentMimeType);
+                    byte[] bytes = Base64.decode(
+                        FeedbackAttachmentNames.stripDataUrlPrefix(attachmentBase64),
+                        Base64.DEFAULT
+                    );
+                    String safeName = FeedbackAttachmentNames.sanitize(attachmentName, imageMime);
+                    File outFile = uniqueFeedbackFile(dir, safeName, nowMs);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(bytes);
                     }
+                    Uri imageUri = FileProvider.getUriForFile(
+                        context,
+                        context.getPackageName() + ".fileprovider",
+                        outFile
+                    );
+                    staged.add(new StagedAttachment(imageUri, imageMime));
                 }
-                String safeName = FeedbackAttachmentNames.sanitize(attachmentName, attachmentMimeType);
-                File outFile = new File(dir, safeName);
-                try (FileOutputStream fos = new FileOutputStream(outFile)) {
-                    fos.write(bytes);
+
+                if (includeLogs) {
+                    List<String> logcatLines = AndroidLogcatReader.shared().readRecent(
+                        android.os.Process.myPid(),
+                        ProcessLogcatReader.DEFAULT_WINDOW_MS,
+                        ProcessLogcatReader.DEFAULT_MAX_LINES,
+                        ProcessLogcatReader.DEFAULT_TIMEOUT_MS
+                    );
+                    MiniPodDiagLog.ExportOptions opts = buildDiagExportOptions(
+                        context,
+                        subject,
+                        body,
+                        webLogText,
+                        logcatLines
+                    );
+                    String report = MiniPodDiagLog.shared().buildExport(opts, nowMs);
+                    String logName = MiniPodDiagLog.buildAttachmentFileName(
+                        "minipod",
+                        nowMs,
+                        TimeZone.getDefault()
+                    );
+                    File logFile = uniqueFeedbackFile(dir, logName, nowMs);
+                    try (FileOutputStream fos = new FileOutputStream(logFile)) {
+                        fos.write(report.getBytes(StandardCharsets.UTF_8));
+                    }
+                    Uri logUri = FileProvider.getUriForFile(
+                        context,
+                        context.getPackageName() + ".fileprovider",
+                        logFile
+                    );
+                    staged.add(new StagedAttachment(logUri, "text/plain"));
                 }
-                contentUri = FileProvider.getUriForFile(
-                    context,
-                    context.getPackageName() + ".fileprovider",
-                    outFile
-                );
             } catch (IllegalArgumentException e) {
                 call.reject("Invalid feedback attachment: " + e.getMessage(), "invalid-attachment", e);
                 return;
@@ -348,37 +409,94 @@ public class MiniPodPlugin extends Plugin {
             }
 
             new Handler(Looper.getMainLooper()).post(
-                () -> launchFeedbackEmail(call, context, to, subject, body, mimeType, contentUri)
+                () -> launchFeedbackEmail(call, context, to, subject, body, staged)
             );
         });
     }
 
-    /**
-     * v0.1.25: opens the email client directly instead of the share sheet. Tries, in order:
-     * (1) typed {@code ACTION_SEND} pinned to the email app resolved from a {@code mailto:}
-     * {@code ACTION_SENDTO} probe, (2) untyped {@code ACTION_SEND} + {@code mailto:} selector
-     * (never {@code setType} + selector together, which made every {@code mailto:} filter fail
-     * with {@code MATCH_NO_TYPE}), and only then (3) the generic chooser.
-     */
+    private static void purgeStaleFeedbackFiles(File dir, long nowMs) {
+        File[] existing = dir.listFiles();
+        if (existing == null) return;
+        for (File f : existing) {
+            if (f.isFile() && nowMs - f.lastModified() > FEEDBACK_CACHE_TTL_MS) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+            }
+        }
+    }
+
+    private static File uniqueFeedbackFile(File dir, String fileName, long nowMs) {
+        File candidate = new File(dir, fileName);
+        if (!candidate.exists()) return candidate;
+        int dot = fileName.lastIndexOf('.');
+        String stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+        String ext = dot > 0 ? fileName.substring(dot) : "";
+        return new File(dir, stem + "_" + (nowMs % 100000L) + ext);
+    }
+
+    private static MiniPodDiagLog.ExportOptions buildDiagExportOptions(
+        Context context,
+        String subject,
+        String body,
+        @Nullable String webLogText,
+        List<String> logcatLines
+    ) {
+        MiniPodDiagLog.ExportOptions opts = new MiniPodDiagLog.ExportOptions();
+        opts.appDisplayName = "Podcasts";
+        opts.projectAlias = "minipod";
+        opts.subject = subject != null ? subject : "";
+        opts.userTitle = extractTitleFromSubject(subject);
+        opts.userDescription = body != null ? body : "";
+        opts.osInfo = "Android " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")";
+        opts.deviceInfo = Build.MANUFACTURER + " " + Build.MODEL;
+        opts.locale = Locale.getDefault().toLanguageTag();
+        opts.uptimeMs = SystemClock.elapsedRealtime();
+        opts.crashFile = CrashLogRecorder.crashFile(context);
+        opts.webLogText = webLogText;
+        opts.logcatLines = logcatLines;
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            opts.appVersion = info.versionName != null ? info.versionName : "";
+            opts.versionCode = PackageInfoCompat.getLongVersionCode(info);
+        } catch (Exception ignored) {
+            // Leave defaults when PackageInfo unavailable.
+        }
+        return opts;
+    }
+
+    private static String extractTitleFromSubject(@Nullable String subject) {
+        if (subject == null) return "";
+        String trimmed = subject.trim();
+        int bracketEnd = trimmed.indexOf(']');
+        if (bracketEnd >= 0 && bracketEnd + 1 < trimmed.length()) {
+            return trimmed.substring(bracketEnd + 1).trim();
+        }
+        return trimmed;
+    }
+
     private void launchFeedbackEmail(
         PluginCall call,
         Context context,
         String to,
         String subject,
         String body,
-        String mimeType,
-        Uri contentUri
+        List<StagedAttachment> staged
     ) {
+        List<String> mimes = new ArrayList<>(staged.size());
+        for (StagedAttachment att : staged) {
+            mimes.add(att.mimeType);
+        }
         List<FeedbackEmailIntentBuilder.SendTarget> targets;
         try {
-            targets = resolveFeedbackEmailTargets(context, to, mimeType);
+            targets = resolveFeedbackEmailTargets(context, to, mimes);
         } catch (Exception e) {
             targets = new ArrayList<>();
         }
-        List<FeedbackEmailIntentBuilder.Spec> plan = FeedbackEmailIntentBuilder.plan(targets, to, mimeType);
+        List<FeedbackEmailIntentBuilder.Spec> plan =
+            FeedbackEmailIntentBuilder.planForAttachments(targets, to, mimes);
         Exception lastError = null;
         for (FeedbackEmailIntentBuilder.Spec spec : plan) {
-            Intent send = buildFeedbackSendIntent(context, spec, to, subject, body, contentUri);
+            Intent send = buildFeedbackSendIntent(context, spec, to, subject, body, staged);
             Intent toStart = send;
             if (spec.strategy == FeedbackEmailIntentBuilder.Strategy.CHOOSER) {
                 toStart = Intent.createChooser(
@@ -389,13 +507,26 @@ public class MiniPodPlugin extends Plugin {
             }
             try {
                 if (spec.packageName != null) {
-                    context.grantUriPermission(spec.packageName, contentUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    for (StagedAttachment att : staged) {
+                        context.grantUriPermission(
+                            spec.packageName,
+                            att.uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        );
+                    }
                 }
                 context.startActivity(toStart);
-                call.resolve();
+                JSObject res = new JSObject();
+                res.put("ok", true);
+                res.put(
+                    "mode",
+                    spec.strategy == FeedbackEmailIntentBuilder.Strategy.CHOOSER
+                        ? "chooser"
+                        : (spec.strategy == FeedbackEmailIntentBuilder.Strategy.SENDTO ? "mailto" : "email")
+                );
+                call.resolve(res);
                 return;
             } catch (ActivityNotFoundException | SecurityException e) {
-                // Try the next strategy (selector fallback, then chooser).
                 lastError = e;
             } catch (Exception e) {
                 lastError = e;
@@ -413,14 +544,13 @@ public class MiniPodPlugin extends Plugin {
     }
 
     /**
-     * Resolves concrete email apps from a {@code mailto:} {@code ACTION_SENDTO} probe (default
-     * handler first, then Gmail, then other handlers) and, for each, the {@code ACTION_SEND}
-     * activity and MIME type that accept the attachment.
+     * Resolves concrete email apps from a {@code mailto:} {@code ACTION_SENDTO} probe and queries
+     * {@code ACTION_SEND} (1 attachment) or {@code ACTION_SEND_MULTIPLE} (2+ attachments) per app.
      */
     private List<FeedbackEmailIntentBuilder.SendTarget> resolveFeedbackEmailTargets(
         Context context,
         String to,
-        String mimeType
+        List<String> attachmentMimes
     ) {
         PackageManager pm = context.getPackageManager();
         Intent mailtoProbe = new Intent(Intent.ACTION_SENDTO, Uri.parse(FeedbackEmailIntentBuilder.mailtoUri(to)));
@@ -446,31 +576,27 @@ public class MiniPodPlugin extends Plugin {
             true
         );
 
-        List<FeedbackEmailIntentBuilder.SendTarget> targets = new ArrayList<>();
-        for (String pkg : packages) {
-            for (String type : FeedbackEmailIntentBuilder.sendTypeCandidates(mimeType)) {
-                Intent sendProbe = new Intent(Intent.ACTION_SEND);
-                sendProbe.setType(type);
-                sendProbe.setPackage(pkg);
-                List<ResolveInfo> sendActivities = pm.queryIntentActivities(sendProbe, PackageManager.MATCH_DEFAULT_ONLY);
-                if (sendActivities == null || sendActivities.isEmpty()) continue;
-                List<String> names = new ArrayList<>();
+        return FeedbackEmailIntentBuilder.resolveTargets(
+            packages,
+            mailtoActivityNames,
+            attachmentMimes,
+            (pkg, action, probeType) -> {
+                Intent probe = new Intent(action);
+                probe.setType(probeType);
+                probe.setPackage(pkg);
+                List<ResolveInfo> sendActivities = pm.queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY);
+                if (sendActivities == null || sendActivities.isEmpty()) {
+                    return Collections.emptyList();
+                }
+                List<String> names = new ArrayList<>(sendActivities.size());
                 for (ResolveInfo info : sendActivities) {
                     if (info != null && info.activityInfo != null && pkg.equals(info.activityInfo.packageName)) {
                         names.add(info.activityInfo.name);
                     }
                 }
-                String className = FeedbackEmailIntentBuilder.pickComposeActivity(pkg, names, mailtoActivityNames);
-                if (className == null) continue;
-                targets.add(new FeedbackEmailIntentBuilder.SendTarget(
-                    pkg,
-                    className,
-                    FeedbackEmailIntentBuilder.deliveryType(type, mimeType)
-                ));
-                break;
+                return names;
             }
-        }
-        return targets;
+        );
     }
 
     private static void addResolvedPackages(
@@ -482,7 +608,6 @@ public class MiniPodPlugin extends Plugin {
         for (ResolveInfo info : infos) {
             if (info != null && info.activityInfo != null && info.activityInfo.packageName != null) {
                 String pkg = info.activityInfo.packageName;
-                // Drop system resolvers / choosers (android, com.oplus.resolver, intentresolver, ...).
                 if (!FeedbackEmailIntentBuilder.isConcreteEmailApp(pkg, info.activityInfo.name, null)) continue;
                 if (info.activityInfo.name != null) activityNames.add(info.activityInfo.name);
                 if (!out.contains(pkg)) out.add(pkg);
@@ -490,29 +615,53 @@ public class MiniPodPlugin extends Plugin {
         }
     }
 
-    /** Converts a {@link FeedbackEmailIntentBuilder.Spec} into the concrete {@code ACTION_SEND} Intent. */
+    /** Converts a {@link FeedbackEmailIntentBuilder.Spec} into the concrete Android Intent. */
     private static Intent buildFeedbackSendIntent(
         Context context,
         FeedbackEmailIntentBuilder.Spec spec,
         String to,
         String subject,
         String body,
-        Uri contentUri
+        List<StagedAttachment> staged
     ) {
-        Intent send = new Intent(Intent.ACTION_SEND);
+        if (spec.strategy == FeedbackEmailIntentBuilder.Strategy.SENDTO) {
+            Uri mailto = Uri.parse(
+                "mailto:" + to + "?subject=" + Uri.encode(subject) + "&body=" + Uri.encode(body)
+            );
+            Intent sendTo = new Intent(Intent.ACTION_SENDTO, mailto);
+            sendTo.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            return sendTo;
+        }
+        Intent send = new Intent(spec.action);
         if (spec.type != null) send.setType(spec.type);
         if (!to.isEmpty()) send.putExtra(Intent.EXTRA_EMAIL, new String[] { to });
         send.putExtra(Intent.EXTRA_SUBJECT, subject);
         send.putExtra(Intent.EXTRA_TEXT, body);
-        send.putExtra(Intent.EXTRA_STREAM, contentUri);
-        send.setClipData(ClipData.newUri(context.getContentResolver(), "feedback_image", contentUri));
+        if (staged.size() >= 2 || FeedbackEmailIntentBuilder.ACTION_SEND_MULTIPLE.equals(spec.action)) {
+            ArrayList<Uri> uris = new ArrayList<>(staged.size());
+            for (StagedAttachment att : staged) {
+                uris.add(att.uri);
+            }
+            send.putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris);
+            if (!uris.isEmpty()) {
+                ClipData clip = ClipData.newRawUri("feedback_attachments", uris.get(0));
+                for (int i = 1; i < uris.size(); i++) {
+                    clip.addItem(new ClipData.Item(uris.get(i)));
+                }
+                send.setClipData(clip);
+            }
+        } else if (staged.size() == 1) {
+            Uri uri = staged.get(0).uri;
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            send.setClipData(ClipData.newRawUri("feedback_attachments", uri));
+        }
         send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
         if (spec.className != null) {
             send.setClassName(spec.packageName, spec.className);
         } else if (spec.packageName != null) {
             send.setPackage(spec.packageName);
         }
-        if (spec.selectorMailto != null) {
+        if (spec.hasSelector() && spec.selectorMailto != null) {
             send.setSelector(new Intent(Intent.ACTION_SENDTO, Uri.parse(spec.selectorMailto)));
         }
         return send;
@@ -684,10 +833,21 @@ public class MiniPodPlugin extends Plugin {
                 out.put("finalUrl", result.finalUrl);
                 out.put("chain", fullChain);
                 out.put("bodyBase64", Base64.encodeToString(result.body, Base64.NO_WRAP));
+                if (result.status >= 400) {
+                    MiniPodDiagLog.shared().record(
+                        "HTTP",
+                        method + " " + cleanInitialUrl + " -> status=" + result.status
+                    );
+                }
                 call.resolve(out);
             } catch (BodyTooLargeException e) {
+                MiniPodDiagLog.shared().record("HTTP", "body too large: " + cleanInitialUrl);
                 call.reject(e.getMessage(), "invalid-argument", e);
             } catch (Exception e) {
+                MiniPodDiagLog.shared().record(
+                    "HTTP",
+                    method + " " + cleanInitialUrl + " failed: " + e.getMessage()
+                );
                 call.reject(
                     e.getMessage() != null ? e.getMessage() : "HTTP request failed",
                     "network",
@@ -871,6 +1031,10 @@ public class MiniPodPlugin extends Plugin {
                     String code = error instanceof EpisodeDownloadManager.NotActiveException
                         ? "not-found"
                         : "network";
+                    MiniPodDiagLog.shared().record(
+                        "DOWNLOAD",
+                        "failed ep=" + episodeKey + " code=" + code + " msg=" + msg
+                    );
                     call.reject(msg, code, error instanceof Exception ? (Exception) error : null);
                 }
             };
@@ -880,6 +1044,7 @@ public class MiniPodPlugin extends Plugin {
             // WebView re-attach after a cold reconnect: never (re)start a finished transfer.
             manager.attach(episodeKey, waiter);
         } else {
+            MiniPodDiagLog.shared().record("DOWNLOAD", "enqueue ep=" + episodeKey);
             manager.enqueue(spec, waiter);
         }
     }
@@ -1244,10 +1409,13 @@ public class MiniPodPlugin extends Plugin {
                 writeSafBytes(getContext().getContentResolver(), uri, bytes);
                 call.resolve();
             } catch (SecurityException se) {
+                MiniPodDiagLog.shared().record("SYNC", "safWrite security error: " + se.getMessage());
                 call.reject("SecurityException: " + se.getMessage(), "sync-auth", se);
             } catch (FileNotFoundException fnfe) {
+                MiniPodDiagLog.shared().record("SYNC", "safWrite missing file: " + fnfe.getMessage());
                 call.reject("FileNotFoundException: " + fnfe.getMessage(), "sync-auth", fnfe);
             } catch (Exception e) {
+                MiniPodDiagLog.shared().record("SYNC", "safWrite error: " + e.getMessage());
                 call.reject("SAF write failed: " + e.getMessage(), "network", e);
             }
         });
@@ -1380,6 +1548,7 @@ public class MiniPodPlugin extends Plugin {
             call.reject("Invalid mediaLoad payload", "invalid-argument");
             return;
         }
+        MiniPodDiagLog.shared().record("PLAYBACK", "mediaLoad ep=" + spec.episodeKey);
         PlaybackService.execute(getContext(), true, svc -> {
             JSObject state = svc.loadTrack(spec);
             call.resolve(state);
@@ -1418,6 +1587,7 @@ public class MiniPodPlugin extends Plugin {
 
     @PluginMethod
     public void mediaPlay(PluginCall call) {
+        MiniPodDiagLog.shared().record("PLAYBACK", "mediaPlay");
         PlaybackService.execute(getContext(), true, svc -> {
             svc.play();
             call.resolve(svc.buildStateObject());

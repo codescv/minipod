@@ -250,6 +250,9 @@ export const zhCN = {
   'feedback.imageHint': '可选：附加一张截图，将作为邮件附件发送。',
   'feedback.imageReadErrorSnack': '无法读取所选图片',
   'feedback.imageTooLargeSnack': '图片过大（最大 10 MB）',
+  'feedback.includeLogsLabel': '附带最近约 10 分钟诊断日志',
+  'feedback.includeLogsHint': '自动脱敏敏感信息；平时仅保存在内存中，不写入磁盘。',
+  'feedback.iosShareCopiedSnack': '已复制收件人邮箱，请在分享面板选择 Gmail 并粘贴到收件人栏',
   'feedback.subjectPreview': '邮件主题前缀：minipod: [v{version}]',
   'feedback.sendEmail': '发送邮件',
 

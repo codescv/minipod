@@ -1860,6 +1860,26 @@ describe('CapacitorPlatformHost', () => {
     expect(sendFeedbackEmail).toHaveBeenCalledTimes(1);
     expect(plugin.openExternal).toHaveBeenCalledWith({ url: mailtoUrl });
 
+    // Log-only native dispatch passes includeLogs + webLogText and forwards additive share result
+    sendFeedbackEmail.mockResolvedValueOnce({ ok: true, mode: 'share', copiedRecipient: true } as never);
+    const shareRes = await host.files.sendFeedbackEmail!({
+      to: 'agent@example.com',
+      subject: 'minipod: [v0.1.43] Logs',
+      body: 'Details',
+      mailtoUrl,
+      includeLogs: true,
+      webLogText: '2026-01-01T00:00:00.000+00:00 [JS_ERR] boom',
+    });
+    expect(sendFeedbackEmail).toHaveBeenCalledTimes(2);
+    expect(sendFeedbackEmail).toHaveBeenLastCalledWith({
+      to: 'agent@example.com',
+      subject: 'minipod: [v0.1.43] Logs',
+      body: 'Details',
+      includeLogs: true,
+      webLogText: '2026-01-01T00:00:00.000+00:00 [JS_ERR] boom',
+    });
+    expect(shareRes).toEqual({ ok: true, mode: 'share', copiedRecipient: true });
+
     await host.dispose();
   });
   describe('played episodes auto-delete their downloads (b1d6d66b, v0.1.24 report)', () => {

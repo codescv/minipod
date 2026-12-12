@@ -39,6 +39,9 @@ public class FeedbackAttachmentNamesTest {
     @Test
     public void normalizeMimeAndStripDataUrl() {
         assertEquals("image/png", FeedbackAttachmentNames.normalizeMime(" IMAGE/PNG "));
+        assertEquals("text/plain", FeedbackAttachmentNames.normalizeMime(" text/plain "));
+        assertEquals("*/*", FeedbackAttachmentNames.normalizeMime("*/*"));
+        assertEquals("minipod-diag.txt", FeedbackAttachmentNames.sanitize("minipod-diag", "text/plain"));
         assertEquals("image/*", FeedbackAttachmentNames.normalizeMime("not a mime"));
         assertEquals("image/*", FeedbackAttachmentNames.normalizeMime(null));
         assertEquals("QUJD", FeedbackAttachmentNames.stripDataUrlPrefix("data:image/png;base64,QUJD"));

@@ -1,4 +1,5 @@
 import type { MountMiniPodApp } from '@minipod/ui';
+import { installWebDiagLog } from '@minipod/ui/web-diag-log';
 import { createCapacitorPlatformHost } from '../src/capacitor-host';
 
 interface UiModuleRuntime {
@@ -12,6 +13,7 @@ declare global {
 }
 
 async function bootstrap(): Promise<void> {
+  installWebDiagLog();
   const container = document.getElementById('root');
   if (!container) {
     throw new Error('Missing #root container');

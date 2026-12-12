@@ -252,6 +252,9 @@ export const ja: Messages = {
   'feedback.imageHint': '任意：スクリーンショットを 1 枚メールに添付できます。',
   'feedback.imageReadErrorSnack': '選択した画像を読み込めませんでした',
   'feedback.imageTooLargeSnack': '画像が大きすぎます（最大 10 MB）',
+  'feedback.includeLogsLabel': '直近約 10 分間の診断ログを添付',
+  'feedback.includeLogsHint': '機密情報は自動でマスクされます。通常時はメモリ内のみに保持されます。',
+  'feedback.iosShareCopiedSnack': '宛先をコピーしました。共有シートで Gmail を選び「宛先」に貼り付けてください',
   'feedback.subjectPreview': '件名プレフィックス: minipod: [v{version}]',
   'feedback.sendEmail': 'メールを送信',
 

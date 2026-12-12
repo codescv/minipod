@@ -22,10 +22,14 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="mailto" />
         </intent>
-        <!-- v0.1.26: probe the email app's ACTION_SEND compose activity for image feedback. -->
+        <!-- v0.1.26 / v0.1.43: probe email apps for single (image/log) and multi-attachment feedback. -->
         <intent>
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <data android:mimeType="text/plain" />
         </intent>
         <intent>
             <action android:name="android.intent.action.SEND" />
@@ -34,6 +38,18 @@
         <intent>
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="message/rfc822" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND_MULTIPLE" />
+            <data android:mimeType="text/plain" />
         </intent>
         <package android:name="com.google.android.gm" />
     </queries>

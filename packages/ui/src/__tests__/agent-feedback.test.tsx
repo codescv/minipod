@@ -18,6 +18,10 @@ import {
   readAgentFeedbackImage,
   saveAgentFeedbackEmail,
 } from '../features/settings/agent-feedback';
+import {
+  clearWebDiagLogForTests,
+  recordWebDiag,
+} from '../features/settings/web-diag-log';
 import { renderMiniPod } from './test-helpers';
 
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', '.gradle', '.git']);
@@ -177,7 +181,7 @@ describe('Agent Feedback Email & One-Click Mailto Builder (v0.1.20)', () => {
     const settingsScreen = await screen.findByTestId('settings-screen');
     expect(settingsScreen.querySelectorAll('[data-settings-row]')).toHaveLength(9);
     expect(settingsScreen.querySelectorAll('.m-settings-row')).toHaveLength(9);
-    expect(screen.getByTestId('settings-version-badge')).toHaveTextContent('v0.1.42');
+    expect(screen.getByTestId('settings-version-badge')).toHaveTextContent('v0.1.43');
 
     const feedbackBtn = screen.getByTestId('settings-feedback-btn');
     expect(feedbackBtn).toHaveTextContent('反馈给 Agent');
@@ -187,7 +191,7 @@ describe('Agent Feedback Email & One-Click Mailto Builder (v0.1.20)', () => {
     expect(screen.queryByTestId('settings-about-dialog')).not.toBeInTheDocument();
     expect(await screen.findByTestId('settings-feedback-dialog')).toBeInTheDocument();
     expect(screen.getByTestId('settings-feedback-subject-preview')).toHaveTextContent(
-      'minipod: [v0.1.42]',
+      'minipod: [v0.1.43]',
     );
 
     const emailInput = screen.getByTestId('settings-feedback-email-input') as HTMLInputElement;
@@ -249,12 +253,12 @@ describe('Agent Feedback Email & One-Click Mailto Builder (v0.1.20)', () => {
     expect(launchedUrl.startsWith('mailto:agent@example.com?subject=')).toBe(true);
     const parsed = new URL(launchedUrl);
     expect(parsed.searchParams.get('subject')).toBe(
-      'minipod: [v0.1.42] Support chapter artwork zoom',
+      'minipod: [v0.1.43] Support chapter artwork zoom',
     );
     expect(parsed.searchParams.get('body')).toContain(
       'Support chapter artwork zoom\nTap cover inside chapter list',
     );
-    expect(parsed.searchParams.get('body')).toContain('App: Podcasts (minipod) v0.1.42');
+    expect(parsed.searchParams.get('body')).toContain('App: Podcasts (minipod) v0.1.43');
     expect(parsed.searchParams.get('body')).not.toContain('Attachment:');
     expect(host.sentFeedbackEmails).toHaveLength(0);
     await waitFor(() => {
@@ -327,9 +331,9 @@ describe('Agent Feedback Email & One-Click Mailto Builder (v0.1.20)', () => {
 
     const sent = host.sentFeedbackEmails[0]!;
     expect(sent.to).toBe('agent@example.com');
-    expect(sent.subject).toBe('minipod: [v0.1.42] 播放页进度条拖动卡顿');
+    expect(sent.subject).toBe('minipod: [v0.1.43] 播放页进度条拖动卡顿');
     expect(sent.body).toContain('复现步骤：\n1. 打开展开播放器\n2. 快速拖动进度条');
-    expect(sent.body).toContain('App: Podcasts (minipod) v0.1.42');
+    expect(sent.body).toContain('App: Podcasts (minipod) v0.1.43');
     expect(sent.body).toContain('Attachment: seek-bar.png');
     expect(sent.attachment).toEqual({ name: 'seek-bar.png', mimeType: 'image/png', base64: PNG_BASE64 });
     const fallback = new URL(sent.mailtoUrl);
@@ -345,6 +349,71 @@ describe('Agent Feedback Email & One-Click Mailto Builder (v0.1.20)', () => {
     expect((screen.getByTestId('settings-feedback-title-input') as HTMLInputElement).value).toBe('');
     expect((screen.getByTestId('settings-feedback-message-input') as HTMLTextAreaElement).value).toBe('');
     expect(screen.queryByTestId('settings-feedback-image-name')).not.toBeInTheDocument();
+  });
+
+  it('defaults diagnostic logs toggle ON, routes native log-only sends via sendFeedbackEmail, respects toggle OFF, and shows iOS share toast', async () => {
+    clearWebDiagLogForTests();
+    localStorage.setItem(AGENT_FEEDBACK_EMAIL_KEY, 'agent@example.com');
+    recordWebDiag('PLAYBACK', 'decoder fallback api_key=secret999');
+
+    const { host } = renderMiniPod({
+      width: 390,
+      hostOptions: {
+        platform: 'android',
+        initialSettings: { uiLanguage: 'en' },
+      },
+    });
+    await screen.findByText('Syntax & Signal');
+    fireEvent.click(screen.getByTestId('subs-settings-btn'));
+    await screen.findByTestId('settings-screen');
+
+    fireEvent.click(screen.getByTestId('settings-feedback-btn'));
+    await screen.findByTestId('settings-feedback-dialog');
+
+    const logSwitch = screen.getByTestId('settings-feedback-include-logs-switch');
+    expect(logSwitch).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByTestId('settings-feedback-include-logs-row')).toHaveTextContent(
+      'Attach recent diagnostic logs (~10 min)',
+    );
+
+    // Native platform + logs ON + no image -> routes through host.files.sendFeedbackEmail
+    host.nextFeedbackEmailResult = { ok: true, mode: 'share', copiedRecipient: true };
+    fireEvent.change(screen.getByTestId('settings-feedback-title-input'), {
+      target: { value: 'Playback hiccup' },
+    });
+    fireEvent.click(screen.getByTestId('settings-feedback-send-btn'));
+
+    await waitFor(() => {
+      expect(host.sentFeedbackEmails).toHaveLength(1);
+    });
+    expect(host.openedExternalUrls).toHaveLength(0);
+    expect(host.sentFeedbackEmails[0]!.includeLogs).toBe(true);
+    expect(host.sentFeedbackEmails[0]!.attachment).toBeUndefined();
+    expect(host.sentFeedbackEmails[0]!.webLogText).toContain('[PLAYBACK] decoder fallback api_key=<redacted>');
+    expect(host.sentFeedbackEmails[0]!.webLogText).not.toContain('secret999');
+    expect(await screen.findByTestId('snackbar')).toHaveTextContent(
+      'Recipient copied — choose Gmail and paste it into To:',
+    );
+
+    // Reopen, toggle logs OFF, no image -> falls back to mailto: openExternal
+    host.nextFeedbackEmailResult = undefined;
+    fireEvent.click(screen.getByTestId('settings-feedback-btn'));
+    await screen.findByTestId('settings-feedback-dialog');
+    const reopenedSwitch = screen.getByTestId('settings-feedback-include-logs-switch');
+    expect(reopenedSwitch).toHaveAttribute('aria-checked', 'true');
+    fireEvent.click(reopenedSwitch);
+    expect(reopenedSwitch).toHaveAttribute('aria-checked', 'false');
+
+    fireEvent.change(screen.getByTestId('settings-feedback-message-input'), {
+      target: { value: 'Plain feedback without logs' },
+    });
+    fireEvent.click(screen.getByTestId('settings-feedback-send-btn'));
+
+    await waitFor(() => {
+      expect(host.openedExternalUrls).toHaveLength(1);
+    });
+    expect(host.sentFeedbackEmails).toHaveLength(1);
+    clearWebDiagLogForTests();
   });
 
   it('contains zero corporate or personal email leakage anywhere in packages/', () => {

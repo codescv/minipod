@@ -8,6 +8,7 @@
  * used across `@minipod/host-android` and mocked directly in unit tests.
  */
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
+import { recordWebDiag } from '@minipod/ui/web-diag-log';
 import type {
   AppSettings,
   EpisodeKey,
@@ -67,7 +68,7 @@ export interface MiniPodHttpToFileResponse {
   readonly mime?: string;
 }
 
-/** v0.1.23 Agent Feedback `ACTION_SEND` payload (`MiniPodPlugin.sendFeedbackEmail`). */
+/** Agent Feedback native email / share payload (`MiniPodPlugin.sendFeedbackEmail`). */
 export interface NativeFeedbackEmailOptions {
   readonly to: string;
   readonly subject: string;
@@ -75,6 +76,14 @@ export interface NativeFeedbackEmailOptions {
   readonly attachmentBase64?: string;
   readonly attachmentName?: string;
   readonly attachmentMimeType?: string;
+  readonly includeLogs?: boolean;
+  readonly webLogText?: string;
+}
+
+export interface NativeFeedbackEmailResult {
+  readonly ok?: boolean;
+  readonly mode?: 'email' | 'chooser' | 'share' | 'mailto' | 'cancelled';
+  readonly copiedRecipient?: boolean;
 }
 
 export interface SafPickOptions {
@@ -323,8 +332,8 @@ export interface MiniPodPlugin {
   };
 
   openExternal(opts: { readonly url: string }): Promise<void>;
-  /** v0.1.23: `ACTION_SEND` Agent Feedback email with optional FileProvider image attachment. */
-  sendFeedbackEmail?(opts: NativeFeedbackEmailOptions): Promise<void>;
+  /** Native Agent Feedback email with optional image attachment and/or diagnostic logs. */
+  sendFeedbackEmail?(opts: NativeFeedbackEmailOptions): Promise<NativeFeedbackEmailResult | void>;
   /** Sync Web UI language selection (`system` | `zh-CN` | `en` | `ja`) to native alerts/notifications. */
   setUiLanguage?(opts: { readonly language: AppSettings['uiLanguage'] }): Promise<void>;
   getLaunchIntent(): Promise<DeepLinkPayload | null>;
@@ -382,7 +391,7 @@ export interface MiniPodNativeBridge {
   authGoogleSignIn(opts: GoogleSignInOptions): Promise<GoogleSignInResult>;
 
   openExternal(opts: { url: string }): Promise<void>;
-  sendFeedbackEmail(opts: NativeFeedbackEmailOptions): Promise<void>;
+  sendFeedbackEmail(opts: NativeFeedbackEmailOptions): Promise<NativeFeedbackEmailResult | void>;
   setUiLanguage(opts: { language: AppSettings['uiLanguage'] }): Promise<void>;
   getLaunchIntent(): Promise<{ hasIntent: boolean; action?: 'view' | 'send'; uri?: string; mimeType?: string; text?: string }>;
   downloadAndInstallApk(opts: { url: string; version: string }): Promise<ApkInstallResult>;
@@ -396,73 +405,102 @@ export interface MiniPodNativeBridge {
 
 const RawMiniPodBridge = registerPlugin<MiniPodNativeBridge>('MiniPod');
 
+function trackBridgeCall<T>(method: string, invoke: () => Promise<T>): Promise<T> {
+  try {
+    const result = invoke();
+    if (result && typeof result.then === 'function') {
+      return result.catch((err: unknown) => {
+        recordWebDiag('BRIDGE', `${method}: ${err instanceof Error ? err.message : String(err)}`);
+        throw err;
+      });
+    }
+    return result;
+  } catch (err: unknown) {
+    recordWebDiag('BRIDGE', `${method}: ${err instanceof Error ? err.message : String(err)}`);
+    throw err;
+  }
+}
+
 export function wrapNativeBridge(bridge: MiniPodNativeBridge): MiniPodPlugin {
   return {
-    http: (req) => bridge.http(req),
-    httpToFile: (req) => bridge.httpToFile(req),
-    cancelDownload: (opts) => bridge.cancelDownload(opts),
-    cancelAllDownloads: () => bridge.cancelAllDownloads(),
+    http: (req) => trackBridgeCall('http', () => bridge.http(req)),
+    httpToFile: (req) => trackBridgeCall('httpToFile', () => bridge.httpToFile(req)),
+    cancelDownload: (opts) => trackBridgeCall('cancelDownload', () => bridge.cancelDownload(opts)),
+    cancelAllDownloads: () => trackBridgeCall('cancelAllDownloads', () => bridge.cancelAllDownloads()),
     async getDownloadSnapshot() {
-      const res = await bridge.getDownloadSnapshot();
+      const res = await trackBridgeCall('getDownloadSnapshot', () => bridge.getDownloadSnapshot());
       return { entries: Array.isArray(res?.entries) ? res.entries : [] };
     },
-    ackDownloadResults: (opts) => bridge.ackDownloadResults({ episodeKeys: [...opts.episodeKeys] }),
-    deleteLocalFile: (opts) => bridge.deleteLocalFile(opts),
-    readLocalFileRange: (opts) => bridge.readLocalFileRange(opts),
+    ackDownloadResults: (opts) =>
+      trackBridgeCall('ackDownloadResults', () =>
+        bridge.ackDownloadResults({ episodeKeys: [...opts.episodeKeys] }),
+      ),
+    deleteLocalFile: (opts) => trackBridgeCall('deleteLocalFile', () => bridge.deleteLocalFile(opts)),
+    readLocalFileRange: (opts) =>
+      trackBridgeCall('readLocalFileRange', () => bridge.readLocalFileRange(opts)),
 
     saf: {
       async pick(opts) {
-        const res = await bridge.safPick(opts);
+        const res = await trackBridgeCall('safPick', () => bridge.safPick(opts));
         if (res.cancelled || !res.uri) return null;
         return {
           uri: res.uri,
           displayName: res.displayName ?? res.uri,
         };
       },
-      stat: (opts) => bridge.safStat(opts),
-      read: (opts) => bridge.safRead(opts),
-      readRange: (opts) => bridge.safReadRange(opts),
-      write: (opts) => bridge.safWrite(opts),
-      listTree: (opts) => bridge.safListTree(opts),
+      stat: (opts) => trackBridgeCall('safStat', () => bridge.safStat(opts)),
+      read: (opts) => trackBridgeCall('safRead', () => bridge.safRead(opts)),
+      readRange: (opts) => trackBridgeCall('safReadRange', () => bridge.safReadRange(opts)),
+      write: (opts) => trackBridgeCall('safWrite', () => bridge.safWrite(opts)),
+      listTree: (opts) => trackBridgeCall('safListTree', () => bridge.safListTree(opts)),
     },
 
     media: {
-      load: (payload) => bridge.mediaLoad(payload),
-      setQueue: (opts) => bridge.mediaSetQueue(opts),
-      play: () => bridge.mediaPlay(),
-      pause: () => bridge.mediaPause(),
-      seekTo: (opts) => bridge.mediaSeekTo(opts),
-      setSpeed: (opts) => bridge.mediaSetSpeed(opts),
+      load: (payload) => trackBridgeCall('mediaLoad', () => bridge.mediaLoad(payload)),
+      setQueue: (opts) => trackBridgeCall('mediaSetQueue', () => bridge.mediaSetQueue(opts)),
+      play: () => trackBridgeCall('mediaPlay', () => bridge.mediaPlay()),
+      pause: () => trackBridgeCall('mediaPause', () => bridge.mediaPause()),
+      seekTo: (opts) => trackBridgeCall('mediaSeekTo', () => bridge.mediaSeekTo(opts)),
+      setSpeed: (opts) => trackBridgeCall('mediaSetSpeed', () => bridge.mediaSetSpeed(opts)),
       setSleepTimer(timer) {
         switch (timer.mode) {
           case 'off':
           case 'endOfEpisode':
-            return bridge.mediaSetSleepTimer({ mode: timer.mode });
+            return trackBridgeCall('mediaSetSleepTimer', () =>
+              bridge.mediaSetSleepTimer({ mode: timer.mode }),
+            );
           case 'minutes':
-            return bridge.mediaSetSleepTimer({ mode: 'minutes', minutes: timer.minutes });
+            return trackBridgeCall('mediaSetSleepTimer', () =>
+              bridge.mediaSetSleepTimer({ mode: 'minutes', minutes: timer.minutes }),
+            );
           case 'endOfChapter':
-            return bridge.mediaSetSleepTimer({ mode: 'endOfChapter', chapterEndMs: timer.chapterEndMs });
+            return trackBridgeCall('mediaSetSleepTimer', () =>
+              bridge.mediaSetSleepTimer({ mode: 'endOfChapter', chapterEndMs: timer.chapterEndMs }),
+            );
         }
       },
-      stop: () => bridge.mediaStop(),
-      getState: () => bridge.mediaGetState(),
-      readJournal: () => bridge.mediaReadJournal(),
-      clearJournal: (opts) => bridge.mediaClearJournal(opts),
-      ackFlush: () => bridge.mediaAckFlush(),
+      stop: () => trackBridgeCall('mediaStop', () => bridge.mediaStop()),
+      getState: () => trackBridgeCall('mediaGetState', () => bridge.mediaGetState()),
+      readJournal: () => trackBridgeCall('mediaReadJournal', () => bridge.mediaReadJournal()),
+      clearJournal: (opts) =>
+        trackBridgeCall('mediaClearJournal', () => bridge.mediaClearJournal(opts)),
+      ackFlush: () => trackBridgeCall('mediaAckFlush', () => bridge.mediaAckFlush()),
     },
 
     auth: {
-      isGoogleSignInAvailable: () => bridge.authStatus(),
-      googleSignIn: (opts) => bridge.authGoogleSignIn(opts),
+      isGoogleSignInAvailable: () => trackBridgeCall('authStatus', () => bridge.authStatus()),
+      googleSignIn: (opts) => trackBridgeCall('authGoogleSignIn', () => bridge.authGoogleSignIn(opts)),
     },
 
-    openExternal: (opts) => bridge.openExternal(opts),
-    sendFeedbackEmail: (opts) => bridge.sendFeedbackEmail(opts),
-    setUiLanguage: (opts) => bridge.setUiLanguage(opts),
-    downloadAndInstallApk: (opts) => bridge.downloadAndInstallApk(opts),
-    installApkFile: (opts) => bridge.installApkFile(opts),
+    openExternal: (opts) => trackBridgeCall('openExternal', () => bridge.openExternal(opts)),
+    sendFeedbackEmail: (opts) =>
+      trackBridgeCall('sendFeedbackEmail', () => bridge.sendFeedbackEmail(opts)),
+    setUiLanguage: (opts) => trackBridgeCall('setUiLanguage', () => bridge.setUiLanguage(opts)),
+    downloadAndInstallApk: (opts) =>
+      trackBridgeCall('downloadAndInstallApk', () => bridge.downloadAndInstallApk(opts)),
+    installApkFile: (opts) => trackBridgeCall('installApkFile', () => bridge.installApkFile(opts)),
     async getLaunchIntent() {
-      const res = await bridge.getLaunchIntent();
+      const res = await trackBridgeCall('getLaunchIntent', () => bridge.getLaunchIntent());
       if (!res.hasIntent || !res.action) return null;
       return {
         action: res.action,

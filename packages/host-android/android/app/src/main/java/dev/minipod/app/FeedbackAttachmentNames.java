@@ -45,6 +45,10 @@ final class FeedbackAttachmentNames {
     static String extensionForMime(String mimeType) {
         if (mimeType == null) return ".png";
         switch (mimeType.trim().toLowerCase(Locale.ROOT)) {
+            case "text/plain":
+                return ".txt";
+            case "application/octet-stream":
+                return ".bin";
             case "image/jpeg":
             case "image/jpg":
                 return ".jpg";
@@ -67,7 +71,7 @@ final class FeedbackAttachmentNames {
     static String normalizeMime(String mimeType) {
         if (mimeType == null) return "image/*";
         String trimmed = mimeType.trim().toLowerCase(Locale.ROOT);
-        return trimmed.matches("^[a-z0-9.+-]+/[a-z0-9.+*-]+$") ? trimmed : "image/*";
+        return trimmed.matches("^(?:\\*/\\*|[a-z0-9.+-]+/(?:\\*|[a-z0-9.+-]+))$") ? trimmed : "image/*";
     }
 
     /** Removes an optional {@code data:<mime>;base64,} prefix from a Base64 payload. */

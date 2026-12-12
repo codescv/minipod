@@ -252,6 +252,9 @@ export const en: Messages = {
   'feedback.imageHint': 'Optional: attach one screenshot to send with the email.',
   'feedback.imageReadErrorSnack': 'Could not read the selected image',
   'feedback.imageTooLargeSnack': 'Image is too large (max 10 MB)',
+  'feedback.includeLogsLabel': 'Attach recent diagnostic logs (~10 min)',
+  'feedback.includeLogsHint': 'Redacts secrets automatically. Stored only in memory unless a crash occurs.',
+  'feedback.iosShareCopiedSnack': 'Recipient copied — choose Gmail and paste it into To:',
   'feedback.subjectPreview': 'Subject prefix: minipod: [v{version}]',
   'feedback.sendEmail': 'Send email',
 

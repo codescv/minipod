@@ -116,4 +116,48 @@ public class AndroidManifestTest {
         assertEquals("false", attr(service, "stopWithTask"));
         assertTrue("no intent filters on a private service", actions(service).isEmpty());
     }
+
+    @Test
+    public void queries_declareMailtoSendAndSendMultipleEmailVisibility() {
+        NodeList queriesNodes = manifest.getElementsByTagName("queries");
+        assertTrue("<queries> block must exist", queriesNodes.getLength() > 0);
+        Element queries = (Element) queriesNodes.item(0);
+
+        Set<String> intentPairs = new HashSet<>();
+        NodeList intents = queries.getElementsByTagName("intent");
+        for (int i = 0; i < intents.getLength(); i++) {
+            Element intentEl = (Element) intents.item(i);
+            NodeList actionNodes = intentEl.getElementsByTagName("action");
+            NodeList dataNodes = intentEl.getElementsByTagName("data");
+            String action = actionNodes.getLength() > 0 ? attr((Element) actionNodes.item(0), "name") : "";
+            for (int j = 0; j < dataNodes.getLength(); j++) {
+                Element d = (Element) dataNodes.item(j);
+                String scheme = attr(d, "scheme");
+                String mime = attr(d, "mimeType");
+                if (!scheme.isEmpty()) intentPairs.add(action + "|scheme:" + scheme);
+                if (!mime.isEmpty()) intentPairs.add(action + "|mime:" + mime);
+            }
+        }
+
+        for (String expected : List.of(
+            "android.intent.action.SENDTO|scheme:mailto",
+            "android.intent.action.VIEW|scheme:mailto",
+            "android.intent.action.SEND|mime:image/*",
+            "android.intent.action.SEND|mime:text/plain",
+            "android.intent.action.SEND|mime:*/*",
+            "android.intent.action.SEND|mime:message/rfc822",
+            "android.intent.action.SEND_MULTIPLE|mime:*/*",
+            "android.intent.action.SEND_MULTIPLE|mime:image/*",
+            "android.intent.action.SEND_MULTIPLE|mime:text/plain"
+        )) {
+            assertTrue("Missing <queries> intent: " + expected, intentPairs.contains(expected));
+        }
+
+        Set<String> pkgs = new HashSet<>();
+        NodeList pkgNodes = queries.getElementsByTagName("package");
+        for (int i = 0; i < pkgNodes.getLength(); i++) {
+            pkgs.add(attr((Element) pkgNodes.item(i), "name"));
+        }
+        assertTrue("Missing com.google.android.gm in <queries>", pkgs.contains("com.google.android.gm"));
+    }
 }

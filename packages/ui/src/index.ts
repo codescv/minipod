@@ -10,6 +10,7 @@ import { createRoot } from 'react-dom/client';
 import type { PlatformHost, PlayerEngine } from '@minipod/core';
 import { App, type AppProps } from './app/App';
 import { useRouteStore } from './app/routes';
+import { installWebDiagLog } from './features/settings/web-diag-log';
 import { useUpdateStore } from './features/updater/updater';
 import { useSettingsStore } from './stores/settings';
 import { useSnackbarStore } from './stores/snackbar';
@@ -25,6 +26,7 @@ export type MountMiniPodApp = (
 ) => MountedApp;
 
 export const mountMiniPodApp: MountMiniPodApp = (container, host, engine) => {
+  installWebDiagLog();
   useRouteStore.getState().reset();
   useSnackbarStore.getState().clear();
   useUpdateStore.getState().reset();
@@ -115,6 +117,17 @@ export {
   type AgentFeedbackBodyOptions,
   type AgentFeedbackMailtoOptions,
 } from './features/settings/agent-feedback';
+export {
+  installWebDiagLog,
+  recordWebDiag,
+  exportRecentWebLogs,
+  redactWebLog,
+  getWebDiagStats,
+  WEB_DIAG_MAX_ENTRIES,
+  WEB_DIAG_MAX_BYTES,
+  WEB_DIAG_DEFAULT_WINDOW_MS,
+  WEB_DIAG_DEFAULT_EXPORT_BYTES,
+} from './features/settings/web-diag-log';
 export {
   useUpdateStore,
   GITHUB_REPO,

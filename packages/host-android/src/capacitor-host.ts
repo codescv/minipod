@@ -57,6 +57,7 @@ import {
   type EpisodeRow,
   type Feed,
   type FeedbackEmailRequest,
+  type FeedbackEmailResult,
   type FeedKey,
   type FeedPreview,
   type HostCapabilities,
@@ -106,7 +107,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.42';
+export const CAPACITOR_HOST_VERSION = '0.1.43';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -2754,18 +2755,25 @@ export async function createCapacitorPlatformHost(
         await plugin.openExternal({ url });
       },
 
-      async sendFeedbackEmail(request: FeedbackEmailRequest): Promise<void> {
-        if (!request.attachment || !plugin.sendFeedbackEmail) {
+      async sendFeedbackEmail(request: FeedbackEmailRequest): Promise<FeedbackEmailResult | void> {
+        const wantsNative = Boolean(request.attachment || request.includeLogs);
+        if (!wantsNative || !plugin.sendFeedbackEmail) {
           await plugin.openExternal({ url: request.mailtoUrl });
           return;
         }
-        await plugin.sendFeedbackEmail({
+        return await plugin.sendFeedbackEmail({
           to: request.to,
           subject: request.subject,
           body: request.body,
-          attachmentBase64: request.attachment.base64,
-          attachmentName: request.attachment.name,
-          attachmentMimeType: request.attachment.mimeType,
+          ...(request.attachment
+            ? {
+                attachmentBase64: request.attachment.base64,
+                attachmentName: request.attachment.name,
+                attachmentMimeType: request.attachment.mimeType,
+              }
+            : {}),
+          ...(request.includeLogs !== undefined ? { includeLogs: request.includeLogs } : {}),
+          ...(request.webLogText !== undefined ? { webLogText: request.webLogText } : {}),
         });
       },
     },

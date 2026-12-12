@@ -990,11 +990,19 @@ export interface FilesApi {
   saveTextFile(name: string, text: string, mime: string): Promise<void>;
   openExternal(url: string): Promise<void>;
   /**
-   * Agent Feedback email with an optional image attachment (v0.1.23).
-   * Android: `ACTION_SEND` + FileProvider `EXTRA_STREAM`; hosts without native
-   * attachment support omit this and the UI falls back to `openExternal(mailtoUrl)`.
+   * Agent Feedback email with optional image attachment and/or diagnostic logs.
+   * Android / iOS: native share/compose bridge; hosts without native attachment
+   * support omit this and the UI falls back to `openExternal(mailtoUrl)`.
    */
-  sendFeedbackEmail?(request: FeedbackEmailRequest): Promise<void>;
+  sendFeedbackEmail?(request: FeedbackEmailRequest): Promise<FeedbackEmailResult | void>;
+}
+
+export type FeedbackEmailMode = 'email' | 'chooser' | 'share' | 'mailto' | 'cancelled';
+
+export interface FeedbackEmailResult {
+  readonly ok?: boolean | undefined;
+  readonly mode?: FeedbackEmailMode | undefined;
+  readonly copiedRecipient?: boolean | undefined;
 }
 
 export interface FeedbackEmailAttachment {
@@ -1013,6 +1021,10 @@ export interface FeedbackEmailRequest {
   /** Pre-built `mailto:` URI used when no attachment is present / as fallback. */
   readonly mailtoUrl: string;
   readonly attachment?: FeedbackEmailAttachment | undefined;
+  /** Attach recent (~10 min) diagnostic logs via the native host. */
+  readonly includeLogs?: boolean | undefined;
+  /** Recent (~10 min) redacted Web/JS diagnostic logs merged natively into the `.txt` attachment. */
+  readonly webLogText?: string | undefined;
 }
 
 export interface SettingsApi {

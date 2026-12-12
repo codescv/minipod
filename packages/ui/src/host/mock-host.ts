@@ -22,6 +22,7 @@ import {
   type EpisodeRow,
   type Feed,
   type FeedbackEmailRequest,
+  type FeedbackEmailResult,
   type FeedKey,
   type FeedPreview,
   type HostCapabilities,
@@ -187,8 +188,10 @@ export class MockPlatformHost implements PlatformHost {
 
   /** Recorded external URLs & saved files for assertions in UI tests. */
   readonly openedExternalUrls: string[] = [];
-  /** Recorded Agent Feedback emails sent with native attachments (v0.1.23). */
+  /** Recorded Agent Feedback emails sent with native attachments / diagnostic logs. */
   readonly sentFeedbackEmails: FeedbackEmailRequest[] = [];
+  /** Optional simulated return value for `files.sendFeedbackEmail` in UI tests (e.g. iOS share sheet). */
+  nextFeedbackEmailResult: FeedbackEmailResult | undefined = undefined;
   readonly savedFiles: { readonly name: string; readonly text: string; readonly mime: string }[] = [];
   readonly progressSaves: ProgressSave[] = [];
   /** Every effective (changed) local `progress.setActiveEpisode` call, for assertions in UI tests. */
@@ -213,7 +216,7 @@ export class MockPlatformHost implements PlatformHost {
     this.info = {
       platform,
       os: platform === 'android' ? 'Android 15' : 'Linux x86_64',
-      appVersion: options?.appVersion ?? '0.1.42',
+      appVersion: options?.appVersion ?? '0.1.43',
       capabilities,
       deviceId: 'd_0123456789abcdef0123456789abcdef',
       deviceName,
@@ -1597,6 +1600,7 @@ export class MockPlatformHost implements PlatformHost {
 
     sendFeedbackEmail: async (request) => {
       this.sentFeedbackEmails.push(request);
+      return this.nextFeedbackEmailResult;
     },
   };
 

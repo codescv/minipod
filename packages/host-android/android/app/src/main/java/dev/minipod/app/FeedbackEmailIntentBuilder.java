@@ -8,27 +8,18 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * v0.1.25 pure-Java (JVM unit-testable) planning for the Agent Feedback email launch.
+ * Pure-Java (JVM unit-testable) planning for Agent Feedback email delivery across 0 attachments
+ * ({@code ACTION_SENDTO}), 1 attachment ({@code ACTION_SEND}, image OR {@code text/plain} log),
+ * and 2+ attachments ({@code ACTION_SEND_MULTIPLE}, mixed image + {@code text/plain} log).
  *
- * <p>v0.1.23/v0.1.24 started {@code ACTION_SEND} with {@code setType("image/jpeg")} AND a
- * {@code mailto:} {@code ACTION_SENDTO} selector on the same Intent. Android resolves the
- * selector with the outer Intent's resolved type, so every email app's {@code mailto:} filter
- * failed with {@code MATCH_NO_TYPE}, {@code ActivityNotFoundException} fired, and the generic
- * share sheet (chooser) popped up instead of the email app.
- *
- * <p>The launch is now planned as an ordered list of {@link Spec}s:
- * <ol>
- *   <li>{@link Strategy#DIRECT_PACKAGE}: {@code ACTION_SEND} + MIME type pinned to the email app
- *       package resolved from a {@code mailto:} {@code ACTION_SENDTO} probe (no selector).</li>
- *   <li>{@link Strategy#MAILTO_SELECTOR}: {@code ACTION_SEND} WITHOUT a type plus a
- *       {@code mailto:} selector (so {@code resolveTypeIfNeeded} is {@code null}).</li>
- *   <li>{@link Strategy#CHOOSER}: typed {@code ACTION_SEND} chooser, last resort only.</li>
- * </ol>
- * A {@link Spec} can never carry both a MIME type and a selector.
+ * <p>A {@link Spec} can never carry both a MIME type and a {@code mailto:} selector.
  */
 final class FeedbackEmailIntentBuilder {
 
     static final String GMAIL_PACKAGE = "com.google.android.gm";
+    static final String ACTION_SENDTO = "android.intent.action.SENDTO";
+    static final String ACTION_SEND = "android.intent.action.SEND";
+    static final String ACTION_SEND_MULTIPLE = "android.intent.action.SEND_MULTIPLE";
 
     /** Packages / activities that are system resolvers or choosers, never concrete email apps. */
     private static final Set<String> SYSTEM_RESOLVER_PACKAGES = new LinkedHashSet<>();
@@ -38,8 +29,7 @@ final class FeedbackEmailIntentBuilder {
         SYSTEM_RESOLVER_PACKAGES.add("com.android.intentresolver");
         SYSTEM_RESOLVER_PACKAGES.add("com.google.android.intentresolver");
         SYSTEM_RESOLVER_PACKAGES.add("com.android.internal.app");
-        // v0.1.26: ColorOS / OPPO / OnePlus system resolver that hijacked image feedback into
-        // the generic "分享1张图片" share sheet.
+        // ColorOS / OPPO / OnePlus system resolver that hijacked image feedback into generic share sheet.
         SYSTEM_RESOLVER_PACKAGES.add("com.oplus.resolver");
     }
 
@@ -47,33 +37,53 @@ final class FeedbackEmailIntentBuilder {
     private static final String[] RESOLVER_ACTIVITY_MARKERS = { "resolveractivity", "chooseractivity" };
 
     enum Strategy {
+        SENDTO,
         DIRECT_PACKAGE,
         MAILTO_SELECTOR,
         CHOOSER
     }
 
-    /** Immutable description of one {@code ACTION_SEND} launch attempt. */
+    /** Action-aware PackageManager probe callback so ACTION_SEND and ACTION_SEND_MULTIPLE resolve independently. */
+    interface SendActivityQuery {
+        List<String> querySend(String packageName, String action, String mimeType);
+    }
+
+    /** Immutable description of one feedback email launch attempt. */
     static final class Spec {
         final Strategy strategy;
+        /** Intent action: {@code ACTION_SENDTO}, {@code ACTION_SEND}, or {@code ACTION_SEND_MULTIPLE}. */
+        final String action;
         /** MIME type for {@code Intent#setType}; {@code null} means "do not call setType". */
         final String type;
         /** Target package for {@code Intent#setPackage}; {@code null} for none. */
         final String packageName;
         /** Target activity class for {@code Intent#setClassName}; {@code null} for none. */
         final String className;
-        /** {@code mailto:} URI for an {@code ACTION_SENDTO} selector; {@code null} for none. */
+        /** {@code mailto:} URI for an {@code ACTION_SENDTO} data/selector; {@code null} for none. */
         final String selectorMailto;
 
         Spec(Strategy strategy, String type, String packageName, String className, String selectorMailto) {
+            this(strategy, strategy == Strategy.SENDTO ? ACTION_SENDTO : ACTION_SEND, type, packageName, className, selectorMailto);
+        }
+
+        Spec(
+            Strategy strategy,
+            String action,
+            String type,
+            String packageName,
+            String className,
+            String selectorMailto
+        ) {
             if (type != null && selectorMailto != null) {
                 throw new IllegalStateException(
-                    "ACTION_SEND must not combine setType(" + type + ") with a mailto: selector"
+                    action + " must not combine setType(" + type + ") with a mailto: selector"
                 );
             }
             if (className != null && packageName == null) {
                 throw new IllegalStateException("className requires packageName");
             }
             this.strategy = strategy;
+            this.action = action;
             this.type = type;
             this.packageName = packageName;
             this.className = className;
@@ -85,18 +95,23 @@ final class FeedbackEmailIntentBuilder {
         }
 
         boolean hasSelector() {
-            return selectorMailto != null;
+            return strategy == Strategy.MAILTO_SELECTOR && selectorMailto != null;
         }
     }
 
-    /** A resolved {@code ACTION_SEND} activity inside an email package, with the MIME type it accepts. */
+    /** A resolved {@code ACTION_SEND} or {@code ACTION_SEND_MULTIPLE} activity inside an email package. */
     static final class SendTarget {
+        final String action;
         final String packageName;
-        /** Unique activity class name or {@code null} when several activities match. */
         final String className;
         final String type;
 
         SendTarget(String packageName, String className, String type) {
+            this(ACTION_SEND, packageName, className, type);
+        }
+
+        SendTarget(String action, String packageName, String className, String type) {
+            this.action = action;
             this.packageName = packageName;
             this.className = className;
             this.type = type;
@@ -129,12 +144,6 @@ final class FeedbackEmailIntentBuilder {
         return true;
     }
 
-    /**
-     * Orders the candidate email packages for a direct launch: the {@code mailto:} default
-     * handler (when concrete) first, then Gmail when installed, then the remaining
-     * {@code queryIntentActivities} results in order. Duplicates and non-concrete entries
-     * (system resolver, own package) are dropped.
-     */
     static List<String> orderEmailPackages(
         String defaultPackage,
         String defaultActivity,
@@ -144,12 +153,6 @@ final class FeedbackEmailIntentBuilder {
         return orderEmailPackages(defaultPackage, defaultActivity, candidatePackages, selfPackage, false);
     }
 
-    /**
-     * Same as {@link #orderEmailPackages(String, String, List, String)}; when
-     * {@code alwaysProbeGmail} is true, Gmail is probed right after the default handler even if
-     * it is missing from the {@code mailto:} query (the caller drops it when no {@code ACTION_SEND}
-     * activity is visible, i.e. Gmail is not installed).
-     */
     static List<String> orderEmailPackages(
         String defaultPackage,
         String defaultActivity,
@@ -179,25 +182,66 @@ final class FeedbackEmailIntentBuilder {
     }
 
     /**
-     * MIME types to probe (in order) when looking for an {@code ACTION_SEND} activity inside an
-     * email package: the attachment type, its {@code image/*} wildcard, then generic fallbacks.
+     * MIME types to probe (in order) when looking for a single-attachment {@code ACTION_SEND}
+     * activity: exact MIME, its top-level wildcard (when concrete), {@code *}{@code /*}, then
+     * {@code message/rfc822}. Never probes {@code image/*} for {@code text/plain}.
      */
     static List<String> sendTypeCandidates(String mimeType) {
         LinkedHashSet<String> types = new LinkedHashSet<>();
         String normalized = FeedbackAttachmentNames.normalizeMime(mimeType);
         types.add(normalized);
         int slash = normalized.indexOf('/');
-        if (slash > 0) types.add(normalized.substring(0, slash) + "/*");
+        if (slash > 0) {
+            String top = normalized.substring(0, slash);
+            String sub = normalized.substring(slash + 1);
+            if (!"*".equals(top) && !"*".equals(sub)) {
+                types.add(top + "/*");
+            }
+        }
+        types.add("*/*");
+        types.add("message/rfc822");
+        return new ArrayList<>(types);
+    }
+
+    /** Computes the common MIME type across multiple attachments ({@code *}{@code /*} when mixed). */
+    static String commonMimeType(List<String> mimeTypes) {
+        if (mimeTypes == null || mimeTypes.isEmpty()) return "*/*";
+        String first = FeedbackAttachmentNames.normalizeMime(mimeTypes.get(0));
+        if (mimeTypes.size() == 1) return first;
+
+        boolean allEqual = true;
+        int firstSlash = first.indexOf('/');
+        String firstTop = firstSlash > 0 ? first.substring(0, firstSlash) : "*";
+        boolean sameTop = !"*".equals(firstTop);
+
+        for (int i = 1; i < mimeTypes.size(); i++) {
+            String next = FeedbackAttachmentNames.normalizeMime(mimeTypes.get(i));
+            if (!first.equals(next)) {
+                allEqual = false;
+            }
+            int slash = next.indexOf('/');
+            String top = slash > 0 ? next.substring(0, slash) : "*";
+            if (!firstTop.equals(top)) {
+                sameTop = false;
+            }
+        }
+        if (allEqual) return first;
+        if (sameTop) return firstTop + "/*";
+        return "*/*";
+    }
+
+    /** MIME types to probe (in order) for {@code ACTION_SEND_MULTIPLE} (2+ attachments). */
+    static List<String> sendMultipleTypeCandidates(List<String> mimeTypes) {
+        LinkedHashSet<String> types = new LinkedHashSet<>();
+        types.add(commonMimeType(mimeTypes));
         types.add("*/*");
         types.add("message/rfc822");
         return new ArrayList<>(types);
     }
 
     /**
-     * Picks the explicit compose activity among the package's {@code ACTION_SEND} matches:
-     * prefers the activity that also handles {@code mailto:} (e.g. Gmail's
-     * {@code ComposeActivityGmailExternal}), otherwise the first concrete match. Resolver/chooser
-     * activities are skipped. Returns {@code null} when nothing concrete matched.
+     * Picks the explicit compose activity among the package's matches: prefers an activity that
+     * also handles {@code mailto:}, otherwise the first concrete non-resolver match.
      */
     static String pickComposeActivity(
         String packageName,
@@ -216,34 +260,70 @@ final class FeedbackEmailIntentBuilder {
     }
 
     /**
-     * MIME type to deliver with: the real attachment MIME for any filter that accepts it
-     * ({@code image/jpeg}, {@code image/*}, {@code *}{@code /*}); {@code message/rfc822} stays as-is
-     * because the activity only matched that type.
+     * Action-aware pure-Java target resolver: queries {@code ACTION_SEND} for 1 attachment and
+     * {@code ACTION_SEND_MULTIPLE} for 2+ attachments. Packages without a matching filter for the
+     * requested action are skipped so the next email candidate is tried.
      */
+    static List<SendTarget> resolveTargets(
+        List<String> orderedPackages,
+        Set<String> mailtoActivityNames,
+        List<String> attachmentMimes,
+        SendActivityQuery query
+    ) {
+        if (orderedPackages == null || orderedPackages.isEmpty() || attachmentMimes == null || attachmentMimes.isEmpty() || query == null) {
+            return Collections.emptyList();
+        }
+        final boolean multiple = attachmentMimes.size() >= 2;
+        final String action = multiple ? ACTION_SEND_MULTIPLE : ACTION_SEND;
+        final List<String> candidates = multiple
+            ? sendMultipleTypeCandidates(attachmentMimes)
+            : sendTypeCandidates(attachmentMimes.get(0));
+        final String primaryMime = multiple
+            ? commonMimeType(attachmentMimes)
+            : FeedbackAttachmentNames.normalizeMime(attachmentMimes.get(0));
+
+        List<SendTarget> targets = new ArrayList<>();
+        for (String pkg : orderedPackages) {
+            if (pkg == null || pkg.trim().isEmpty()) continue;
+            for (String probeType : candidates) {
+                List<String> names = query.querySend(pkg, action, probeType);
+                String className = pickComposeActivity(pkg, names, mailtoActivityNames);
+                if (className != null) {
+                    targets.add(new SendTarget(
+                        action,
+                        pkg,
+                        className,
+                        deliveryType(probeType, primaryMime)
+                    ));
+                    break;
+                }
+            }
+        }
+        return targets;
+    }
+
     static String deliveryType(String matchedType, String attachmentMime) {
         if ("message/rfc822".equals(matchedType)) return matchedType;
         return FeedbackAttachmentNames.normalizeMime(attachmentMime);
     }
 
-    /** Direct launch into a resolved email app: typed {@code ACTION_SEND}, package-pinned, no selector. */
     static Spec directSpec(SendTarget target) {
-        return new Spec(Strategy.DIRECT_PACKAGE, target.type, target.packageName, target.className, null);
+        return new Spec(Strategy.DIRECT_PACKAGE, target.action, target.type, target.packageName, target.className, null);
     }
 
-    /** Selector fallback: untyped {@code ACTION_SEND} + {@code mailto:} selector. */
     static Spec selectorSpec(String to) {
-        return new Spec(Strategy.MAILTO_SELECTOR, null, null, null, mailtoUri(to));
+        return new Spec(Strategy.MAILTO_SELECTOR, ACTION_SEND, null, null, null, mailtoUri(to));
     }
 
-    /** Last-resort chooser (share sheet): typed {@code ACTION_SEND}, no selector, no package. */
     static Spec chooserSpec(String mimeType) {
-        return new Spec(Strategy.CHOOSER, FeedbackAttachmentNames.normalizeMime(mimeType), null, null, null);
+        return new Spec(Strategy.CHOOSER, ACTION_SEND, FeedbackAttachmentNames.normalizeMime(mimeType), null, null, null);
     }
 
-    /**
-     * Full ordered launch plan: one {@link Strategy#DIRECT_PACKAGE} spec per resolved email
-     * {@link SendTarget}, then the {@link Strategy#MAILTO_SELECTOR} fallback, then the chooser.
-     */
+    static Spec chooserMultipleSpec(String mimeType) {
+        return new Spec(Strategy.CHOOSER, ACTION_SEND_MULTIPLE, FeedbackAttachmentNames.normalizeMime(mimeType), null, null, null);
+    }
+
+    /** Single-attachment launch plan (kept for backwards compatibility). */
     static List<Spec> plan(List<SendTarget> directTargets, String to, String mimeType) {
         List<Spec> specs = new ArrayList<>();
         if (directTargets != null) {
@@ -256,7 +336,47 @@ final class FeedbackEmailIntentBuilder {
         return specs;
     }
 
-    /** RFC 3986-style encoding equivalent to {@code Uri.encode(recipient, "@")}. */
+    /**
+     * Full ordered launch plan for 0, 1, or 2+ attachments:
+     * <ul>
+     *   <li>0 attachments: {@code ACTION_SENDTO} ({@code mailto:}) -> {@code ACTION_SEND} {@code message/rfc822} chooser.</li>
+     *   <li>1 attachment: direct {@code ACTION_SEND} -> {@code MAILTO_SELECTOR} -> {@code ACTION_SEND} chooser.</li>
+     *   <li>2+ attachments: direct {@code ACTION_SEND_MULTIPLE} ({@code hasSelector == false}) -> {@code ACTION_SEND_MULTIPLE} chooser.</li>
+     * </ul>
+     */
+    static List<Spec> planForAttachments(
+        List<SendTarget> directTargets,
+        String to,
+        List<String> attachmentMimes
+    ) {
+        if (attachmentMimes == null || attachmentMimes.isEmpty()) {
+            List<Spec> specs = new ArrayList<>(2);
+            specs.add(new Spec(Strategy.SENDTO, ACTION_SENDTO, null, null, null, mailtoUri(to)));
+            specs.add(new Spec(Strategy.CHOOSER, ACTION_SEND, "message/rfc822", null, null, null));
+            return specs;
+        }
+        if (attachmentMimes.size() == 1) {
+            return plan(directTargets, to, attachmentMimes.get(0));
+        }
+        List<Spec> specs = new ArrayList<>();
+        if (directTargets != null) {
+            for (SendTarget target : directTargets) {
+                if (target != null && target.packageName != null) {
+                    specs.add(new Spec(
+                        Strategy.DIRECT_PACKAGE,
+                        ACTION_SEND_MULTIPLE,
+                        target.type,
+                        target.packageName,
+                        target.className,
+                        null
+                    ));
+                }
+            }
+        }
+        specs.add(chooserMultipleSpec(commonMimeType(attachmentMimes)));
+        return specs;
+    }
+
     private static String encodeRecipient(String value) {
         StringBuilder sb = new StringBuilder();
         byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
