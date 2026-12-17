@@ -327,8 +327,14 @@ describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / O
         expect((await host.settings.get()).rsshubBaseUrl).toBe('https://rsshub.ktachibana.party');
       });
 
-      // Type query -> click Web: Xiaoyuzhou -> opens Google site: search
+      // Type query -> web search helper appears above results -> click Web: Xiaoyuzhou
       const input = await screen.findByTestId('add-search-input');
+      fireEvent.change(input, { target: { value: 'Accidental' } });
+      const resultsList = await screen.findByTestId('add-results-list');
+      const webHelper = screen.getByTestId('add-web-search-helper');
+      expect(
+        Boolean(webHelper.compareDocumentPosition(resultsList) & Node.DOCUMENT_POSITION_FOLLOWING),
+      ).toBe(true);
       fireEvent.change(input, { target: { value: '面基' } });
       const xyzBtn = await screen.findByTestId('add-web-search-xiaoyuzhou');
       fireEvent.click(xyzBtn);

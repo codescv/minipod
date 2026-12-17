@@ -564,6 +564,37 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
             ))}
           </div>
 
+          {!isUrlLike && host.info.capabilities.openExternal && (
+            <div
+              data-testid="add-web-search-helper"
+              aria-label={t('add.webSearchLabel')}
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                gap: 8,
+                padding: '2px 0 6px',
+              }}
+            >
+              <Button
+                variant="tonal"
+                icon="openExternal"
+                data-testid="add-web-search-xiaoyuzhou"
+                onClick={() => handleOpenWebSearch('xiaoyuzhou')}
+              >
+                {t('add.webSearchXiaoyuzhou')}
+              </Button>
+              <Button
+                variant="tonal"
+                icon="openExternal"
+                data-testid="add-web-search-ximalaya"
+                onClick={() => handleOpenWebSearch('ximalaya')}
+              >
+                {t('add.webSearchXimalaya')}
+              </Button>
+            </div>
+          )}
+
           {searching && visibleResults.length === 0 ? (
             <div className="m-empty" data-testid="add-searching">
               {t('add.searching')}
@@ -643,47 +674,6 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
               }}
             >
               {t('add.filteredUnavailableHint', { count: hiddenUnavailableCount })}
-            </div>
-          )}
-
-          {!isUrlLike && !searching && host.info.capabilities.openExternal && (
-            <div
-              data-testid="add-web-search-helper"
-              style={{
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-                padding: '12px 4px 4px',
-                borderTop: '1px solid var(--md-sys-color-outline-variant)',
-                marginTop: 8,
-              }}
-            >
-              <div
-                style={{
-                  font: 'var(--md-sys-typescale-body-small)',
-                  color: 'var(--md-sys-color-on-surface-variant)',
-                }}
-              >
-                {t('add.webSearchLabel')}
-              </div>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-                <Button
-                  variant="tonal"
-                  icon="openExternal"
-                  data-testid="add-web-search-xiaoyuzhou"
-                  onClick={() => handleOpenWebSearch('xiaoyuzhou')}
-                >
-                  {t('add.webSearchXiaoyuzhou')}
-                </Button>
-                <Button
-                  variant="tonal"
-                  icon="openExternal"
-                  data-testid="add-web-search-ximalaya"
-                  onClick={() => handleOpenWebSearch('ximalaya')}
-                >
-                  {t('add.webSearchXimalaya')}
-                </Button>
-              </div>
             </div>
           )}
         </>
