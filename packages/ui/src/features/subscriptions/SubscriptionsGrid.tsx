@@ -529,7 +529,8 @@ export function SubscriptionsGrid() {
     if (timelineItems.length === 0) return;
     const viewCache = getHostViewCache(host);
     let maxPubDate = Date.now();
-    for (const feedRows of viewCache.episodesByFeed.values()) {
+    for (const [fk, feedRows] of viewCache.episodesByFeed) {
+      if (viewCache.feedsByKey.get(fk)?.excludeFromTimeline) continue;
       for (const r of feedRows) {
         if ((r.episode.pubDate ?? 0) > maxPubDate) {
           maxPubDate = r.episode.pubDate ?? 0;
@@ -571,7 +572,73 @@ export function SubscriptionsGrid() {
     [t],
   );
 
+  const handleToggleExcludeFromTimeline = useCallback(
+    async (feed: Feed) => {
+      if (!feed.subscribed) return;
+      const nextExcluded = !feed.excludeFromTimeline;
+      const viewCache = getHostViewCache(host);
+      const { excludeFromTimeline: _omitEx, ...feedBase } = feed;
+      void _omitEx;
+      const patchedFeed: Feed = {
+        ...feedBase,
+        ...(nextExcluded ? { excludeFromTimeline: true } : {}),
+      };
+      const applyFeedState = (targetFeed: Feed) => {
+        const nextFeeds = viewCache.feeds.map((f) =>
+          f.feedKey === targetFeed.feedKey ? targetFeed : f,
+        );
+        const nextFeedsByKey = new Map(viewCache.feedsByKey);
+        nextFeedsByKey.set(targetFeed.feedKey, targetFeed);
+        viewCache.feeds = nextFeeds;
+        viewCache.feedsByKey = nextFeedsByKey;
+        const derived = recomputeHostTimelineAndDownloads(
+          host,
+          nextFeeds,
+          viewCache.episodesByFeed,
+          inlineUndoKeysRef.current,
+          activeEpisodeKeyRef.current,
+        );
+        viewCache.timelineItems = derived.timelineItems;
+        viewCache.downloadedCount = derived.downloadedCount;
+        viewCache.downloadedItems = derived.downloadedItems;
+        setFeeds(nextFeeds);
+        setTimelineItems(derived.timelineItems);
+      };
+
+      if (nextExcluded) {
+        const feedRows = viewCache.episodesByFeed.get(feed.feedKey) ?? [];
+        for (const r of feedRows) {
+          inlineUndoKeysRef.current.delete(r.episode.episodeKey);
+        }
+      }
+      applyFeedState(patchedFeed);
+
+      try {
+        await host.feeds.setExcludeFromTimeline(feed.feedKey, nextExcluded);
+        showSnackbar(
+          nextExcluded ? t('subs.excludedFromTimelineSnack') : t('subs.includedInTimelineSnack'),
+        );
+      } catch {
+        applyFeedState(feed);
+      } finally {
+        await loadFeedsAndTimeline().catch(() => undefined);
+      }
+    },
+    [host, loadFeedsAndTimeline, t],
+  );
+
   const feedMenuItems = (feed: Feed): MenuEntry[] => [
+    {
+      key: 'toggle-timeline',
+      label: feed.excludeFromTimeline
+        ? t('subs.includeInTimeline')
+        : t('subs.excludeFromTimeline'),
+      icon: feed.excludeFromTimeline ? 'visibility' : 'visibilityOff',
+      testId: `subs-toggle-timeline-${feed.feedKey}`,
+      onSelect: () => {
+        void handleToggleExcludeFromTimeline(feed);
+      },
+    },
     {
       key: 'copy-url',
       label: t('subs.copyUrl'),
@@ -711,6 +778,7 @@ export function SubscriptionsGrid() {
                   feed={feed}
                   needsAuth={authFailedKeys.has(feed.feedKey)}
                   needsAuthLabel={t('subs.needsAuth')}
+                  excludedLabel={t('subs.excludedFromTimelineBadge')}
                   allowProxy={allowProxy}
                   onOpenFeed={openPodcastDetail}
                   onContextFeed={handleFeedContext}
@@ -843,6 +911,7 @@ const PodcastTile = memo(function PodcastTile({
   feed,
   needsAuth,
   needsAuthLabel,
+  excludedLabel,
   allowProxy,
   onOpenFeed,
   onContextFeed,
@@ -850,6 +919,7 @@ const PodcastTile = memo(function PodcastTile({
   readonly feed: Feed;
   readonly needsAuth: boolean;
   readonly needsAuthLabel: string;
+  readonly excludedLabel: string;
   readonly allowProxy: boolean;
   /** Stable (feed-agnostic) callbacks so `memo` skips re-rendering unchanged tiles. */
   readonly onOpenFeed: (feedKey: FeedKey) => void;
@@ -888,6 +958,17 @@ const PodcastTile = memo(function PodcastTile({
             style={{ position: 'absolute', left: 6, bottom: 6 }}
           >
             <Icon name="lock" size={14} />
+          </span>
+        )}
+        {feed.excludeFromTimeline && (
+          <span
+            className="m-pill-badge"
+            title={excludedLabel}
+            aria-label={excludedLabel}
+            data-testid={`feed-excluded-badge-${feed.feedKey}`}
+            style={{ position: 'absolute', right: 6, bottom: 6, padding: '2px 4px' }}
+          >
+            <Icon name="visibilityOff" size={14} />
           </span>
         )}
       </div>

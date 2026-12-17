@@ -315,4 +315,57 @@ describe('Podcast Detail, Gesture-Driven EpisodeRow & RFC 5005 Pagination', () =
     expect(screen.getByText(/37: Archive — Media3/)).toBeInTheDocument();
     expect(screen.queryByTestId('detail-load-older-btn')).not.toBeInTheDocument();
   });
+
+  it('toggles Exclude from Latest episodes from PodcastDetail overflow menu, updates SWR timeline immediately, and toggles back', async () => {
+    const { host } = renderMiniPod({ width: 1024 });
+
+    expect(await screen.findByText('Syntax & Signal')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('4');
+    });
+
+    const feeds = await host.feeds.list();
+    const syntax = feeds.find((f) => f.title === 'Syntax & Signal')!;
+
+    // Open PodcastDetail for `Syntax & Signal` (contributes 2 unplayed/unqueued episodes: ep 40 & ep 39)
+    fireEvent.click(screen.getByText('Syntax & Signal'));
+    expect(screen.getByTestId('podcast-detail-screen')).toBeInTheDocument();
+    expect(screen.queryByTestId('detail-excluded-badge')).not.toBeInTheDocument();
+
+    // Open overflow menu and click `Exclude from Latest episodes`
+    fireEvent.click(screen.getByTestId('detail-overflow-btn'));
+    const toggleBtn = await screen.findByTestId('detail-menu-toggle-timeline');
+    expect(toggleBtn).toHaveTextContent('Exclude from Latest episodes');
+    fireEvent.click(toggleBtn);
+
+    expect(await screen.findByTestId('detail-excluded-badge')).toHaveTextContent(
+      'Excluded from Latest episodes',
+    );
+    await waitFor(async () => {
+      expect((await host.feeds.get(syntax.feedKey)).excludeFromTimeline).toBe(true);
+    });
+
+    // Navigating back to Subscriptions reflects the updated timeline on frame 0 (`4 -> 2`)
+    fireEvent.click(screen.getByTestId('detail-back-btn'));
+    expect(screen.getByTestId('subscriptions-screen')).toBeInTheDocument();
+    expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('2');
+    expect(screen.getByTestId(`feed-excluded-badge-${syntax.feedKey}`)).toBeInTheDocument();
+
+    // Reopen PodcastDetail and re-include it in Latest episodes
+    fireEvent.click(screen.getByText('Syntax & Signal'));
+    fireEvent.click(screen.getByTestId('detail-overflow-btn'));
+    const includeBtn = await screen.findByTestId('detail-menu-toggle-timeline');
+    expect(includeBtn).toHaveTextContent('Include in Latest episodes');
+    fireEvent.click(includeBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('detail-excluded-badge')).not.toBeInTheDocument();
+    });
+    await waitFor(async () => {
+      expect((await host.feeds.get(syntax.feedKey)).excludeFromTimeline).toBeUndefined();
+    });
+
+    fireEvent.click(screen.getByTestId('detail-back-btn'));
+    expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('4');
+  });
 });

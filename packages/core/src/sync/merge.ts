@@ -16,6 +16,8 @@ import {
   computeEntityMapsHlcMax,
   isValidTimelineCutoff,
   normalizeActiveEpisode,
+  normalizeSubscriptionsMap,
+  normalizeSyncSubscription,
 } from './schema';
 
 const PROGRESS_STATE_RANK: Readonly<Record<ProgressState, number>> = {
@@ -47,10 +49,12 @@ function mergeMovedTo(a: string | null | undefined, b: string | null | undefined
 }
 
 export function pickSubscription(a: SyncSubscription, b: SyncSubscription): SyncSubscription {
+  const na = normalizeSyncSubscription(a);
+  const nb = normalizeSyncSubscription(b);
   // Pure LWW when timestamps differ: a lower-HLC entry may be dropped by a third replica's
   // `floor`, so it must never mutate a higher-HLC winner (preserves floor-filtered associativity).
-  if (a.updatedAt !== b.updatedAt) {
-    return a.updatedAt > b.updatedAt ? a : b;
+  if (na.updatedAt !== nb.updatedAt) {
+    return na.updatedAt > nb.updatedAt ? na : nb;
   }
 
   // Identical HLC tie-break (§7.5):
@@ -58,19 +62,33 @@ export function pickSubscription(a: SyncSubscription, b: SyncSubscription): Sync
   // 2. Smaller `deviceId`
   // 3. Deterministic tie-break on base fields (independent of non-empty `movedTo`)
   let winner: SyncSubscription;
-  if (a.deleted !== b.deleted) {
-    winner = !a.deleted ? a : b;
-  } else if (a.deviceId !== b.deviceId) {
-    winner = a.deviceId < b.deviceId ? a : b;
+  if (na.deleted !== nb.deleted) {
+    winner = !na.deleted ? na : nb;
+  } else if (na.deviceId !== nb.deviceId) {
+    winner = na.deviceId < nb.deviceId ? na : nb;
   } else {
-    const jsonA = JSON.stringify([a.url, a.title ?? '', a.imageUrl ?? '', a.hasCredentials ?? false, a.movedTo === null ? 0 : 1]);
-    const jsonB = JSON.stringify([b.url, b.title ?? '', b.imageUrl ?? '', b.hasCredentials ?? false, b.movedTo === null ? 0 : 1]);
-    winner = jsonA <= jsonB ? a : b;
+    const jsonA = JSON.stringify([
+      na.url,
+      na.title ?? '',
+      na.imageUrl ?? '',
+      na.hasCredentials ?? false,
+      na.excludeFromTimeline ?? false,
+      na.movedTo === null ? 0 : 1,
+    ]);
+    const jsonB = JSON.stringify([
+      nb.url,
+      nb.title ?? '',
+      nb.imageUrl ?? '',
+      nb.hasCredentials ?? false,
+      nb.excludeFromTimeline ?? false,
+      nb.movedTo === null ? 0 : 1,
+    ]);
+    winner = jsonA <= jsonB ? na : nb;
   }
 
   // Equal-HLC `movedTo` semilattice: purely value-based (non-null beats null; smaller URL wins),
   // strictly commutative, associative, and idempotent across 3+ concurrent equal-HLC replicas (SYNC-P2-03).
-  const mergedMoved = mergeMovedTo(a.movedTo, b.movedTo);
+  const mergedMoved = mergeMovedTo(na.movedTo, nb.movedTo);
   if (mergedMoved !== undefined && winner.movedTo !== mergedMoved) {
     return { ...winner, movedTo: mergedMoved };
   }
@@ -207,7 +225,9 @@ export function mergeSyncDocuments(a: SyncDocument, b: SyncDocument): SyncDocume
     }
   }
 
-  const subscriptions = mergeMap(a.subscriptions, b.subscriptions, pickSubscription);
+  const subscriptions = normalizeSubscriptionsMap(
+    mergeMap(a.subscriptions, b.subscriptions, pickSubscription),
+  );
   const queue = mergeMap(a.queue, b.queue, pickQueueEntry);
   const progress = mergeMap(a.progress, b.progress, pickProgress);
 

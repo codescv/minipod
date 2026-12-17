@@ -272,6 +272,53 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
     await handleRefresh();
   };
 
+  const handleToggleExcludeFromTimeline = async () => {
+    if (!feed || !feed.subscribed) return;
+    const prevFeed = feed;
+    const nextExcluded = !feed.excludeFromTimeline;
+    const { excludeFromTimeline: _omitEx, ...feedBase } = feed;
+    void _omitEx;
+    const patchedFeed: Feed = {
+      ...feedBase,
+      ...(nextExcluded ? { excludeFromTimeline: true } : {}),
+    };
+    const applyFeedState = (targetFeed: Feed) => {
+      setFeed(targetFeed);
+      const viewCache = getHostViewCache(host);
+      const nextFeedsByKey = new Map(viewCache.feedsByKey);
+      nextFeedsByKey.set(feedKey, targetFeed);
+      viewCache.feedsByKey = nextFeedsByKey;
+      if (viewCache.feeds.some((f) => f.feedKey === feedKey)) {
+        viewCache.feeds = viewCache.feeds.map((f) => (f.feedKey === feedKey ? targetFeed : f));
+      }
+      if (viewCache.feedsLoaded) {
+        const derived = recomputeHostTimelineAndDownloads(
+          host,
+          viewCache.feeds,
+          viewCache.episodesByFeed,
+          undefined,
+          activeEpisodeKeyRef.current,
+        );
+        viewCache.timelineItems = derived.timelineItems;
+        viewCache.downloadedCount = derived.downloadedCount;
+        viewCache.downloadedItems = derived.downloadedItems;
+      }
+    };
+
+    applyFeedState(patchedFeed);
+
+    try {
+      await host.feeds.setExcludeFromTimeline(feedKey, nextExcluded);
+      showSnackbar(
+        nextExcluded ? t('subs.excludedFromTimelineSnack') : t('subs.includedInTimelineSnack'),
+      );
+    } catch {
+      applyFeedState(prevFeed);
+    } finally {
+      await reload().catch(() => undefined);
+    }
+  };
+
   const plainDesc = stripHtmlToText(feed?.description);
   const allowDownloads = Boolean(host.info.capabilities.downloads && feed?.kind !== 'LOCAL');
   const filteredVisibleRows = rows.filter((r) => !dismissedKeys.has(r.episode.episodeKey));
@@ -337,6 +384,21 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
         void handleRefresh();
       },
     },
+    ...(feed?.subscribed
+      ? [
+          {
+            key: 'toggle-timeline',
+            label: feed.excludeFromTimeline
+              ? t('subs.includeInTimeline')
+              : t('subs.excludeFromTimeline'),
+            icon: (feed.excludeFromTimeline ? 'visibility' : 'visibilityOff') as 'visibility' | 'visibilityOff',
+            testId: 'detail-menu-toggle-timeline',
+            onSelect: () => {
+              void handleToggleExcludeFromTimeline();
+            },
+          },
+        ]
+      : []),
     ...(feed?.link
       ? [
           {
@@ -412,6 +474,18 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
           <div className="m-feed-hero__info">
             <div style={{ font: 'var(--md-sys-typescale-title-medium)' }}>{feed.title ?? feed.url}</div>
             {feed.author && <div className="m-feed-hero__author">{feed.author}</div>}
+            {feed.excludeFromTimeline && (
+              <div>
+                <span
+                  className="m-pill-badge"
+                  data-testid="detail-excluded-badge"
+                  style={{ gap: 4, padding: '2px 8px' }}
+                >
+                  <Icon name="visibilityOff" size={14} />
+                  <span>{t('subs.excludedFromTimelineBadge')}</span>
+                </span>
+              </div>
+            )}
             {plainDesc && (
               <div>
                 <p

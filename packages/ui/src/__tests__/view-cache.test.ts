@@ -243,3 +243,35 @@ describe('download stop guard (`停止下载` / `停止全部` vs late events, 4
     expect(isDownloadStopGuarded(host, 'e_g')).toBe(false);
   });
 });
+
+describe('recomputeHostTimelineAndDownloads with excludeFromTimeline', () => {
+  it('omits episodes of excluded feeds from timelineItems (even if in inlineUndoKeys) while keeping downloadedItems intact', () => {
+    const host = createMockPlatformHost();
+    const cache = getHostViewCache(host);
+    const feedExcluded = {
+      feedKey: 'f_muted',
+      kind: 'RSS',
+      title: 'Muted Show',
+      excludeFromTimeline: true,
+    } as unknown as Feed;
+    const feedIncluded = {
+      feedKey: 'f_normal',
+      kind: 'RSS',
+      title: 'Normal Show',
+    } as unknown as Feed;
+    const epMuted = ep('f_muted', 'e_muted', true);
+    const epNormal = ep('f_normal', 'e_normal', false);
+    cache.episodesByFeed.set('f_muted', [{ episode: epMuted, inQueue: false }]);
+    cache.episodesByFeed.set('f_normal', [{ episode: epNormal, inQueue: false }]);
+
+    const derived = recomputeHostTimelineAndDownloads(
+      host,
+      [feedExcluded, feedIncluded],
+      cache.episodesByFeed,
+      new Set(['e_muted']),
+    );
+    expect(derived.timelineItems.map((i) => i.row.episode.episodeKey)).toEqual(['e_normal']);
+    expect(derived.downloadedItems.map((i) => i.row.episode.episodeKey)).toEqual(['e_muted']);
+    expect(derived.downloadedCount).toBe(1);
+  });
+});

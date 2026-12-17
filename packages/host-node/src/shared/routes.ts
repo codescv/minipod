@@ -81,6 +81,10 @@ export const ROUTES = {
     { readonly feedKey: FeedKey; readonly credentials: HttpBasicCredentials | null },
     null
   >('PUT', '/api/feeds/:feedKey/credentials'),
+  feedsSetExcludeFromTimeline: route<
+    { readonly feedKey: FeedKey; readonly exclude: boolean },
+    null
+  >('PUT', '/api/feeds/:feedKey/exclude-from-timeline'),
 
   searchSources: route<
     void,

@@ -46,6 +46,8 @@ export interface IdbFeedRecord {
   readonly language?: string;
   readonly fundingUrl?: string;
   readonly hasCredentials: boolean;
+  /** When `true`, episodes from this subscription are hidden from Latest Episodes. */
+  readonly excludeFromTimeline?: boolean;
   readonly etag?: string;
   readonly lastModified?: string;
   readonly nextPageUrl?: string;

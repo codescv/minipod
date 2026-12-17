@@ -101,6 +101,7 @@ function subscriptionCoreMatches(row: FeedDbRow, remote: SyncSubscription): bool
   const effectiveUrl = remote.movedTo || remote.url;
   // Compare against `(row.moved_to || row.url)` so permanentRedirect subscriptions match cleanly (SYNC-P1-12).
   if (!localDeleted && (row.moved_to || row.url) !== effectiveUrl) return false;
+  if (!localDeleted && Boolean(row.exclude_from_timeline) !== Boolean(remote.excludeFromTimeline)) return false;
   return true;
 }
 
@@ -114,6 +115,7 @@ function subscriptionFullyMatches(
   if ((row.device_id || fallbackDeviceId) !== remote.deviceId) return false;
   if ((row.moved_to ?? null) !== (remote.movedTo ?? null)) return false;
   if ((row.has_credentials !== 0) !== Boolean(remote.hasCredentials)) return false;
+  if (!remote.deleted && Boolean(row.exclude_from_timeline) !== Boolean(remote.excludeFromTimeline)) return false;
   if (remote.title !== undefined && row.title === null) return false;
   if (remote.imageUrl !== undefined && row.image_url === null) return false;
   return true;
@@ -130,6 +132,7 @@ function feedRowToSyncSubscription(row: FeedDbRow, fallbackDeviceId: DeviceId): 
     ...(row.title !== null ? { title: row.title } : {}),
     ...(row.image_url !== null ? { imageUrl: row.image_url } : {}),
     ...(row.has_credentials !== 0 ? { hasCredentials: true } : {}),
+    ...(!deleted && row.exclude_from_timeline ? { excludeFromTimeline: true } : {}),
   };
 }
 
@@ -749,8 +752,8 @@ export class SqliteSyncStore implements SyncStore {
               .prepare(
                 `INSERT INTO feeds
                  (feed_key, kind, subscribed, url, moved_to, title, image_url, has_credentials,
-                  added_at, updated_at, deleted_at, device_id, sync_dirty)
-                 VALUES (?, 'RSS', 1, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0)`,
+                  exclude_from_timeline, added_at, updated_at, deleted_at, device_id, sync_dirty)
+                 VALUES (?, 'RSS', 1, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0)`,
               )
               .run(
                 feedKey,
@@ -759,6 +762,7 @@ export class SqliteSyncStore implements SyncStore {
                 winSub.title ?? null,
                 winSub.imageUrl ?? null,
                 winSub.hasCredentials ? 1 : 0,
+                winSub.excludeFromTimeline ? 1 : 0,
                 winSub.updatedAt,
                 winSub.updatedAt,
                 winSub.deviceId,
@@ -816,6 +820,7 @@ export class SqliteSyncStore implements SyncStore {
                  title = COALESCE(title, ?),
                  image_url = COALESCE(image_url, ?),
                  has_credentials = CASE WHEN has_credentials = 1 OR ? = 1 THEN 1 ELSE 0 END,
+                 exclude_from_timeline = ?,
                  updated_at = ?,
                  deleted_at = NULL,
                  device_id = ?,
@@ -828,6 +833,7 @@ export class SqliteSyncStore implements SyncStore {
               winSub.title ?? null,
               winSub.imageUrl ?? null,
               winSub.hasCredentials ? 1 : 0,
+              winSub.excludeFromTimeline ? 1 : 0,
               winSub.updatedAt,
               winSub.deviceId,
               localRow.id,
@@ -858,7 +864,7 @@ export class SqliteSyncStore implements SyncStore {
           } else {
             this.db
               .prepare(
-                'UPDATE feeds SET updated_at = ?, deleted_at = ?, device_id = ?, sync_dirty = 0 WHERE id = ?',
+                'UPDATE feeds SET exclude_from_timeline = 0, updated_at = ?, deleted_at = ?, device_id = ?, sync_dirty = 0 WHERE id = ?',
               )
               .run(winSub.updatedAt, winSub.updatedAt, winSub.deviceId, localRow.id);
             subsChanged = true;

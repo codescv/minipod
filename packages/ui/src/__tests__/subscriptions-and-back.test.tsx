@@ -921,4 +921,67 @@ describe('Subscriptions, Unplayed Timeline, Conditional Manage Downloads & LIFO 
       expect(refreshSpy).toHaveBeenCalledTimes(3);
     });
   });
+
+  it('toggles Exclude from Latest episodes via subscription context menu, hides/restores its episodes while preserving Manage Downloads, and shows a subtle icon badge', async () => {
+    const { host } = renderMiniPod({ width: 1024 });
+
+    expect(await screen.findByText('Syntax & Signal')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('4');
+    });
+
+    const feeds = await host.feeds.list();
+    const kernel = feeds.find((f) => f.title === '内核茶话会')!;
+    const kernelEps = (await host.episodes.list(kernel.feedKey, 'all')).items;
+    // kt-17 is downloaded (`DONE`) and unqueued -> currently in both Latest episodes and Manage downloads
+    const kt17 = kernelEps.find((r) => r.episode.title.includes('Vol.17'))!;
+    expect(kt17.episode.downloadState).toBe('DONE');
+    expect(
+      within(screen.getByTestId('subs-timeline-list')).getByTestId(`episode-row-${kt17.episode.episodeKey}`),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId(`feed-excluded-badge-${kernel.feedKey}`)).not.toBeInTheDocument();
+
+    // Open context menu on `内核茶话会` tile and click `Exclude from Latest episodes`
+    fireEvent.contextMenu(screen.getByTestId(`feed-tile-${kernel.feedKey}`), {
+      clientX: 200,
+      clientY: 160,
+    });
+    const toggleItem = await screen.findByTestId(`subs-toggle-timeline-${kernel.feedKey}`);
+    expect(toggleItem).toHaveTextContent('Exclude from Latest episodes');
+    fireEvent.click(toggleItem);
+
+    // Immediately removed from Latest episodes (`4 -> 3`), muted badge visible, Manage Downloads still counts kt-17!
+    await waitFor(() => {
+      expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('3');
+    });
+    expect(
+      within(screen.getByTestId('subs-timeline-list')).queryByTestId(
+        `episode-row-${kt17.episode.episodeKey}`,
+      ),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId(`feed-excluded-badge-${kernel.feedKey}`)).toBeInTheDocument();
+    expect((await host.feeds.get(kernel.feedKey)).excludeFromTimeline).toBe(true);
+    expect(screen.getByTestId('subs-manage-downloads')).toHaveAttribute(
+      'aria-label',
+      'Manage downloads (2)',
+    );
+
+    // Context menu now offers `Include in Latest episodes` and clicking restores kt-17 to Latest episodes
+    fireEvent.contextMenu(screen.getByTestId(`feed-tile-${kernel.feedKey}`), {
+      clientX: 200,
+      clientY: 160,
+    });
+    const includeItem = await screen.findByTestId(`subs-toggle-timeline-${kernel.feedKey}`);
+    expect(includeItem).toHaveTextContent('Include in Latest episodes');
+    fireEvent.click(includeItem);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('subs-timeline-count')).toHaveTextContent('4');
+    });
+    expect(
+      within(screen.getByTestId('subs-timeline-list')).getByTestId(`episode-row-${kt17.episode.episodeKey}`),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId(`feed-excluded-badge-${kernel.feedKey}`)).not.toBeInTheDocument();
+    expect((await host.feeds.get(kernel.feedKey)).excludeFromTimeline).toBeUndefined();
+  });
 });

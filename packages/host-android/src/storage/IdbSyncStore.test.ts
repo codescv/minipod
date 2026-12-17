@@ -2,6 +2,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it } from 'vitest';
 import {
   HybridLogicalClock,
+  mergeSyncDocuments,
   SYNC_SCHEMA_ID,
   SYNC_SCHEMA_VERSION,
   type SyncDocument,
@@ -326,5 +327,146 @@ describe('IdbSyncStore & AndroidSecretsStore', () => {
     expect((await db.get('episodes', b))?.downloadState).toBe('NONE');
     expect(await store.updateEpisodeDownloadStateIf('missing', ['NONE'], 'RUNNING')).toBeUndefined();
     db.close();
+  });
+
+  it('persists and syncs excludeFromTimeline across two IdbSyncStore replicas (true -> refresh -> false, zero ping-pong, local feeds stay clean)', async () => {
+    let wall = 1_700_000_000_000;
+    const dbA = await openMiniPodDb(new IDBFactory(), 'test-exclude-a');
+    const dbB = await openMiniPodDb(new IDBFactory(), 'test-exclude-b');
+    const storeA = new IdbSyncStore({
+      db: dbA,
+      hlc: new HybridLogicalClock(0, () => wall),
+      appVersion: '0.1.45',
+      defaultDeviceName: 'Pixel A',
+    });
+    const storeB = new IdbSyncStore({
+      db: dbB,
+      hlc: new HybridLogicalClock(0, () => wall),
+      appVersion: '0.1.45',
+      defaultDeviceName: 'iPhone B',
+    });
+    const stA = await storeA.init();
+    const stB = await storeB.init();
+
+    const fk = 'f_news_feed_000000000000000000000000000000';
+    const url = 'https://news.example.com/rss.xml';
+    const parsed = {
+      type: 'rss20' as const,
+      title: 'Daily News',
+      episodes: [
+        {
+          identity: 'news-1',
+          title: 'News 1',
+          mediaType: 'AUDIO' as const,
+          enclosureUrl: 'https://news.example.com/1.mp3',
+        },
+      ],
+    };
+
+    await storeA.upsertParsedFeed({
+      feedKey: fk,
+      kind: 'RSS',
+      url,
+      subscribed: true,
+      parsed,
+      nowWallMs: wall,
+      deviceId: stA.deviceId,
+    });
+    expect((await storeA.getFeed(fk)).excludeFromTimeline).toBeUndefined();
+
+    // Local feed toggle persists locally with syncDirty = 0.
+    const localFk = 'l_local_folder_000000000000000000000000000';
+    await storeA.upsertParsedFeed({
+      feedKey: localFk,
+      kind: 'LOCAL',
+      url: 'local-folder:content://tree/1',
+      subscribed: true,
+      parsed,
+      nowWallMs: wall,
+      markSyncDirty: false,
+    });
+    expect(await storeA.setFeedExcludeFromTimeline(localFk, true, stA.deviceId)).toBe(true);
+    expect((await storeA.getFeed(localFk)).excludeFromTimeline).toBe(true);
+    expect((await storeA.getFeedRecord(localFk))?.syncDirty).toBe(0);
+    expect(await storeA.setFeedExcludeFromTimeline(localFk, true, stA.deviceId)).toBe(false);
+
+    // Toggle RSS feed excluded on A and sync to B.
+    wall += 1_000;
+    expect(await storeA.setFeedExcludeFromTimeline(fk, true, stA.deviceId)).toBe(true);
+    expect(await storeA.setFeedExcludeFromTimeline(fk, true, stA.deviceId)).toBe(false);
+    expect((await storeA.getFeed(fk)).excludeFromTimeline).toBe(true);
+
+    const makeDoc = (snap: Awaited<ReturnType<IdbSyncStore['loadLocalDoc']>>, devId: string): SyncDocument => ({
+      schema: SYNC_SCHEMA_ID,
+      schemaVersion: SYNC_SCHEMA_VERSION,
+      rev: 1,
+      writtenAt: wall,
+      writtenBy: devId,
+      hlcMax: wall,
+      devices: { [devId]: snap.device },
+      subscriptions: snap.maps.subscriptions,
+      queue: snap.maps.queue,
+      progress: snap.maps.progress,
+    });
+
+    const snapA1 = await storeA.loadLocalDoc();
+    expect(snapA1.maps.subscriptions.items[fk]?.excludeFromTimeline).toBe(true);
+    const merged1 = mergeSyncDocuments(makeDoc(await storeB.loadLocalDoc(), stB.deviceId), makeDoc(snapA1, stA.deviceId));
+    const decB1 = await storeB.applyMerged(merged1, undefined);
+    expect(decB1.feedsToRefresh).toContain(fk);
+    expect((await storeB.getFeed(fk)).excludeFromTimeline).toBe(true);
+    await storeA.markClean(snapA1.maps);
+
+    // Refreshing on B preserves `excludeFromTimeline: true`.
+    await storeB.upsertParsedFeed({
+      feedKey: fk,
+      kind: 'RSS',
+      url,
+      subscribed: true,
+      preserveSubscriptionState: true,
+      parsed,
+      nowWallMs: wall + 500,
+    });
+    expect((await storeB.getFeed(fk)).excludeFromTimeline).toBe(true);
+
+    // Toggle OFF on B and sync back to A -> cleared cleanly, zero ping-pong.
+    wall += 5_000;
+    expect(await storeB.setFeedExcludeFromTimeline(fk, false, stB.deviceId)).toBe(true);
+    expect((await storeB.getFeed(fk)).excludeFromTimeline).toBeUndefined();
+    const snapB2 = await storeB.loadLocalDoc();
+    expect('excludeFromTimeline' in (snapB2.maps.subscriptions.items[fk] ?? {})).toBe(false);
+
+    const merged2 = mergeSyncDocuments(makeDoc(await storeA.loadLocalDoc(), stA.deviceId), makeDoc(snapB2, stB.deviceId));
+    const decA2 = await storeA.applyMerged(merged2, undefined);
+    expect(decA2.changed?.subscriptions).toBe(true);
+    expect((await storeA.getFeed(fk)).excludeFromTimeline).toBeUndefined();
+
+    // Second apply is a clean no-op.
+    const decA3 = await storeA.applyMerged(merged2, undefined);
+    expect(decA3.changed?.subscriptions).toBe(false);
+
+    // Unsubscribe + re-subscribe resets `excludeFromTimeline`.
+    wall += 1_000;
+    await storeA.setFeedExcludeFromTimeline(fk, true, stA.deviceId);
+    await storeA.softDeleteUnsubscribe(fk, stA.deviceId);
+    expect((await storeA.getFeedRecord(fk))?.excludeFromTimeline).toBeUndefined();
+    // Toggling on a tombstone is a no-op (never bumps HLC or sets excludeFromTimeline).
+    const tombBefore = await storeA.getFeedRecord(fk);
+    expect(await storeA.setFeedExcludeFromTimeline(fk, true, stA.deviceId)).toBe(false);
+    expect((await storeA.getFeedRecord(fk))?.updatedAt).toBe(tombBefore?.updatedAt);
+    expect((await storeA.getFeedRecord(fk))?.excludeFromTimeline).toBeUndefined();
+    await storeA.upsertParsedFeed({
+      feedKey: fk,
+      kind: 'RSS',
+      url,
+      subscribed: true,
+      parsed,
+      nowWallMs: wall + 2_000,
+      deviceId: stA.deviceId,
+    });
+    expect((await storeA.getFeed(fk)).excludeFromTimeline).toBeUndefined();
+
+    dbA.close();
+    dbB.close();
   });
 });

@@ -87,6 +87,8 @@ function parseSubscriptionsMap(raw: unknown): SyncMap<SyncSubscription> {
     const title = typeof item['title'] === 'string' ? item['title'] : undefined;
     const imageUrl = typeof item['imageUrl'] === 'string' ? item['imageUrl'] : undefined;
     const hasCredentials = typeof item['hasCredentials'] === 'boolean' ? item['hasCredentials'] : undefined;
+    // Canonical form omits `excludeFromTimeline` on tombstones or when false/absent (keeps `schemaVersion: 1`).
+    const excludeFromTimeline = !deleted && item['excludeFromTimeline'] === true ? true : undefined;
 
     items[key] = {
       url,
@@ -97,6 +99,7 @@ function parseSubscriptionsMap(raw: unknown): SyncMap<SyncSubscription> {
       ...(title !== undefined ? { title } : {}),
       ...(imageUrl !== undefined ? { imageUrl } : {}),
       ...(hasCredentials !== undefined ? { hasCredentials } : {}),
+      ...(excludeFromTimeline !== undefined ? { excludeFromTimeline } : {}),
     };
   }
   return { floor, items };
@@ -218,8 +221,29 @@ function parseProgressMap(raw: unknown): SyncMap<SyncProgress> {
   return { floor, items };
 }
 
-/**
- * Canonical in-memory form of a progress entry (slim `PLAYED`, ARCHITECTURE.md §7.1):
+/** Canonical in-memory form of a subscription entry: omits `excludeFromTimeline` when `false`, `undefined`, or `deleted`. */
+export function normalizeSyncSubscription(s: SyncSubscription): SyncSubscription {
+  if ('excludeFromTimeline' in s && (s.deleted || s.excludeFromTimeline !== true)) {
+    const { excludeFromTimeline: _dropped, ...rest } = s;
+    void _dropped;
+    return rest;
+  }
+  return s;
+}
+
+/** Normalizes every entry of a subscriptions map (returns the same map when already canonical). */
+export function normalizeSubscriptionsMap(map: SyncMap<SyncSubscription>): SyncMap<SyncSubscription> {
+  let changed = false;
+  const items: Record<string, SyncSubscription> = {};
+  for (const [key, s] of Object.entries(map.items)) {
+    const n = normalizeSyncSubscription(s);
+    if (n !== s) changed = true;
+    items[key] = n;
+  }
+  return changed ? { floor: map.floor, items } : map;
+}
+
+/** Canonical in-memory form of a progress entry (slim `PLAYED`, ARCHITECTURE.md §7.1):
  * - `PLAYED`: only `feedKey`, `positionMs`, `state`, `updatedAt`, `deviceId`, and a numeric `playedAt`
  *   (defaults to `updatedAt` when missing/null). `identity` / `durationMs` are dropped: they come from the
  *   RSS feed / local `episodes` table and are only needed to resume unfinished episodes.
@@ -492,7 +516,7 @@ export function stringifySyncDocument(doc: SyncDocument): string {
     devices: canonicalizeValue(doc.devices),
     subscriptions: {
       floor: doc.subscriptions.floor,
-      items: canonicalizeValue(doc.subscriptions.items),
+      items: canonicalizeValue(normalizeSubscriptionsMap(doc.subscriptions).items),
     },
     queue: {
       floor: doc.queue.floor,
@@ -594,8 +618,8 @@ export function entityMapsEqual(a: SyncEntityMaps, b: SyncEntityMaps): boolean {
   }
   // Progress is compared in canonical slim form so legacy fat `PLAYED` entries never cause ping-pong.
   return (
-    JSON.stringify(canonicalizeValue(a.subscriptions.items)) ===
-      JSON.stringify(canonicalizeValue(b.subscriptions.items)) &&
+    JSON.stringify(canonicalizeValue(normalizeSubscriptionsMap(a.subscriptions).items)) ===
+      JSON.stringify(canonicalizeValue(normalizeSubscriptionsMap(b.subscriptions).items)) &&
     JSON.stringify(canonicalizeValue(a.queue.items)) ===
       JSON.stringify(canonicalizeValue(b.queue.items)) &&
     JSON.stringify(canonicalizeValue(normalizeProgressMap(a.progress).items)) ===

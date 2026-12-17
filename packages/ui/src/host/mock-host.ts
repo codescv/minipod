@@ -216,7 +216,7 @@ export class MockPlatformHost implements PlatformHost {
     this.info = {
       platform,
       os: platform === 'android' ? 'Android 15' : 'Linux x86_64',
-      appVersion: options?.appVersion ?? '0.1.45',
+      appVersion: options?.appVersion ?? '0.1.46',
       capabilities,
       deviceId: 'd_0123456789abcdef0123456789abcdef',
       deviceName,
@@ -935,8 +935,10 @@ export class MockPlatformHost implements PlatformHost {
       const existing = this.feedsMap.get(feedKey);
       if (!existing) return;
       const ts = this.nextHlc();
+      const { excludeFromTimeline: _omitEx, ...rest } = existing;
+      void _omitEx;
       this.feedsMap.set(feedKey, {
-        ...existing,
+        ...rest,
         subscribed: false,
         updatedAt: ts,
         deletedAt: ts,
@@ -986,6 +988,26 @@ export class MockPlatformHost implements PlatformHost {
         });
         this.emit({ type: 'feeds-changed' });
       }
+    },
+
+    setExcludeFromTimeline: async (feedKey, exclude) => {
+      const existing = this.feedsMap.get(feedKey);
+      if (!existing) {
+        throw new MiniPodError('not-found', `Feed not found: ${feedKey}`);
+      }
+      if (!existing.subscribed || existing.deletedAt !== undefined) return;
+      if (Boolean(existing.excludeFromTimeline) === exclude) return;
+      const { excludeFromTimeline: _omitEx, ...rest } = existing;
+      void _omitEx;
+      this.feedsMap.set(feedKey, {
+        ...rest,
+        ...(exclude ? { excludeFromTimeline: true } : {}),
+        updatedAt: this.nextHlc(),
+      });
+      if (existing.kind !== 'LOCAL' && !feedKey.startsWith('l_')) {
+        this.bumpDirty();
+      }
+      this.emit({ type: 'feeds-changed' });
     },
 
     addLocalFolder: async (folder: LocalFolderRef) => {

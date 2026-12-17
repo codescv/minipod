@@ -86,6 +86,7 @@ export function idbRecordToFeed(r: IdbFeedRecord): Feed {
     subscribed: r.subscribedNum === 1,
     url: r.movedTo || r.url,
     hasCredentials: r.hasCredentials,
+    ...(r.excludeFromTimeline ? { excludeFromTimeline: true } : {}),
     addedAt: r.addedAt,
     updatedAt: r.updatedAt,
     ...(r.title !== undefined ? { title: r.title } : {}),
@@ -159,6 +160,9 @@ function subscriptionCoreMatches(local: IdbFeedRecord, remote: SyncSubscription)
   if (localDeleted !== remote.deleted) return false;
   const effectiveUrl = remote.movedTo || remote.url;
   if (!localDeleted && (local.movedTo || local.url) !== effectiveUrl) return false;
+  if (!localDeleted && Boolean(local.excludeFromTimeline) !== Boolean(remote.excludeFromTimeline)) {
+    return false;
+  }
   return true;
 }
 
@@ -172,6 +176,7 @@ function subscriptionFullyMatches(
   if ((local.deviceId ?? fallbackDeviceId) !== remote.deviceId) return false;
   if ((local.movedTo ?? null) !== (remote.movedTo ?? null)) return false;
   if (Boolean(local.hasCredentials) !== Boolean(remote.hasCredentials)) return false;
+  if (!remote.deleted && Boolean(local.excludeFromTimeline) !== Boolean(remote.excludeFromTimeline)) return false;
   if (remote.title !== undefined && local.title === undefined) return false;
   if (remote.imageUrl !== undefined && local.imageUrl === undefined) return false;
   return true;
@@ -668,6 +673,7 @@ export class IdbSyncStore implements SyncStore {
         ...(f.title !== undefined ? { title: f.title } : {}),
         ...(f.imageUrl !== undefined ? { imageUrl: f.imageUrl } : {}),
         ...(f.hasCredentials ? { hasCredentials: true } : {}),
+        ...(!deleted && f.excludeFromTimeline ? { excludeFromTimeline: true } : {}),
       };
       if (f.syncDirty === 1) {
         dirtySubs.add(f.feedKey);
@@ -923,8 +929,10 @@ export class IdbSyncStore implements SyncStore {
         await chaptersStore.delete(ep.episodeKey);
       }
 
+      const { excludeFromTimeline: _omitEx, ...feedBase } = f;
+      void _omitEx;
       const nextFeed: IdbFeedRecord = {
-        ...f,
+        ...feedBase,
         subscribedNum: 0,
         updatedAt: stampHlc,
         deletedAt: stampHlc,
@@ -961,6 +969,7 @@ export class IdbSyncStore implements SyncStore {
             url: effectiveUrl,
             movedTo: winSub.movedTo ?? null,
             hasCredentials: Boolean(winSub.hasCredentials),
+            ...(winSub.excludeFromTimeline ? { excludeFromTimeline: true } : {}),
             lastEpisodeAt: 0,
             addedAt: winSub.updatedAt,
             updatedAt: winSub.updatedAt,
@@ -1013,12 +1022,15 @@ export class IdbSyncStore implements SyncStore {
 
       if (!winSub.deleted) {
         const wasUnsubscribed = localRow.subscribedNum === 0 || localRow.deletedAt != null;
+        const { excludeFromTimeline: _omitEx, ...localBase } = localRow;
+        void _omitEx;
         const updated: IdbFeedRecord = {
-          ...localRow,
+          ...localBase,
           subscribedNum: 1,
           url: effectiveUrl,
           movedTo: winSub.movedTo ?? localRow.movedTo ?? null,
           hasCredentials: localRow.hasCredentials || Boolean(winSub.hasCredentials),
+          ...(winSub.excludeFromTimeline ? { excludeFromTimeline: true } : {}),
           updatedAt: winSub.updatedAt,
           deletedAt: null,
           deviceId: winSub.deviceId,
@@ -1042,8 +1054,10 @@ export class IdbSyncStore implements SyncStore {
           await softDeleteFeedInTx(fk, winSub.updatedAt, winSub.deviceId, 0, preserveQueueKeys);
           subsChanged = true;
         } else {
+          const { excludeFromTimeline: _omitEx, ...localBase } = localRow;
+          void _omitEx;
           const updatedTomb: IdbFeedRecord = {
-            ...localRow,
+            ...localBase,
             updatedAt: winSub.updatedAt,
             deletedAt: winSub.updatedAt,
             deviceId: winSub.deviceId,
@@ -1738,6 +1752,7 @@ export class IdbSyncStore implements SyncStore {
       url: params.url,
       movedTo: params.movedTo ?? existingFeed?.movedTo ?? null,
       hasCredentials: params.hasCredentials ?? existingFeed?.hasCredentials ?? false,
+      ...(!subscribingNow && existingFeed?.excludeFromTimeline ? { excludeFromTimeline: true } : {}),
       lastRefreshedAt: params.nowWallMs,
       lastEpisodeAt: maxPubDate,
       addedAt: subscribingNow ? stamp : (existingFeed?.addedAt ?? stamp),
@@ -1953,18 +1968,29 @@ export class IdbSyncStore implements SyncStore {
 
     // Alias collision merge: tombstone `oldFeedKey` with `movedTo` and merge into `existingTarget` (§4.1.3)
     const survivorStamp = this.hlc.stamp(existingTarget.updatedAt);
+    const { excludeFromTimeline: _omitTargetEx, ...targetBase } = existingTarget;
+    void _omitTargetEx;
+    const survivorExclude =
+      oldFeed.subscribedNum === 1 && existingTarget.subscribedNum === 1
+        ? Boolean(oldFeed.excludeFromTimeline || existingTarget.excludeFromTimeline)
+        : oldFeed.subscribedNum === 1
+          ? Boolean(oldFeed.excludeFromTimeline)
+          : Boolean(existingTarget.excludeFromTimeline);
     await feedsStore.put({
-      ...existingTarget,
+      ...targetBase,
       url: newUrl,
       subscribedNum: oldFeed.subscribedNum === 1 ? 1 : existingTarget.subscribedNum,
+      ...(survivorExclude ? { excludeFromTimeline: true } : {}),
       deletedAt: oldFeed.subscribedNum === 1 ? null : (existingTarget.deletedAt ?? null),
       updatedAt: survivorStamp,
       deviceId,
       syncDirty: 1,
     });
 
+    const { excludeFromTimeline: _omitOldEx, ...oldFeedBase } = oldFeed;
+    void _omitOldEx;
     await feedsStore.put({
-      ...oldFeed,
+      ...oldFeedBase,
       subscribedNum: 0,
       movedTo: newUrl,
       updatedAt: stamp,
@@ -2138,8 +2164,10 @@ export class IdbSyncStore implements SyncStore {
     if (isLocal) {
       await feedsStore.delete(feedKey);
     } else {
+      const { excludeFromTimeline: _omitEx, ...feedBase } = feed;
+      void _omitEx;
       await feedsStore.put({
-        ...feed,
+        ...feedBase,
         subscribedNum: 0,
         hasCredentials: false,
         updatedAt: stamp,
@@ -2175,6 +2203,41 @@ export class IdbSyncStore implements SyncStore {
       ...(effectiveDeviceId !== undefined ? { deviceId: effectiveDeviceId } : {}),
     });
     await tx.done;
+  }
+
+  async setFeedExcludeFromTimeline(
+    feedKey: FeedKey,
+    excludeFromTimeline: boolean,
+    deviceId?: DeviceId,
+  ): Promise<boolean> {
+    const tx = this.db.transaction(['feeds'], 'readwrite');
+    const store = tx.objectStore('feeds');
+    const feed = await store.get(feedKey);
+    if (!feed) {
+      throw new MiniPodError('not-found', `Feed not found: ${feedKey}`);
+    }
+    if (feed.subscribedNum === 0 || feed.deletedAt != null) {
+      await tx.done;
+      return false;
+    }
+    if (Boolean(feed.excludeFromTimeline) === excludeFromTimeline) {
+      await tx.done;
+      return false;
+    }
+    const isLocal = feed.kind === 'LOCAL' || feedKey.startsWith('l_');
+    const stamp = this.hlc.stamp(feed.updatedAt);
+    const effectiveDeviceId = deviceId ?? this.cachedSyncState?.deviceId ?? feed.deviceId;
+    const { excludeFromTimeline: _omitEx, ...feedBase } = feed;
+    void _omitEx;
+    await store.put({
+      ...feedBase,
+      ...(excludeFromTimeline ? { excludeFromTimeline: true } : {}),
+      updatedAt: stamp,
+      syncDirty: isLocal ? 0 : 1,
+      ...(effectiveDeviceId !== undefined ? { deviceId: effectiveDeviceId } : {}),
+    });
+    await tx.done;
+    return true;
   }
 
   async listEpisodes(

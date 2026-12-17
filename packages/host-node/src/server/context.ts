@@ -84,7 +84,7 @@ import { SettingsStore } from '../settings/store';
 import { NodeSyncService } from '../sync/scheduler-host';
 import { applyNodeUpdate, checkNodeUpdate } from '../updater/self-updater';
 
-export const MINIPOD_VERSION = '0.1.45';
+export const MINIPOD_VERSION = '0.1.46';
 
 const DESKTOP_CAPABILITIES: HostCapabilities = {
   nativeAudio: false,
@@ -613,6 +613,17 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
         settingsStore.setFeedCredentials(feedKey, credentials);
         const st = syncStore.getSyncStateSync();
         feedsRepo.setHasCredentials(feedKey, credentials !== null, hlc, st.deviceId);
+        emit({ type: 'feeds-changed' });
+        if (!feedKey.startsWith('l_')) {
+          syncService.request('subscriptions-changed');
+        }
+      },
+
+      async setExcludeFromTimeline(feedKey: FeedKey, exclude: boolean): Promise<void> {
+        feedsRepo.get(feedKey); // assert exists
+        const st = syncStore.getSyncStateSync();
+        const changed = feedsRepo.setExcludeFromTimeline(feedKey, exclude, hlc, st.deviceId);
+        if (!changed) return;
         emit({ type: 'feeds-changed' });
         if (!feedKey.startsWith('l_')) {
           syncService.request('subscriptions-changed');

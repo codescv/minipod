@@ -150,6 +150,14 @@ export function createRestPlatformHost(options?: CreateRestPlatformHostOptions):
         );
       },
 
+      async setExcludeFromTimeline(feedKey: FeedKey, exclude: boolean): Promise<void> {
+        await client.request(
+          ROUTES.feedsSetExcludeFromTimeline.method,
+          `/api/feeds/${encodeURIComponent(feedKey)}/exclude-from-timeline`,
+          { body: { exclude } },
+        );
+      },
+
       addLocalFolder(folder: LocalFolderRef): Promise<Feed> {
         return client.request(ROUTES.feedsLocalFolder.method, ROUTES.feedsLocalFolder.path, {
           body: { folder },

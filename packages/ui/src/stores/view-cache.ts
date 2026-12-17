@@ -167,6 +167,7 @@ export function recomputeHostTimelineAndDownloads(
 
   const timelineItems = allItems
     .filter((item) => {
+      if (item.feed.excludeFromTimeline) return false;
       const epKey = item.row.episode.episodeKey;
       if (inlineUndoKeys !== undefined && inlineUndoKeys.has(epKey)) {
         return true;

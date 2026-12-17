@@ -1252,3 +1252,125 @@ describe('sync/SyncEngine & SyncScheduler', () => {
     scheduler.dispose();
   });
 });
+
+describe('sync/subscriptions excludeFromTimeline CRDT & schema v1 compatibility', () => {
+  it('canonicalizes false/absent, preserves true, and converges LWW + equal-HLC tie-break commutatively/associatively/idempotently', () => {
+    const base = createEmptySyncDocument('d_1', 1_000);
+    const docExcluded: SyncDocument = {
+      ...base,
+      subscriptions: {
+        floor: 0,
+        items: {
+          f_news: {
+            url: 'https://news.example/rss.xml',
+            title: 'Daily News',
+            excludeFromTimeline: true,
+            updatedAt: 2_000,
+            deleted: false,
+            deviceId: 'd_1',
+          },
+        },
+      },
+    };
+    const docFalseExplicit: SyncDocument = {
+      ...base,
+      subscriptions: {
+        floor: 0,
+        items: {
+          f_news: {
+            url: 'https://news.example/rss.xml',
+            title: 'Daily News',
+            excludeFromTimeline: false,
+            updatedAt: 3_000,
+            deleted: false,
+            deviceId: 'd_2',
+          },
+        },
+      },
+    };
+    const docAbsent: SyncDocument = {
+      ...base,
+      subscriptions: {
+        floor: 0,
+        items: {
+          f_news: {
+            url: 'https://news.example/rss.xml',
+            title: 'Daily News',
+            updatedAt: 3_000,
+            deleted: false,
+            deviceId: 'd_2',
+          },
+        },
+      },
+    };
+
+    // Roundtrip preserves `excludeFromTimeline: true` and keeps schemaVersion = 1.
+    const serialized = serializeSyncDocument(docExcluded);
+    const parsed = parseSyncDocument(serialized);
+    expect(parsed.schemaVersion).toBe(1);
+    expect(parsed.subscriptions.items['f_news']?.excludeFromTimeline).toBe(true);
+
+    // Explicit `excludeFromTimeline: false` canonicalizes to absent (zero ping-pong with omitted form).
+    expect(entityMapsEqual(docFalseExplicit, docAbsent)).toBe(true);
+    const parsedFalse = parseSyncDocument(serializeSyncDocument(docFalseExplicit));
+    expect('excludeFromTimeline' in (parsedFalse.subscriptions.items['f_news'] ?? {})).toBe(false);
+
+    // Tombstones (`deleted: true`) strip `excludeFromTimeline: true` on parse & canonicalization.
+    const docDeletedWithFlag: SyncDocument = {
+      ...base,
+      subscriptions: {
+        floor: 0,
+        items: {
+          f_news: {
+            url: 'https://news.example/rss.xml',
+            excludeFromTimeline: true,
+            updatedAt: 4_000,
+            deleted: true,
+            deviceId: 'd_1',
+          },
+        },
+      },
+    };
+    const parsedDeleted = parseSyncDocument(serializeSyncDocument(docDeletedWithFlag));
+    expect('excludeFromTimeline' in (parsedDeleted.subscriptions.items['f_news'] ?? {})).toBe(false);
+
+    // Higher HLC `false` (toggling back ON for Latest episodes) overrides older `true`.
+    const reIncluded = mergeSyncDocuments(docExcluded, docAbsent);
+    expect(reIncluded.subscriptions.items['f_news']?.excludeFromTimeline).toBeUndefined();
+    expect(reIncluded.subscriptions.items['f_news']?.updatedAt).toBe(3_000);
+    expect(entityMapsEqual(reIncluded, mergeSyncDocuments(docAbsent, docExcluded))).toBe(true);
+    expect(entityMapsEqual(reIncluded, mergeSyncDocuments(reIncluded, reIncluded))).toBe(true);
+
+    // Equal-HLC tie-break with same deviceId is commutative and idempotent.
+    const eqA: SyncDocument = {
+      ...base,
+      subscriptions: {
+        floor: 0,
+        items: {
+          f_tie: {
+            url: 'https://tie.example/rss.xml',
+            excludeFromTimeline: true,
+            updatedAt: 5_000,
+            deleted: false,
+            deviceId: 'd_same',
+          },
+        },
+      },
+    };
+    const eqB: SyncDocument = {
+      ...base,
+      subscriptions: {
+        floor: 0,
+        items: {
+          f_tie: {
+            url: 'https://tie.example/rss.xml',
+            updatedAt: 5_000,
+            deleted: false,
+            deviceId: 'd_same',
+          },
+        },
+      },
+    };
+    expect(entityMapsEqual(mergeSyncDocuments(eqA, eqB), mergeSyncDocuments(eqB, eqA))).toBe(true);
+  });
+});

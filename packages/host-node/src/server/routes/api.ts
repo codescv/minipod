@@ -174,6 +174,17 @@ export function createApiRoutes(host: PlatformHost, mediaProxy: MediaProxy): Hon
     }),
   );
 
+  api.put('/feeds/:feedKey/exclude-from-timeline', (c) =>
+    handleApi(c, async () => {
+      const body = await readJsonBody<{ exclude?: unknown } | null>(c);
+      if (!body || typeof body !== 'object' || typeof body.exclude !== 'boolean') {
+        throw new MiniPodError('invalid-argument', 'Expected boolean "exclude" field');
+      }
+      await host.feeds.setExcludeFromTimeline(c.req.param('feedKey'), body.exclude);
+      return null;
+    }),
+  );
+
   api.get('/feeds/:feedKey', (c) =>
     handleApi(c, () => host.feeds.get(c.req.param('feedKey'))),
   );

@@ -475,4 +475,69 @@ describe('MiniPod Hono server + REST client integration', () => {
     unsub();
     await clientHost.dispose();
   });
+
+  it('REST feeds.setExcludeFromTimeline persists flag, emits feeds-changed, triggers sync, validates body, and rejects unknown feedKey', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'minipod-srv-exclude-'));
+    tempDirs.push(dataDir);
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Daily Brief</title>
+  <item><guid>db-1</guid><title>Brief 1</title><enclosure url="https://media.example.test/1.mp3" type="audio/mpeg" length="1024"/></item>
+</channel></rss>`;
+    const srv = await startServer({
+      dataDir,
+      fetchImpl: (async () =>
+        new Response(rssXml, { status: 200, headers: { 'Content-Type': 'application/rss+xml' } })) as typeof fetch,
+    });
+    runningServers.push(srv);
+
+    const clientHost = await connectRestPlatformHost({ baseUrl: srv.url });
+    const events: HostEvent[] = [];
+    const unsub = clientHost.subscribe((ev) => events.push(ev));
+    await new Promise((r) => setTimeout(r, 60));
+
+    const subscribed = await clientHost.feeds.subscribe('https://brief.example.test/rss.xml');
+    expect(subscribed.excludeFromTimeline).toBeUndefined();
+
+    const requestSpy = vi.spyOn(srv.bundle.syncService, 'request');
+    events.length = 0;
+
+    await clientHost.feeds.setExcludeFromTimeline(subscribed.feedKey, true);
+    expect((await clientHost.feeds.get(subscribed.feedKey)).excludeFromTimeline).toBe(true);
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+    expect(requestSpy).toHaveBeenCalledWith('subscriptions-changed');
+
+    // No-op when unchanged.
+    await clientHost.feeds.setExcludeFromTimeline(subscribed.feedKey, true);
+    expect(requestSpy).toHaveBeenCalledTimes(1);
+
+    // Toggle back to false.
+    await clientHost.feeds.setExcludeFromTimeline(subscribed.feedKey, false);
+    expect((await clientHost.feeds.get(subscribed.feedKey)).excludeFromTimeline).toBeUndefined();
+    expect(requestSpy).toHaveBeenCalledTimes(2);
+
+    // Invalid payload (non-boolean or JSON null) -> 400 invalid-argument.
+    for (const rawBody of [JSON.stringify({ exclude: 'yes' }), 'null']) {
+      const bad = await fetch(
+        `${srv.url}/api/feeds/${encodeURIComponent(subscribed.feedKey)}/exclude-from-timeline`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: rawBody,
+        },
+      );
+      expect(bad.status).toBe(400);
+    }
+
+    // Unknown feed -> 404 not-found.
+    await expect(
+      clientHost.feeds.setExcludeFromTimeline('f_0000000000000000000000000000000000000000', true),
+    ).rejects.toMatchObject({ code: 'not-found' });
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(events.filter((e) => e.type === 'feeds-changed').length).toBeGreaterThanOrEqual(2);
+
+    unsub();
+    await clientHost.dispose();
+  });
 });

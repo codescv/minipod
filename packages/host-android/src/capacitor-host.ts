@@ -107,7 +107,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.45';
+export const CAPACITOR_HOST_VERSION = '0.1.46';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -2015,6 +2015,16 @@ export async function createCapacitorPlatformHost(
         await secretsStore.setFeedCredentials(feedKey, credentials);
         const st = await syncStore.getSyncState();
         await syncStore.setFeedHasCredentials(feedKey, credentials !== null, st.deviceId);
+        emit({ type: 'feeds-changed' });
+        if (!feedKey.startsWith('l_')) {
+          syncScheduler.request('subscriptions-changed');
+        }
+      },
+
+      async setExcludeFromTimeline(feedKey: FeedKey, exclude: boolean): Promise<void> {
+        const st = await syncStore.getSyncState();
+        const changed = await syncStore.setFeedExcludeFromTimeline(feedKey, exclude, st.deviceId);
+        if (!changed) return;
         emit({ type: 'feeds-changed' });
         if (!feedKey.startsWith('l_')) {
           syncScheduler.request('subscriptions-changed');

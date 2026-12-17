@@ -192,7 +192,7 @@ describe('SqliteSyncStore synced active episode', () => {
        (id, device_id, device_name, remote_rev, floor_subscriptions, floor_queue, floor_progress, hlc_last)
        VALUES (1, ?, 'Old Desktop', 0, 0, 0, 0, 0)`,
     ).run(DEV_A);
-    expect(migrate(db)).toEqual([4]);
+    expect(migrate(db)).toContain(4);
     expect(migrate(db)).toEqual([]);
     expect(db.prepare('SELECT active_episode_json AS j, active_episode_dirty AS d FROM sync_state WHERE id = 1').get()).toEqual({
       j: null,

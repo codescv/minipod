@@ -1,0 +1,1 @@
+ALTER TABLE feeds ADD COLUMN exclude_from_timeline INTEGER NOT NULL DEFAULT 0;

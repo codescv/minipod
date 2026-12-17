@@ -198,6 +198,8 @@ export interface Feed {
   readonly language?: string;
   readonly fundingUrl?: string;
   readonly hasCredentials: boolean;
+  /** When `true`, episodes from this subscription do not automatically appear in Latest Episodes. */
+  readonly excludeFromTimeline?: boolean;
   readonly nextPageUrl?: string;
   readonly lastRefreshedAt?: EpochMs;
   readonly lastEpisodeAt?: EpochMs;
@@ -511,6 +513,8 @@ export interface SyncSubscription {
   readonly title?: string;
   readonly imageUrl?: string;
   readonly hasCredentials?: boolean;
+  /** When `true`, episodes from this subscription are hidden from Latest Episodes. Omitted when `false`. */
+  readonly excludeFromTimeline?: boolean;
   readonly updatedAt: HlcMs;
   readonly deleted: boolean;
   readonly deviceId: DeviceId;
@@ -884,6 +888,8 @@ export interface FeedsApi {
   refresh(feedKey?: FeedKey): Promise<void>;
   loadOlder(feedKey: FeedKey): Promise<number>;
   setCredentials(feedKey: FeedKey, credentials: HttpBasicCredentials | null): Promise<void>;
+  /** Toggle whether this subscription's episodes are omitted from the Latest Episodes timeline. */
+  setExcludeFromTimeline(feedKey: FeedKey, exclude: boolean): Promise<void>;
   addLocalFolder(folder: LocalFolderRef): Promise<Feed>;
   importOpml(xml: string): Promise<readonly OpmlCandidate[]>;
   subscribeMany(urls: readonly string[]): Promise<{ readonly added: number; readonly failed: readonly { url: string; error: MiniPodErrorShape }[] }>;

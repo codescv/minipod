@@ -33,6 +33,7 @@ export interface FeedDbRow {
   funding_url: string | null;
   local_cover_path: string | null;
   has_credentials: number;
+  exclude_from_timeline?: number;
   etag: string | null;
   last_modified: string | null;
   next_page_url: string | null;
@@ -53,6 +54,7 @@ export function rowToFeed(row: FeedDbRow): Feed {
     subscribed: row.subscribed !== 0,
     url: row.url,
     hasCredentials: row.has_credentials !== 0,
+    ...(row.exclude_from_timeline ? { excludeFromTimeline: true } : {}),
     addedAt: row.added_at,
     updatedAt: row.updated_at,
     ...(row.title !== null ? { title: row.title } : {}),
@@ -282,6 +284,7 @@ export class FeedsRepository {
 
         const nextSubscribed = effectiveSubscribed ? 1 : existing.subscribed;
         const nextDeletedAt = effectiveSubscribed ? null : existing.deleted_at;
+        const nextExcludeFromTimeline = subscribingNow ? 0 : (existing.exclude_from_timeline ?? 0);
         const nextDeviceId =
           (subscribingNow || urlMoved) && options.deviceId !== undefined
             ? options.deviceId
@@ -302,6 +305,7 @@ export class FeedsRepository {
                funding_url = COALESCE(?, funding_url),
                local_cover_path = COALESCE(?, local_cover_path),
                has_credentials = ?,
+               exclude_from_timeline = ?,
                etag = COALESCE(?, etag),
                last_modified = COALESCE(?, last_modified),
                next_page_url = ?,
@@ -326,6 +330,7 @@ export class FeedsRepository {
             options.parsed.fundingUrl ?? null,
             options.localCoverPath !== undefined ? options.localCoverPath : existing.local_cover_path,
             options.hasCredentials !== undefined ? (options.hasCredentials ? 1 : 0) : existing.has_credentials,
+            nextExcludeFromTimeline,
             options.etag ?? null,
             options.lastModified ?? null,
             options.parsed.nextPageUrl ?? null,
@@ -413,7 +418,7 @@ export class FeedsRepository {
       this.db
         .prepare(
           `UPDATE feeds
-           SET subscribed = 0, deleted_at = ?, updated_at = ?, device_id = ?, sync_dirty = ?
+           SET subscribed = 0, exclude_from_timeline = 0, deleted_at = ?, updated_at = ?, device_id = ?, sync_dirty = ?
            WHERE id = ?`,
         )
         .run(stamp, stamp, deviceId, dirty, feed.id);
@@ -545,10 +550,23 @@ export class FeedsRepository {
 
       // Alias oldFeedKey into surviving targetKey row (§4.1.3)
       const survivorStamp = hlc.stamp(colliding.updated_at);
+      const survivorExclude =
+        existing.subscribed === 1 && colliding.subscribed === 1
+          ? existing.exclude_from_timeline || colliding.exclude_from_timeline
+            ? 1
+            : 0
+          : existing.subscribed === 1
+            ? existing.exclude_from_timeline
+              ? 1
+              : 0
+            : colliding.exclude_from_timeline
+              ? 1
+              : 0;
       this.db
         .prepare(
           `UPDATE feeds
            SET subscribed = CASE WHEN ? = 1 THEN 1 ELSE subscribed END,
+               exclude_from_timeline = ?,
                deleted_at = CASE WHEN ? = 1 THEN NULL ELSE deleted_at END,
                url = ?,
                updated_at = ?,
@@ -556,13 +574,21 @@ export class FeedsRepository {
                sync_dirty = 1
            WHERE id = ?`,
         )
-        .run(existing.subscribed, existing.subscribed, newUrl, survivorStamp, deviceId, colliding.id);
+        .run(
+          existing.subscribed,
+          survivorExclude,
+          existing.subscribed,
+          newUrl,
+          survivorStamp,
+          deviceId,
+          colliding.id,
+        );
 
       // Tombstone old key with moved_to pointer
       this.db
         .prepare(
           `UPDATE feeds
-           SET subscribed = 0, moved_to = ?, deleted_at = ?, updated_at = ?, device_id = ?, sync_dirty = 1
+           SET subscribed = 0, exclude_from_timeline = 0, moved_to = ?, deleted_at = ?, updated_at = ?, device_id = ?, sync_dirty = 1
            WHERE id = ?`,
         )
         .run(newUrl, stamp, stamp, deviceId, existing.id);
@@ -629,6 +655,29 @@ export class FeedsRepository {
         'UPDATE feeds SET has_credentials = ?, updated_at = ?, device_id = COALESCE(?, device_id), sync_dirty = 1 WHERE id = ?',
       )
       .run(nextVal, stamp, deviceId ?? null, row.id);
+  }
+
+  setExcludeFromTimeline(
+    feedKey: FeedKey,
+    excludeFromTimeline: boolean,
+    hlc: HybridLogicalClock,
+    deviceId?: DeviceId,
+  ): boolean {
+    const row = this.getRaw(feedKey);
+    if (!row) {
+      throw new MiniPodError('not-found', `Feed not found: ${feedKey}`);
+    }
+    if (row.subscribed === 0 || row.deleted_at !== null) return false;
+    const nextVal = excludeFromTimeline ? 1 : 0;
+    if ((row.exclude_from_timeline ?? 0) === nextVal) return false;
+    const isLocal = row.kind === 'LOCAL' || feedKey.startsWith('l_');
+    const stamp = hlc.stamp(row.updated_at);
+    this.db
+      .prepare(
+        'UPDATE feeds SET exclude_from_timeline = ?, updated_at = ?, device_id = COALESCE(?, device_id), sync_dirty = ? WHERE id = ?',
+      )
+      .run(nextVal, stamp, deviceId ?? null, isLocal ? 0 : 1, row.id);
+    return true;
   }
 
   updateConditionalHeaders(

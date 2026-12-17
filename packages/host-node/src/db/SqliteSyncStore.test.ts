@@ -8,12 +8,13 @@ import {
   type ParsedFeed,
   type SyncDocument,
 } from '@minipod/core';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import { EpisodesRepository } from './repositories/episodes';
 import { FeedsRepository } from './repositories/feeds';
 import { ProgressRepository } from './repositories/progress';
 import { QueueRepository } from './repositories/queue';
-import { openDatabase } from './sqlite';
+import { loadMigrations, migrate, openDatabase } from './sqlite';
 import { SqliteSyncStore } from './SqliteSyncStore';
 
 const SAMPLE_PARSED_FEED: ParsedFeed = {
@@ -250,5 +251,153 @@ describe('SqliteSyncStore & SQLite repositories', () => {
     expect(qRows[0]?.episode.title).toBe('Stubbed Remote Episode');
     expect(qRows[0]?.progress?.positionMs).toBe(42_000);
     db.close();
+  });
+
+  it('persists and syncs excludeFromTimeline (migration 005, LWW toggle true/false, preserved on refresh, reset on resubscribe, local feeds never dirty)', async () => {
+    // 1. Migration 005 upgrades cleanly from a 004 DB.
+    const legacyDb = new DatabaseSync(':memory:');
+    legacyDb.exec('PRAGMA foreign_keys = ON');
+    const allMigs = loadMigrations();
+    expect(allMigs.some((m) => m.version === 5 && m.name === 'feed_exclude_from_timeline')).toBe(true);
+    expect(migrate(legacyDb, allMigs.filter((m) => m.version <= 4))).toEqual([1, 2, 3, 4]);
+    expect(migrate(legacyDb)).toEqual([5]);
+    expect(migrate(legacyDb)).toEqual([]);
+    const feedCols = (legacyDb.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    expect(feedCols).toContain('exclude_from_timeline');
+    legacyDb.close();
+
+    // 2. Two-device CRDT sync roundtrip (true -> refresh preserves -> false -> zero ping-pong).
+    let wall = 1_700_000_000_000;
+    const dbA = openDatabase(':memory:');
+    const dbB = openDatabase(':memory:');
+    const hlcA = new HybridLogicalClock(0, () => wall);
+    const hlcB = new HybridLogicalClock(0, () => wall);
+    const storeA = new SqliteSyncStore({ db: dbA, hlc: hlcA, appVersion: '0.1.45', defaultDeviceName: 'A' });
+    const storeB = new SqliteSyncStore({ db: dbB, hlc: hlcB, appVersion: '0.1.45', defaultDeviceName: 'B' });
+    const feedsA = new FeedsRepository(dbA);
+    const feedsB = new FeedsRepository(dbB);
+
+    const rssUrl = 'https://daily-news.example.com/rss.xml';
+    const fk = feedKey(rssUrl);
+    const stA = await storeA.getSyncState();
+    const stB = await storeB.getSyncState();
+
+    feedsA.upsertParsedFeed({
+      feedKey: fk,
+      kind: 'RSS',
+      url: rssUrl,
+      subscribed: true,
+      parsed: SAMPLE_PARSED_FEED,
+      hlc: hlcA,
+      nowWallMs: wall,
+      deviceId: stA.deviceId,
+    });
+    expect(feedsA.get(fk).excludeFromTimeline).toBeUndefined();
+
+    // Local folder toggle persists but never marks sync_dirty.
+    const localFk = 'l_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    feedsA.upsertParsedFeed({
+      feedKey: localFk,
+      kind: 'LOCAL',
+      url: 'local-folder:/tmp/audio',
+      subscribed: true,
+      parsed: SAMPLE_PARSED_FEED,
+      hlc: hlcA,
+      nowWallMs: wall,
+      markSyncDirty: false,
+    });
+    expect(feedsA.setExcludeFromTimeline(localFk, true, hlcA, stA.deviceId)).toBe(true);
+    expect(feedsA.get(localFk).excludeFromTimeline).toBe(true);
+    expect(feedsA.getRaw(localFk)?.sync_dirty).toBe(0);
+    expect(feedsA.setExcludeFromTimeline(localFk, true, hlcA, stA.deviceId)).toBe(false);
+
+    // Toggle RSS feed to excluded -> dirty + included in sync doc.
+    wall += 1_000;
+    expect(feedsA.setExcludeFromTimeline(fk, true, hlcA, stA.deviceId)).toBe(true);
+    expect(feedsA.setExcludeFromTimeline(fk, true, hlcA, stA.deviceId)).toBe(false);
+    expect(feedsA.get(fk).excludeFromTimeline).toBe(true);
+
+    const snapA1 = await storeA.loadLocalDoc();
+    expect(snapA1.maps.subscriptions.items[fk]?.excludeFromTimeline).toBe(true);
+    expect(snapA1.dirty.subscriptions.has(fk)).toBe(true);
+
+    // Push A -> B.
+    const makeDoc = (snap: Awaited<ReturnType<SqliteSyncStore['loadLocalDoc']>>, devId: string): SyncDocument => ({
+      schema: SYNC_SCHEMA_ID,
+      schemaVersion: SYNC_SCHEMA_VERSION,
+      rev: 1,
+      writtenAt: wall,
+      writtenBy: devId,
+      hlcMax: wall,
+      devices: { [devId]: snap.device },
+      subscriptions: snap.maps.subscriptions,
+      queue: snap.maps.queue,
+      progress: snap.maps.progress,
+    });
+    const merged1 = mergeSyncDocuments(makeDoc(await storeB.loadLocalDoc(), stB.deviceId), makeDoc(snapA1, stA.deviceId));
+    const decB1 = await storeB.applyMerged(merged1, undefined);
+    expect(decB1.feedsToRefresh).toContain(fk);
+    expect(feedsB.get(fk).excludeFromTimeline).toBe(true);
+    await storeA.markClean(snapA1.maps);
+
+    // Refreshing the feed on B preserves `excludeFromTimeline: true`.
+    feedsB.upsertParsedFeed({
+      feedKey: fk,
+      kind: 'RSS',
+      url: rssUrl,
+      subscribed: true,
+      preserveSubscriptionState: true,
+      parsed: SAMPLE_PARSED_FEED,
+      hlc: hlcB,
+      nowWallMs: wall + 500,
+    });
+    expect(feedsB.get(fk).excludeFromTimeline).toBe(true);
+
+    // Toggle back OFF on B -> syncs to A and clears `excludeFromTimeline` cleanly (zero ping-pong).
+    wall += 5_000;
+    expect(feedsB.setExcludeFromTimeline(fk, false, hlcB, stB.deviceId)).toBe(true);
+    expect(feedsB.get(fk).excludeFromTimeline).toBeUndefined();
+    const snapB2 = await storeB.loadLocalDoc();
+    expect('excludeFromTimeline' in (snapB2.maps.subscriptions.items[fk] ?? {})).toBe(false);
+
+    const merged2 = mergeSyncDocuments(makeDoc(await storeA.loadLocalDoc(), stA.deviceId), makeDoc(snapB2, stB.deviceId));
+    const decA2 = await storeA.applyMerged(merged2, undefined);
+    expect(decA2.changed?.subscriptions).toBe(true);
+    expect(feedsA.get(fk).excludeFromTimeline).toBeUndefined();
+
+    // Re-applying identical merged doc is a clean no-op.
+    const decA3 = await storeA.applyMerged(merged2, undefined);
+    expect(decA3.changed?.subscriptions).toBe(false);
+
+    // Unsubscribe + re-subscribe resets `excludeFromTimeline`.
+    wall += 1_000;
+    feedsA.setExcludeFromTimeline(fk, true, hlcA, stA.deviceId);
+    expect(feedsA.get(fk).excludeFromTimeline).toBe(true);
+    feedsA.softDeleteUnsubscribe(fk, hlcA, stA.deviceId);
+    expect(feedsA.getRaw(fk)?.exclude_from_timeline).toBe(0);
+    // Toggling on a tombstone or unsubscribed stub is a no-op (never bumps HLC or marks stub dirty).
+    const tombBefore = feedsA.getRaw(fk)!;
+    expect(feedsA.setExcludeFromTimeline(fk, true, hlcA, stA.deviceId)).toBe(false);
+    expect(feedsA.getRaw(fk)?.updated_at).toBe(tombBefore.updated_at);
+    const stubFk = feedKey('https://stub.example.com/rss.xml');
+    feedsA.ensureFeedStub(stubFk, { url: 'https://stub.example.com/rss.xml', nowHlc: wall });
+    expect(feedsA.setExcludeFromTimeline(stubFk, true, hlcA, stA.deviceId)).toBe(false);
+    expect(feedsA.getRaw(stubFk)?.sync_dirty).toBe(0);
+    feedsA.upsertParsedFeed({
+      feedKey: fk,
+      kind: 'RSS',
+      url: rssUrl,
+      subscribed: true,
+      parsed: SAMPLE_PARSED_FEED,
+      hlc: hlcA,
+      nowWallMs: wall + 2_000,
+      deviceId: stA.deviceId,
+    });
+    expect(feedsA.get(fk).excludeFromTimeline).toBeUndefined();
+
+    dbA.close();
+    dbB.close();
   });
 });
