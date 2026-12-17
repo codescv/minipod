@@ -111,6 +111,9 @@ export const ja: Messages = {
   'add.topCharts': '人気ポッドキャスト',
   'add.country': '国/地域',
   'add.noChartData': 'iTunes にこの国/地域のランキングデータがありません',
+  'add.feedAccessDenied': '配信元 {host} へのアクセスが拒否されました（403 / IP制限）。別のソースをお試しください。',
+  'add.tryAlternativeHost': '{host} を試す',
+  'add.searchAllSources': 'すべて検索',
 
   'preview.title': 'フィードのプレビュー',
   'preview.subscribe': '登録する',

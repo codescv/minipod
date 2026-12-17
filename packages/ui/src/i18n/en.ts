@@ -111,6 +111,9 @@ export const en: Messages = {
   'add.topCharts': 'Top podcasts',
   'add.country': 'Country',
   'add.noChartData': 'iTunes has no data for this country',
+  'add.feedAccessDenied': 'Feed host {host} blocked access (403 / IP restricted). Try another source.',
+  'add.tryAlternativeHost': 'Try {host}',
+  'add.searchAllSources': 'Search all',
 
   'preview.title': 'Feed preview',
   'preview.subscribe': 'Subscribe',

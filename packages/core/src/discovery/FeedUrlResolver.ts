@@ -41,6 +41,49 @@ function defaultPreviewId(): string {
   return hex;
 }
 
+function extractDisplayHostname(rawUrl: string): string | undefined {
+  try {
+    const host = new URL(rawUrl).hostname.trim().toLowerCase().replace(/^www\./, '');
+    return host || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isCleartextTransportError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /app transport security|cleartext|requires the use of a secure connection/i.test(msg);
+}
+
+/**
+ * Detects soft-403 / WAF / CDN access-denied HTML landing pages returned with HTTP 200
+ * (for example Xiaoyuzhou `feed.xyzfm.space` 302 -> static `403 · 无法访问` HTML page,
+ * Cloudflare / Tengine / Akamai block pages) without false-positiving on ordinary websites.
+ */
+export function isAccessDeniedHtml(html: string, websiteTitle?: string): boolean {
+  let title = websiteTitle?.trim();
+  if (!title) {
+    const match = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+    title = match?.[1]?.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+  if (!title) return false;
+  if (
+    /^(?:error\s+)?403(?:\b|[\s·:：|\-/]|$)/i.test(title) ||
+    /\b403\s+forbidden\b/i.test(title) ||
+    /^(?:access\s+denied|forbidden|attention\s+required!?)\b/i.test(title) ||
+    /^(?:暂时)?(?:无法访问|访问受限|禁止访问|拒绝访问)/.test(title)
+  ) {
+    return true;
+  }
+  if (
+    /\bjust\s+a\s+moment\b/i.test(title) &&
+    /_cf_chl|challenge-platform|cf-browser-verification/i.test(html)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Implements the full URL resolution pipeline (ARCHITECTURE.md §4.1.2):
  * 1. Extract URL from share text if needed & normalize via `UrlNormalizer.prepare`.
@@ -116,20 +159,30 @@ export class FeedUrlResolver {
     const { cleanUrl, credentials: inlineCreds } = extractUrlCredentials(rawFetchUrl);
     const effectiveCreds = inlineCreds ?? options?.credentials;
 
-    const resp = await fetchWithBasicAuth(
-      this.http,
-      {
-        url: cleanUrl,
-        method: 'GET',
-        headers: {
-          Accept:
-            'application/rss+xml, application/atom+xml, application/rdf+xml, application/xml, text/xml;q=0.9, text/html;q=0.8, */*;q=0.5',
-          'User-Agent': this.userAgent,
+    let resp;
+    try {
+      resp = await fetchWithBasicAuth(
+        this.http,
+        {
+          url: cleanUrl,
+          method: 'GET',
+          headers: {
+            Accept:
+              'application/rss+xml, application/atom+xml, application/rdf+xml, application/xml, text/xml;q=0.9, text/html;q=0.8, */*;q=0.5',
+            'User-Agent': this.userAgent,
+          },
+          ...(options?.signal ? { signal: options.signal } : {}),
         },
-        ...(options?.signal ? { signal: options.signal } : {}),
-      },
-      effectiveCreds,
-    );
+        effectiveCreds,
+      );
+    } catch (err) {
+      // Defense-in-depth when an OS policy (e.g., iOS ATS / Android cleartext restriction) blocks
+      // plain `http://`: retry once over `https://` before failing.
+      if (/^http:\/\//i.test(cleanUrl) && isCleartextTransportError(err)) {
+        return this.fetchAndInspect(rawFetchUrl.replace(/^http:\/\//i, 'https://'), options, allowHtmlDiscovery);
+      }
+      throw err;
+    }
 
     const finalUrl = resp.finalUrl || cleanUrl;
 
@@ -141,6 +194,23 @@ export class FeedUrlResolver {
         url: finalUrl,
         ...(realm ? { realm } : {}),
       };
+    }
+
+    if (resp.status === 403) {
+      const sourceHost = extractDisplayHostname(cleanUrl) ?? extractDisplayHostname(finalUrl) ?? cleanUrl;
+      throw new MiniPodError(
+        'network',
+        `Feed host (${sourceHost}) blocked access (HTTP 403 — IP or access restricted)`,
+        {
+          details: {
+            status: 403,
+            reason: 'access-denied',
+            host: sourceHost,
+            url: finalUrl,
+            sourceUrl: cleanUrl,
+          },
+        },
+      );
     }
 
     if (resp.status === 404 || resp.status === 410) {
@@ -177,12 +247,38 @@ export class FeedUrlResolver {
             choices: discovered,
           };
         }
-        throw new MiniPodError('unsupported-feed', 'Website does not contain any RSS or Atom feed links', {
-          details: {
-            url: finalUrl,
-            ...(err instanceof MiniPodError && err.details ? err.details : {}),
-          },
-        });
+      }
+
+      if (isHtmlLike) {
+        const websiteTitle =
+          err instanceof MiniPodError && typeof err.details?.['websiteTitle'] === 'string'
+            ? err.details['websiteTitle']
+            : undefined;
+        if (Boolean(resp.headers['x-tengine-error']) || isAccessDeniedHtml(text, websiteTitle)) {
+          const sourceHost = extractDisplayHostname(cleanUrl) ?? extractDisplayHostname(finalUrl) ?? cleanUrl;
+          throw new MiniPodError(
+            'network',
+            `Feed host (${sourceHost}) blocked access (HTTP 403 — IP or access restricted)`,
+            {
+              details: {
+                status: 403,
+                reason: 'access-denied',
+                host: sourceHost,
+                url: finalUrl,
+                sourceUrl: cleanUrl,
+                ...(websiteTitle ? { websiteTitle } : {}),
+              },
+            },
+          );
+        }
+        if (allowHtmlDiscovery) {
+          throw new MiniPodError('unsupported-feed', 'Website does not contain any RSS or Atom feed links', {
+            details: {
+              url: finalUrl,
+              ...(err instanceof MiniPodError && err.details ? err.details : {}),
+            },
+          });
+        }
       }
       throw err;
     }

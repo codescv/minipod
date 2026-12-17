@@ -1,5 +1,6 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { MiniPodError, type SearchResult } from '@minipod/core';
+import { describe, expect, it, vi } from 'vitest';
 import { renderMiniPod } from './test-helpers';
 
 describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / OPML', () => {
@@ -194,5 +195,81 @@ describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / O
 
     expect(await screen.findByTestId('podcast-detail-screen')).toBeInTheDocument();
     expect((await screen.findAllByText('CS Lectures')).length).toBeGreaterThan(0);
+  });
+
+  it('shows feed host in search results and offers one-tap mirror retry or Search all when a host returns 403 access-denied', async () => {
+    const { host } = renderMiniPod({ width: 1024 });
+
+    const xyzResult: SearchResult = {
+      title: '知行小酒馆',
+      author: '有知有行',
+      feedUrl: 'https://feed.xyzfm.space/j8yp8gxkmgqr',
+      source: 'apple',
+    };
+    const xmlyResult: SearchResult = {
+      title: '知行小酒馆｜关注投资理财，更关注怎样更好地生活',
+      author: '有知有行',
+      feedUrl: 'https://www.ximalaya.com/album/46199233.xml',
+      source: 'podcastindex',
+    };
+
+    const querySpy = vi.spyOn(host.search, 'query').mockImplementation(async (_text, source) => {
+      if (source === 'apple') return [xyzResult];
+      return [xyzResult, xmlyResult];
+    });
+    const origResolve = host.search.resolveUrl.bind(host.search);
+    const resolveSpy = vi.spyOn(host.search, 'resolveUrl').mockImplementation(async (input, creds) => {
+      if (input === xyzResult.feedUrl) {
+        throw new MiniPodError('network', 'Feed host (feed.xyzfm.space) blocked access (HTTP 403)', {
+          details: { status: 403, reason: 'access-denied', host: 'feed.xyzfm.space' },
+        });
+      }
+      if (input === xmlyResult.feedUrl) {
+        return origResolve('https://feeds.example.org/indie-synth.xml', creds);
+      }
+      return origResolve(input, creds);
+    });
+
+    await screen.findByText('Syntax & Signal');
+    fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+    const input = await screen.findByTestId('add-search-input');
+    fireEvent.change(input, { target: { value: '知行小酒馆' } });
+
+    // Both results render their feed host alongside the author
+    expect(await screen.findByTestId('search-result-subtitle-0')).toHaveTextContent(
+      '有知有行 · feed.xyzfm.space',
+    );
+    expect(screen.getByTestId('search-result-subtitle-1')).toHaveTextContent(
+      '有知有行 · ximalaya.com',
+    );
+
+    // Tapping blocked xyzfm.space result shows 403 message + one-tap Try ximalaya.com action
+    fireEvent.click(screen.getByTestId('search-result-0'));
+    const snackbar = await screen.findByTestId('snackbar');
+    expect(snackbar).toHaveTextContent(/feed\.xyzfm\.space/);
+    expect(snackbar).toHaveTextContent(/403/);
+    const actionBtn = screen.getByTestId('snackbar-action');
+    expect(actionBtn).toHaveTextContent('ximalaya.com');
+
+    // One-tap retry opens the working mirror feed preview
+    fireEvent.click(actionBtn);
+    expect(await screen.findByTestId('feed-preview-screen')).toBeInTheDocument();
+
+    // Navigate back, re-enter query, and filter to Apple only -> no mirror in list -> offers "Search all"
+    fireEvent.click(screen.getByTestId('preview-back-btn'));
+    const inputAgain = await screen.findByTestId('add-search-input');
+    fireEvent.change(inputAgain, { target: { value: '知行小酒馆' } });
+    fireEvent.click(await screen.findByTestId('source-chip-apple'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('search-result-1')).toBeNull();
+    });
+    fireEvent.click(screen.getByTestId('search-result-0'));
+    const appleAction = await screen.findByTestId('snackbar-action');
+    expect(appleAction).toHaveTextContent(/Search all|搜全部来源|すべて検索/);
+    fireEvent.click(appleAction);
+    expect(await screen.findByTestId('search-result-subtitle-1')).toHaveTextContent('ximalaya.com');
+
+    querySpy.mockRestore();
+    resolveSpy.mockRestore();
   });
 });

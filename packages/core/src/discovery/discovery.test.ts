@@ -439,4 +439,107 @@ describe('discovery/FeedUrlResolver', () => {
       code: 'unsupported-feed',
     });
   });
+
+  it('classifies direct HTTP 403 and soft-403 redirect HTML pages as access-denied without false-positiving on normal blogs', async () => {
+    const http: HttpClient = async (req) => {
+      if (req.url === 'https://feed.xyzfm.space/j8yp8gxkmgqr') {
+        return xmlOrHtmlResp(
+          200,
+          '<!doctype html><html lang="zh-CN"><head><title>403 · 无法访问</title></head><body><h1>暂时无法访问此页面</h1><footer>403 FORBIDDEN · 访问受限</footer></body></html>',
+          {
+            contentType: 'text/html',
+            finalUrl: 'https://other-qiniu.jellow.site/FhEi1bTQcmeuFbRVwNPGOt1IxLoD.html',
+            chain: [
+              {
+                status: 302,
+                url: 'https://feed.xyzfm.space/j8yp8gxkmgqr',
+                location: 'https://other-qiniu.jellow.site/FhEi1bTQcmeuFbRVwNPGOt1IxLoD.html',
+              },
+            ],
+          },
+        );
+      }
+      if (req.url === 'https://blocked.example.com/rss.xml') {
+        return xmlOrHtmlResp(403, 'Forbidden', { finalUrl: req.url, contentType: 'text/plain' });
+      }
+      if (req.url === 'https://cf.example.com/feed.xml') {
+        return xmlOrHtmlResp(
+          200,
+          '<html><head><title>Just a moment...</title></head><body><script src="/cdn-cgi/challenge-platform/h/b"></script></body></html>',
+          { contentType: 'text/html', finalUrl: req.url },
+        );
+      }
+      if (req.url === 'https://blog.example.com/post-about-403') {
+        return xmlOrHtmlResp(
+          200,
+          '<html><head><title>Debugging HTTP 403 Errors in Production</title></head><body>An article about status codes.</body></html>',
+          { contentType: 'text/html', finalUrl: req.url },
+        );
+      }
+      return xmlOrHtmlResp(404, 'Not found', { finalUrl: req.url });
+    };
+
+    const registry = createSearcherRegistry({ http });
+    const resolver = new FeedUrlResolver({ http, registry });
+
+    await expect(resolver.resolve('https://feed.xyzfm.space/j8yp8gxkmgqr')).rejects.toMatchObject({
+      code: 'network',
+      details: {
+        status: 403,
+        reason: 'access-denied',
+        host: 'feed.xyzfm.space',
+        sourceUrl: 'https://feed.xyzfm.space/j8yp8gxkmgqr',
+      },
+    });
+
+    await expect(resolver.resolve('https://blocked.example.com/rss.xml')).rejects.toMatchObject({
+      code: 'network',
+      details: {
+        status: 403,
+        reason: 'access-denied',
+        host: 'blocked.example.com',
+      },
+    });
+
+    await expect(resolver.resolve('https://cf.example.com/feed.xml')).rejects.toMatchObject({
+      code: 'network',
+      details: {
+        status: 403,
+        reason: 'access-denied',
+        host: 'cf.example.com',
+      },
+    });
+
+    // Normal blog mentioning "403" mid-title must NOT be misclassified as access-denied
+    await expect(resolver.resolve('https://blog.example.com/post-about-403')).rejects.toMatchObject({
+      code: 'unsupported-feed',
+    });
+  });
+
+  it('retries plain http:// feeds over https:// when blocked by ATS or cleartext transport policy', async () => {
+    const requestedUrls: string[] = [];
+    const http: HttpClient = async (req) => {
+      requestedUrls.push(req.url);
+      if (req.url === 'http://www.ximalaya.com/album/46199233.xml') {
+        throw new MiniPodError(
+          'network',
+          'The resource could not be loaded because the App Transport Security policy requires the use of a secure connection.',
+        );
+      }
+      if (req.url === 'https://www.ximalaya.com/album/46199233.xml') {
+        return xmlOrHtmlResp(200, sampleRss, { finalUrl: req.url });
+      }
+      return xmlOrHtmlResp(404, 'Not found', { finalUrl: req.url });
+    };
+
+    const registry = createSearcherRegistry({ http });
+    const resolver = new FeedUrlResolver({ http, registry });
+    const res = await resolver.resolve('http://www.ximalaya.com/album/46199233.xml');
+
+    expect(res.kind).toBe('feed');
+    expect(requestedUrls).toEqual([
+      'http://www.ximalaya.com/album/46199233.xml',
+      'https://www.ximalaya.com/album/46199233.xml',
+    ]);
+  });
 });

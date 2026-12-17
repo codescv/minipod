@@ -7,7 +7,7 @@
  * - `⋮` overflow: *Import OPML…* and *Add local folder…*.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ResolveResult, SearchResult, SourceId } from '@minipod/core';
+import { isMiniPodError, type ResolveResult, type SearchResult, type SourceId } from '@minipod/core';
 import { dispatchBackNavigation } from '../../app/back';
 import { useRouteStore } from '../../app/routes';
 import { ArtworkImage, Chip, Icon, IconButton, Menu, shouldUseImageProxy, type MenuEntry } from '../../components/m3';
@@ -17,6 +17,59 @@ import { looksLikeUrlInput } from '../../lib/identity';
 import { showSnackbar } from '../../stores/snackbar';
 import { getHostViewCache } from '../../stores/view-cache';
 import { TopCharts } from './TopCharts';
+
+const LOOKUP_PLACEHOLDER_HOSTS = new Set(['itunes.apple.com', 'podcasts.apple.com']);
+const ERROR_SNACKBAR_MS = 4000;
+const ACTION_ERROR_SNACKBAR_MS = 6000;
+
+export function extractFeedDisplayHost(rawUrl: string): string | undefined {
+  try {
+    const host = new URL(rawUrl).hostname.trim().toLowerCase().replace(/^www\./, '');
+    if (!host || LOOKUP_PLACEHOLDER_HOSTS.has(host)) return undefined;
+    return host;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeTitleBase(title: string): string {
+  const trimmed = title.trim().toLowerCase();
+  const base = trimmed.split(/[｜|—–:：（(]|\s+-\s+/)[0]?.trim() ?? trimmed;
+  return base.replace(/\s+/g, ' ');
+}
+
+export function findAlternativeSearchResult(
+  clicked: SearchResult,
+  candidates: readonly SearchResult[],
+): SearchResult | undefined {
+  const clickedHost = extractFeedDisplayHost(clicked.feedUrl);
+  const clickedBase = normalizeTitleBase(clicked.title);
+  const clickedFull = clicked.title.trim().toLowerCase();
+  if (clickedBase.length < 2) return undefined;
+
+  for (const cand of candidates) {
+    if (cand.feedUrl === clicked.feedUrl) continue;
+    const candHost = extractFeedDisplayHost(cand.feedUrl);
+    if (clickedHost && candHost && candHost === clickedHost) continue;
+    const candBase = normalizeTitleBase(cand.title);
+    const candFull = cand.title.trim().toLowerCase();
+    if (
+      candBase === clickedBase ||
+      (candBase.length >= 2 && (clickedFull.includes(candBase) || candFull.includes(clickedBase)))
+    ) {
+      return cand;
+    }
+  }
+  return undefined;
+}
+
+function getAccessDeniedHost(err: unknown, fallbackUrl: string): string | undefined {
+  if (!isMiniPodError(err)) return undefined;
+  const isDenied = err.details?.['reason'] === 'access-denied' || err.details?.['status'] === 403;
+  if (!isDenied) return undefined;
+  const detailHost = typeof err.details?.['host'] === 'string' ? err.details['host'].trim() : '';
+  return detailHost || extractFeedDisplayHost(fallbackUrl) || fallbackUrl;
+}
 
 const SOURCE_CHIPS: readonly {
   readonly id: SourceId;
@@ -53,6 +106,25 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
 
   const inputRef = useRef<HTMLInputElement>(null);
   const autoResolvedInitialRef = useRef<string | null>(null);
+  const resolvingRef = useRef(false);
+  const resultsRef = useRef<readonly SearchResult[]>(results);
+  resultsRef.current = results;
+  const sourceRef = useRef<SourceId>(source);
+  sourceRef.current = source;
+
+  const handleSelectSource = useCallback(
+    (nextSource: SourceId) => {
+      setSource(nextSource);
+      const q = input.trim();
+      if (q) {
+        const cached = getHostViewCache(host).searchResultsByKey.get(`${nextSource}::${q}`);
+        if (cached !== undefined) {
+          setResults(cached);
+        }
+      }
+    },
+    [host, input],
+  );
 
   const routeResolveResult = useCallback(
     (rawUrl: string, res: ResolveResult) => {
@@ -79,21 +151,55 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
   );
 
   const handleResolveUrl = useCallback(
-    async (rawUrl: string) => {
+    async (rawUrl: string, clickedItem?: SearchResult) => {
       const trimmed = rawUrl.trim();
-      if (!trimmed || resolving) return;
+      if (!trimmed || resolvingRef.current) return;
+      resolvingRef.current = true;
       setResolving(true);
       try {
         const res = await host.search.resolveUrl(trimmed);
         routeResolveResult(trimmed, res);
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        showSnackbar(msg);
+        const blockedHost = getAccessDeniedHost(err, trimmed);
+        if (blockedHost) {
+          const msg = t('add.feedAccessDenied', { host: blockedHost });
+          const alt = clickedItem ? findAlternativeSearchResult(clickedItem, resultsRef.current) : undefined;
+          if (alt) {
+            const altHost = extractFeedDisplayHost(alt.feedUrl) ?? alt.source;
+            showSnackbar(msg, {
+              tone: 'error',
+              durationMs: ACTION_ERROR_SNACKBAR_MS,
+              action: {
+                label: t('add.tryAlternativeHost', { host: altHost }),
+                run: () => {
+                  void handleResolveUrl(alt.feedUrl, alt);
+                },
+              },
+            });
+          } else if (clickedItem && sourceRef.current !== 'combined') {
+            showSnackbar(msg, {
+              tone: 'error',
+              durationMs: ACTION_ERROR_SNACKBAR_MS,
+              action: {
+                label: t('add.searchAllSources'),
+                run: () => {
+                  handleSelectSource('combined');
+                },
+              },
+            });
+          } else {
+            showSnackbar(msg, { tone: 'error', durationMs: ERROR_SNACKBAR_MS });
+          }
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          showSnackbar(msg, { tone: 'error', durationMs: ERROR_SNACKBAR_MS });
+        }
       } finally {
+        resolvingRef.current = false;
         setResolving(false);
       }
     },
-    [host, resolving, routeResolveResult],
+    [handleSelectSource, host, routeResolveResult, t],
   );
 
   useEffect(() => {
@@ -112,20 +218,6 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
 
   const trimmed = input.trim();
   const isUrlLike = looksLikeUrlInput(trimmed);
-
-  const handleSelectSource = useCallback(
-    (nextSource: SourceId) => {
-      setSource(nextSource);
-      const q = input.trim();
-      if (q) {
-        const cached = getHostViewCache(host).searchResultsByKey.get(`${nextSource}::${q}`);
-        if (cached !== undefined) {
-          setResults(cached);
-        }
-      }
-    },
-    [host, input],
-  );
 
   // Debounced federated search when input is non-empty text
   useEffect(() => {
@@ -287,55 +379,61 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }} data-testid="add-results-list">
-              {results.map((item, idx) => (
-                <button
-                  key={`${item.source}-${item.feedUrl}-${idx}`}
-                  type="button"
-                  className="m-result-row"
-                  data-testid={`search-result-${idx}`}
-                  onClick={() => {
-                    void handleResolveUrl(item.feedUrl);
-                  }}
-                >
-                  <ArtworkImage
-                    src={item.imageUrl}
-                    allowProxyFallback={shouldUseImageProxy(host.info.platform)}
-                    className="m-result-row__cover"
-                    loading="lazy"
-                    placeholder={
-                      <div className="m-result-row__cover" style={{ display: 'grid', placeItems: 'center' }}>
-                        <Icon name="podcasts" size={22} />
-                      </div>
-                    }
-                  />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div
-                      style={{
-                        font: 'var(--md-sys-typescale-title-small)',
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {item.title}
-                    </div>
-                    {item.author && (
+              {results.map((item, idx) => {
+                const feedHost = extractFeedDisplayHost(item.feedUrl);
+                const subtitle =
+                  item.author && feedHost ? `${item.author} · ${feedHost}` : item.author || feedHost;
+                return (
+                  <button
+                    key={`${item.source}-${item.feedUrl}-${idx}`}
+                    type="button"
+                    className="m-result-row"
+                    data-testid={`search-result-${idx}`}
+                    onClick={() => {
+                      void handleResolveUrl(item.feedUrl, item);
+                    }}
+                  >
+                    <ArtworkImage
+                      src={item.imageUrl}
+                      allowProxyFallback={shouldUseImageProxy(host.info.platform)}
+                      className="m-result-row__cover"
+                      loading="lazy"
+                      placeholder={
+                        <div className="m-result-row__cover" style={{ display: 'grid', placeItems: 'center' }}>
+                          <Icon name="podcasts" size={22} />
+                        </div>
+                      }
+                    />
+                    <div style={{ flex: 1, minWidth: 0 }}>
                       <div
                         style={{
-                          font: 'var(--md-sys-typescale-body-small)',
-                          color: 'var(--md-sys-color-on-surface-variant)',
+                          font: 'var(--md-sys-typescale-title-small)',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap',
                         }}
                       >
-                        {item.author}
+                        {item.title}
                       </div>
-                    )}
-                  </div>
-                  <span className="m-pill-badge">{item.source}</span>
-                </button>
-              ))}
+                      {subtitle && (
+                        <div
+                          data-testid={`search-result-subtitle-${idx}`}
+                          style={{
+                            font: 'var(--md-sys-typescale-body-small)',
+                            color: 'var(--md-sys-color-on-surface-variant)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {subtitle}
+                        </div>
+                      )}
+                    </div>
+                    <span className="m-pill-badge">{item.source}</span>
+                  </button>
+                );
+              })}
             </div>
           )}
         </>

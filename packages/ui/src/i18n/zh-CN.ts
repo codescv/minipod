@@ -109,6 +109,9 @@ export const zhCN = {
   'add.topCharts': '热门播客',
   'add.country': '国家/地区',
   'add.noChartData': 'iTunes 暂无该国家/地区的榜单数据',
+  'add.feedAccessDenied': '订阅源 {host} 拒绝访问（403 / IP 受限），请尝试其他来源',
+  'add.tryAlternativeHost': '改试 {host}',
+  'add.searchAllSources': '搜全部来源',
 
   'preview.title': '订阅源预览',
   'preview.subscribe': '订阅',

@@ -84,7 +84,7 @@ import { SettingsStore } from '../settings/store';
 import { NodeSyncService } from '../sync/scheduler-host';
 import { applyNodeUpdate, checkNodeUpdate } from '../updater/self-updater';
 
-export const MINIPOD_VERSION = '0.1.46';
+export const MINIPOD_VERSION = '0.1.47';
 
 const DESKTOP_CAPABILITIES: HostCapabilities = {
   nativeAudio: false,
