@@ -113,6 +113,7 @@ function useLongPressHandlers({
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const startPosRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
   const longPressedRef = useRef(false);
+  const longPressAtRef = useRef(0);
 
   const clearTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -136,6 +137,7 @@ function useLongPressHandlers({
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
         longPressedRef.current = true;
+        longPressAtRef.current = Date.now();
         // v0.1.25: drop any Android WebView long-press selection before the menu portals in.
         clearTextSelection();
         onContext(x, y);
@@ -155,7 +157,6 @@ function useLongPressHandlers({
     },
     onPointerCancel: () => {
       clearTimer();
-      longPressedRef.current = false;
     },
     onTouchEnd: (e: ReactTouchEvent<HTMLElement>) => {
       clearTimer();
@@ -181,6 +182,9 @@ function useLongPressHandlers({
       e.stopPropagation();
       clearTimer();
       clearTextSelection();
+      if (longPressedRef.current && Date.now() - longPressAtRef.current < 600) {
+        return;
+      }
       onContext(e.clientX, e.clientY);
     },
     onKeyDown: (e: ReactKeyboardEvent<HTMLElement>) => {

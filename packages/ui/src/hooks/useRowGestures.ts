@@ -79,6 +79,7 @@ export function useRowGestures({
   const touchActiveRef = useRef(false);
   const recentTouchEndRef = useRef(false);
   const longPressedRef = useRef(false);
+  const longPressAtRef = useRef(0);
   const suppressClickRef = useRef(false);
   const didSwipeRef = useRef(false);
   /** Current gesture became a vertical scroll: skip all swipe / long-press math until it ends. */
@@ -211,6 +212,7 @@ export function useRowGestures({
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
         longPressedRef.current = true;
+        longPressAtRef.current = Date.now();
         pointerStartRef.current = null;
         touchStartRef.current = null;
         detachWindowListeners();
@@ -276,7 +278,9 @@ export function useRowGestures({
     },
 
     onPointerCancel: () => {
-      longPressedRef.current = false;
+      // Preserve `longPressedRef` if the 450 ms long-press already fired: iOS WKWebView can fire
+      // `pointercancel` while the finger is still held down, and clearing the flag would let the
+      // subsequent `touchend` / synthetic `click` slip through.
       finishPointerAt(undefined, undefined, true);
     },
 
@@ -378,7 +382,6 @@ export function useRowGestures({
       touchStartRef.current = null;
       pointerStartRef.current = null;
       touchActiveRef.current = false;
-      longPressedRef.current = false;
       resetSwipeVisual();
     },
 
@@ -402,6 +405,9 @@ export function useRowGestures({
       pointerStartRef.current = null;
       resetSwipeVisual();
       clearTextSelection();
+      if (longPressedRef.current && Date.now() - longPressAtRef.current < 600) {
+        return;
+      }
       callbacksRef.current.onContext(e.clientX, e.clientY);
     },
 

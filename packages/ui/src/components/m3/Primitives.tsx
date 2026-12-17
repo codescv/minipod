@@ -351,10 +351,28 @@ export interface MenuEntry {
 }
 
 const VIEWPORT_MARGIN_PX = 8;
+/** Covers delayed iOS WKWebView compatibility mouse/click events after a long-press touch release. */
+const GHOST_MOUSE_SUPPRESS_MS = 700;
+/** Minimum scroll delta (px) to dismiss an open ContextMenu before a new pointerdown begins. */
+const SCROLL_DISMISS_THRESHOLD_PX = 12;
 
 function clampCoord(val: number, maxVal: number): number {
   const safeVal = Number.isFinite(val) ? val : VIEWPORT_MARGIN_PX;
   return Math.max(VIEWPORT_MARGIN_PX, Math.min(safeVal, Math.max(VIEWPORT_MARGIN_PX, maxVal)));
+}
+
+function readScrollOffset(target: EventTarget): { readonly x: number; readonly y: number } | null {
+  if (typeof window !== 'undefined' && target === window) {
+    return { x: window.scrollX, y: window.scrollY };
+  }
+  if (typeof document !== 'undefined' && target === document) {
+    const el = document.scrollingElement;
+    return el ? { x: el.scrollLeft, y: el.scrollTop } : { x: 0, y: 0 };
+  }
+  if (typeof HTMLElement !== 'undefined' && target instanceof HTMLElement) {
+    return { x: target.scrollLeft, y: target.scrollTop };
+  }
+  return null;
 }
 
 export function Menu({
@@ -523,6 +541,8 @@ export interface ContextMenuProps {
 
 export function ContextMenu({ open, x, y, onClose, items, testId }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   // v0.1.25: the menu portals under the still-pressed finger after a long press; clear any
   // selection Android WebView already started so no handles appear on the menu items.
@@ -556,10 +576,10 @@ export function ContextMenu({ open, x, y, onClose, items, testId }: ContextMenuP
   useEffect(() => {
     if (!open) return;
     return registerBackInterceptor(() => {
-      onClose();
+      onCloseRef.current();
       return true;
     });
-  }, [open, onClose]);
+  }, [open]);
 
   useLayoutEffect(() => {
     if (!open || !menuRef.current) return;
@@ -582,39 +602,144 @@ export function ContextMenu({ open, x, y, onClose, items, testId }: ContextMenuP
 
   useEffect(() => {
     if (!open) return;
+    const hasPointerEvents = typeof window !== 'undefined' && 'PointerEvent' in window;
+    let hasSeenNewPress = false;
+    let suppressGhostMouseUntil = 0;
+
+    // Snapshot scroll offsets at open time so tiny iOS WKWebView thumb-roll micro-scrolls
+    // (< 12 px) on finger lift do not immediately dismiss the just-opened menu.
+    const scrollOrigins = new WeakMap<EventTarget, { readonly x: number; readonly y: number }>();
+    const snapshotScroll = (target: EventTarget | null) => {
+      if (!target) return;
+      const pos = readScrollOffset(target);
+      if (pos) scrollOrigins.set(target, pos);
+    };
+    if (typeof window !== 'undefined') snapshotScroll(window);
+    if (typeof document !== 'undefined') {
+      snapshotScroll(document);
+      snapshotScroll(document.scrollingElement);
+      for (const el of document.querySelectorAll('.m-shell__stage, .m-side-sheet__body')) {
+        snapshotScroll(el);
+      }
+    }
+
+    const armGhostMouseSuppression = () => {
+      suppressGhostMouseUntil = Date.now() + GHOST_MOUSE_SUPPRESS_MS;
+    };
+
     const onOutsideDown = (e: Event) => {
-      const target = e.target as Node | null;
-      if (target && !menuRef.current?.contains(target)) {
-        onClose();
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    const onScroll = (e: Event) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+      if (e.type === 'mousedown' && !hasSeenNewPress && Date.now() < suppressGhostMouseUntil) {
         return;
       }
-      onClose();
+      const target = e.target as Node | null;
+      if (target && !menuRef.current?.contains(target)) {
+        onCloseRef.current();
+      }
     };
-    const onResize = () => onClose();
+
+    // Any fresh press after the menu opened belongs to a new user gesture (selecting a menu item
+    // or tapping outside to dismiss), so lift ghost-mouse suppression immediately.
+    const onNewPressCapture = () => {
+      hasSeenNewPress = true;
+      suppressGhostMouseUntil = 0;
+    };
+
+    // On iOS WKWebView, releasing the finger that triggered a 450 ms long-press can still emit
+    // delayed compatibility `mousedown` -> `mouseup` -> `click` events. Because the menu portals
+    // right at `(x, y)` under the finger, those ghost events either hit outside (dismissing via
+    // `mousedown`) or land on the menu item under the finger (silently firing `onClick` and
+    // closing the menu). Suppress them until the user starts a new press or the window expires.
+    const onTouchEndCapture = (e: TouchEvent) => {
+      if (hasSeenNewPress) return;
+      if (e.cancelable) {
+        e.preventDefault();
+      }
+      armGhostMouseSuppression();
+    };
+
+    const onTouchCancelCapture = () => {
+      if (hasSeenNewPress) return;
+      armGhostMouseSuppression();
+    };
+
+    const onPointerEndCapture = (e: PointerEvent) => {
+      if (hasSeenNewPress) return;
+      if (e.pointerType === 'touch') {
+        armGhostMouseSuppression();
+      }
+    };
+
+    const onClickCapture = (e: MouseEvent) => {
+      if (!hasSeenNewPress && Date.now() < suppressGhostMouseUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    const onKey = (e: KeyboardEvent) => {
+      suppressGhostMouseUntil = 0;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+
+    const onScroll = (e: Event) => {
+      const target = e.target;
+      if (menuRef.current && target instanceof Node && menuRef.current.contains(target)) {
+        return;
+      }
+      if (!hasSeenNewPress && target) {
+        const pos = readScrollOffset(target);
+        if (pos) {
+          const origin = scrollOrigins.get(target);
+          if (!origin) {
+            scrollOrigins.set(target, pos);
+            return;
+          }
+          if (Math.hypot(pos.x - origin.x, pos.y - origin.y) < SCROLL_DISMISS_THRESHOLD_PX) {
+            return;
+          }
+        }
+      }
+      onCloseRef.current();
+    };
+
+    const onResize = () => onCloseRef.current();
+
+    window.addEventListener('pointerdown', onNewPressCapture, true);
+    window.addEventListener('touchstart', onNewPressCapture, true);
+    window.addEventListener('touchend', onTouchEndCapture, { capture: true, passive: false });
+    window.addEventListener('touchcancel', onTouchCancelCapture, true);
+    window.addEventListener('pointerup', onPointerEndCapture, true);
+    window.addEventListener('pointercancel', onPointerEndCapture, true);
+    window.addEventListener('click', onClickCapture, true);
 
     document.addEventListener('pointerdown', onOutsideDown);
-    document.addEventListener('mousedown', onOutsideDown);
+    if (!hasPointerEvents) {
+      document.addEventListener('mousedown', onOutsideDown);
+    }
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onResize);
     return () => {
+      window.removeEventListener('pointerdown', onNewPressCapture, true);
+      window.removeEventListener('touchstart', onNewPressCapture, true);
+      window.removeEventListener('touchend', onTouchEndCapture, true);
+      window.removeEventListener('touchcancel', onTouchCancelCapture, true);
+      window.removeEventListener('pointerup', onPointerEndCapture, true);
+      window.removeEventListener('pointercancel', onPointerEndCapture, true);
+      window.removeEventListener('click', onClickCapture, true);
+
       document.removeEventListener('pointerdown', onOutsideDown);
-      document.removeEventListener('mousedown', onOutsideDown);
+      if (!hasPointerEvents) {
+        document.removeEventListener('mousedown', onOutsideDown);
+      }
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onResize);
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
