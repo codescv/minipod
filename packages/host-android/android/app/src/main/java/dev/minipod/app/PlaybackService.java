@@ -57,6 +57,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -204,6 +205,15 @@ public class PlaybackService extends MediaSessionService {
     private boolean positionFromSeek = false;
     /** Suppresses intermediate `media-state` emissions during `stopPlayback()` teardown. */
     private final StateEmissionGate stateEmissionGate = new StateEmissionGate();
+    /** `sessionId` + monotonic `stateSeq` stamped on every live state object (stale-backlog guard). */
+    private final NativeStateSequence stateSequence = new NativeStateSequence();
+    /** Programmatic resume `seekTo()` after an auto-advance (never reported as a user seek). */
+    private final InternalSeekGuard internalSeekGuard = new InternalSeekGuard();
+    /**
+     * Episodes of the current playlist that finished naturally (Media3 auto-advanced past them and
+     * the completion was journaled). `onPlayerError` never re-activates one of them.
+     */
+    private final Set<String> autoCompletedInPlaylist = new HashSet<>();
 
     // Sleep timer state (main thread only)
     private String sleepMode = "off"; // "off" | "minutes" | "endOfEpisode" | "endOfChapter"
@@ -815,6 +825,8 @@ public class PlaybackService extends MediaSessionService {
         activeTrackSpec = spec;
         primaryTrackSpec = spec;
         positionFromSeek = false;
+        internalSeekGuard.clear();
+        autoCompletedInPlaylist.clear();
         lastKnownPositionMs = spec.startMs;
         lastKnownDurationMs = spec.durationMs > 0 ? spec.durationMs : 0L;
         if (spec.durationMs > 0) {
@@ -985,6 +997,8 @@ public class PlaybackService extends MediaSessionService {
                 lastKnownDurationMs = 0L;
                 lastKnownPositionMs = 0L;
                 positionFromSeek = false;
+                internalSeekGuard.clear();
+                autoCompletedInPlaylist.clear();
                 clearLastTrack(null);
                 clearPersistedQueue();
             },
@@ -1025,6 +1039,10 @@ public class PlaybackService extends MediaSessionService {
             obj.put("durationMs", durMs);
         }
         obj.put("speed", speed);
+        // Live payloads only (never the static `readSavedIdleState`): lets the WebView drop a stale
+        // backlog of queued background emissions (see `NativeStateSequence`).
+        obj.put("sessionId", stateSequence.sessionId());
+        obj.put("stateSeq", stateSequence.next());
         return obj;
     }
 
@@ -1184,6 +1202,12 @@ public class PlaybackService extends MediaSessionService {
         // while `activeEpisodeKey` still names the previous item).
         if (oldPosition.mediaItemIndex != newPosition.mediaItemIndex) return;
         if (player.getPlaybackState() == Player.STATE_ENDED) return;
+        // Our own resume seek right after an auto-advance (`onMediaItemTransition`): not a user seek.
+        if (internalSeekGuard.consume(
+                activeEpisodeKey, newPosition.positionMs, SystemClock.elapsedRealtime())) {
+            lastKnownPositionMs = Math.max(0L, newPosition.positionMs);
+            return;
+        }
 
         lastKnownPositionMs = Math.max(0L, newPosition.positionMs);
         positionFromSeek = true;
@@ -1294,13 +1318,16 @@ public class PlaybackService extends MediaSessionService {
             String nextKey = mediaItem.mediaId;
             String prevKey = activeEpisodeKey;
             if (nextKey != null && !nextKey.equals(prevKey)) {
-                // A different episode: an explicit seek on the previous one no longer applies.
+                // A different episode: an explicit seek on the previous one no longer applies, and
+                // neither does a still-armed internal resume seek (re-armed below when needed).
                 positionFromSeek = false;
+                internalSeekGuard.clear();
             }
 
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && prevKey != null && !prevKey.equals(nextKey)) {
                 long prevDur = durationHintByEpisodeKey.getOrDefault(prevKey, lastKnownDurationMs);
                 appendCompletedJournal(prevKey, prevDur);
+                autoCompletedInPlaylist.add(prevKey);
 
                 // If sleep timer was set to `endOfEpisode`, suppress auto-advance and pause cleanly!
                 if ("endOfEpisode".equals(sleepMode)) {
@@ -1312,7 +1339,7 @@ public class PlaybackService extends MediaSessionService {
                     adoptQueuedSpec(nextKey);
                     Long resumeStart = startMsByEpisodeKey.get(nextKey);
                     if (resumeStart != null && resumeStart > 0L) {
-                        player.seekTo(resumeStart);
+                        seekInternally(nextKey, resumeStart);
                     }
                     writeCurrentCheckpoint();
                     acquireFlushWakeLock();
@@ -1333,7 +1360,7 @@ public class PlaybackService extends MediaSessionService {
                 lastKnownDurationMs = durationHintByEpisodeKey.getOrDefault(nextKey, 0L);
                 Long resumeStart = startMsByEpisodeKey.get(nextKey);
                 if (resumeStart != null && resumeStart > 0L) {
-                    player.seekTo(resumeStart);
+                    seekInternally(nextKey, resumeStart);
                 }
                 writeCurrentCheckpoint();
 
@@ -1348,6 +1375,11 @@ public class PlaybackService extends MediaSessionService {
                 activeEpisodeKey = nextKey;
                 adoptQueuedSpec(nextKey);
                 lastKnownDurationMs = durationHintByEpisodeKey.getOrDefault(nextKey, 0L);
+                if (!nextKey.equals(prevKey)) {
+                    // Notification / controller "next" (or a playlist change) switched episodes:
+                    // keep `KEY_CURRENT` / `KEY_LAST_TRACK` on the new episode, never the old one.
+                    writeCurrentCheckpoint();
+                }
                 emitCurrentState();
             }
         }
@@ -1359,17 +1391,27 @@ public class PlaybackService extends MediaSessionService {
 
             // A later (remote) playlist item failed while pre-buffering/transitioning after a local
             // file: drop the trailing items so the local item is not poisoned by the network error.
+            // Never re-activate a primary episode that already finished naturally (it was journaled
+            // as completed): the next `media-state` would flip the UI back to it.
             TrackSpec primary = primaryTrackSpec;
-            if (primary != null
-                && "file".equals(primary.sourceKind)
-                && player != null
-                && player.getCurrentMediaItemIndex() > 0
-                && player.getMediaItemCount() > 1) {
+            if (player != null) {
+                int currentIndex = player.getCurrentMediaItemIndex();
+                int itemCount = player.getMediaItemCount();
+                PlayerErrorRecovery.Action action = PlayerErrorRecovery.decide(
+                    primary != null,
+                    primary != null && "file".equals(primary.sourceKind),
+                    primary != null && autoCompletedInPlaylist.contains(primary.episodeKey),
+                    currentIndex,
+                    itemCount);
                 try {
-                    player.removeMediaItems(1, player.getMediaItemCount());
-                    activeEpisodeKey = primary.episodeKey;
-                    activeTrackSpec = primary;
-                    applyWakeModeFor(primary);
+                    if (action == PlayerErrorRecovery.Action.REVERT_TO_PRIMARY) {
+                        player.removeMediaItems(1, itemCount);
+                        activeEpisodeKey = primary.episodeKey;
+                        activeTrackSpec = primary;
+                        applyWakeModeFor(primary);
+                    } else if (action == PlayerErrorRecovery.Action.STRIP_AFTER_CURRENT) {
+                        player.removeMediaItems(currentIndex + 1, itemCount);
+                    }
                 } catch (Exception ignored) {
                     // ignore
                 }
@@ -1494,6 +1536,18 @@ public class PlaybackService extends MediaSessionService {
     private void scheduleTicks() {
         MAIN_HANDLER.removeCallbacks(tickRunnable);
         MAIN_HANDLER.postDelayed(tickRunnable, STATE_TICK_MS);
+    }
+
+    /**
+     * Programmatic seek of the freshly auto-advanced {@code episodeKey} to its resume position: the
+     * resulting seek discontinuity is consumed by {@link #internalSeekGuard} instead of being
+     * reported (and checkpointed) as an explicit user seek.
+     */
+    private void seekInternally(String episodeKey, long positionMs) {
+        if (player == null) return;
+        internalSeekGuard.arm(episodeKey, positionMs, SystemClock.elapsedRealtime());
+        player.seekTo(positionMs);
+        lastKnownPositionMs = Math.max(0L, positionMs);
     }
 
     /**
@@ -1767,6 +1821,8 @@ public class PlaybackService extends MediaSessionService {
         primaryTrackSpec = spec;
         activeEpisodeKey = spec.episodeKey;
         positionFromSeek = false;
+        internalSeekGuard.clear();
+        autoCompletedInPlaylist.clear();
         lastKnownDurationMs = plan.durationMs;
         if (plan.durationMs > 0L) {
             durationHintByEpisodeKey.put(spec.episodeKey, plan.durationMs);

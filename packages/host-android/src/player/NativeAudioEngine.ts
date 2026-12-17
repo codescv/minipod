@@ -39,6 +39,16 @@ export interface NativeAudioEngineOptions {
   readonly onNativeActivity?: () => void;
   /** Invoked when pause/ended arrives while `!isVisible()` inside the 15s native wake lock. */
   readonly onHiddenFlushNeeded?: (reason: 'paused' | 'ended') => void;
+  /**
+   * Classifies an autonomous advance inferred from a native `media-state` (no `media-ended` seen):
+   * resolves `true` when the native journal recorded `from` as finished. When provided, the
+   * `nativeAdvanced` event of such an inferred advance is emitted once this resolves, flagged
+   * `completed` accordingly, so a background auto-advance whose `media-ended` was missed (or whose
+   * newer state raced the foreground journal peek) is never mistaken for a notification "next"
+   * skip that defers the finished episode to the queue tail. The engine snapshot / `state` event
+   * are never delayed.
+   */
+  readonly resolveAdvanceCompletion?: (from: EpisodeKey) => Promise<boolean>;
 }
 
 function clampSpeed(speed: number): number {
@@ -80,6 +90,9 @@ export class NativeAudioEngine implements PlayerEngine {
   private readonly isVisible: () => boolean;
   private readonly onNativeActivity?: () => void;
   private readonly onHiddenFlushNeeded?: (reason: 'paused' | 'ended') => void;
+  private readonly resolveAdvanceCompletion?: (from: EpisodeKey) => Promise<boolean>;
+  /** Serializes deferred `nativeAdvanced` emissions (see `resolveAdvanceCompletion`) in order. */
+  private advanceChain: Promise<void> = Promise.resolve();
   private readonly listeners = new Set<(event: PlayerEvent) => void>();
   private readonly handles: PluginListenerHandle[] = [];
 
@@ -129,6 +142,15 @@ export class NativeAudioEngine implements PlayerEngine {
     | { readonly kind: 'stop'; readonly seq: number }
     | { readonly kind: 'load'; readonly seq: number; readonly episodeKey: EpisodeKey }
     | null = null;
+  /**
+   * Native engine instance (`sessionId`) and highest `stateSeq` of the last applied native state
+   * payload. A payload of the same session with a lower `stateSeq` is a stale backlog entry (e.g.
+   * background `media-state(A)` evaluations draining after the foreground `getState()` already
+   * returned the auto-advanced `B`) and is dropped. Payloads without these fields (older natives,
+   * saved idle states, test mocks) are always accepted.
+   */
+  private lastNativeSessionId: string | undefined;
+  private lastNativeStateSeq: number | undefined;
 
   constructor(options: NativeAudioEngineOptions) {
     this.plugin = options.plugin;
@@ -140,6 +162,9 @@ export class NativeAudioEngine implements PlayerEngine {
     }
     if (options.onHiddenFlushNeeded !== undefined) {
       this.onHiddenFlushNeeded = options.onHiddenFlushNeeded;
+    }
+    if (options.resolveAdvanceCompletion !== undefined) {
+      this.resolveAdvanceCompletion = options.resolveAdvanceCompletion;
     }
 
     void this.attachListeners();
@@ -162,7 +187,13 @@ export class NativeAudioEngine implements PlayerEngine {
     try {
       const seq = this.opSeq;
       const initial = await this.plugin.media.getState();
-      if (!this.disposed && initial.episodeKey && this.opSeq === seq && this.pendingOp === null) {
+      if (
+        !this.disposed &&
+        initial.episodeKey &&
+        this.opSeq === seq &&
+        this.pendingOp === null &&
+        this.acceptNativeSeq(initial)
+      ) {
         this.requestedEpisodeKey = initial.episodeKey;
         this.applySnapshotFromPayload(initial, false);
         // Publish the adopted native state (bc737679): subscribers (usePlayer) mounted before this
@@ -188,11 +219,47 @@ export class NativeAudioEngine implements PlayerEngine {
   }
 
   /**
+   * Whether a native state payload is current with respect to `sessionId` / `stateSeq` (records it
+   * when it is). Equal sequence numbers are accepted: `PlaybackService.loadTrack()` emits the same
+   * state object it returns as the `load()` result.
+   */
+  private acceptNativeSeq(payload: NativeMediaStatePayload): boolean {
+    const sessionId = payload.sessionId;
+    const stateSeq = payload.stateSeq;
+    if (
+      typeof sessionId !== 'string' ||
+      sessionId === '' ||
+      typeof stateSeq !== 'number' ||
+      !Number.isFinite(stateSeq)
+    ) {
+      return true;
+    }
+    if (
+      sessionId === this.lastNativeSessionId &&
+      this.lastNativeStateSeq !== undefined &&
+      stateSeq < this.lastNativeStateSeq
+    ) {
+      return false;
+    }
+    this.lastNativeSessionId = sessionId;
+    this.lastNativeStateSeq = stateSeq;
+    return true;
+  }
+
+  /**
    * Applies a native state payload. Returns `true` when it is a real state change (episode,
    * play/pause, buffering, speed, duration, seek, autonomous advance) rather than a plain
    * position tick while playing.
+   *
+   * `completedKeys` (foreground catch-up only): episodes the native journal recorded as finished.
+   * An autonomous advance away from one of them is a natural completion whose `media-ended` was
+   * missed while the WebView was frozen, so `nativeAdvanced` is flagged `completed: true`.
    */
-  private applySnapshotFromPayload(payload: NativeMediaStatePayload, emitEvents: boolean): boolean {
+  private applySnapshotFromPayload(
+    payload: NativeMediaStatePayload,
+    emitEvents: boolean,
+    completedKeys?: ReadonlySet<EpisodeKey>,
+  ): boolean {
     const prev = this.snapshot;
     const rawPosMs = Math.max(0, Math.trunc(Number.isFinite(payload.positionMs) ? payload.positionMs : 0));
     const seeked = payload.seeked === true && payload.episodeKey !== undefined;
@@ -266,11 +333,7 @@ export class NativeAudioEngine implements PlayerEngine {
     if (!emitEvents) return stateChanged;
 
     if (autonomousAdvance && prev.episodeKey && next.episodeKey) {
-      this.emit({
-        type: 'nativeAdvanced',
-        from: prev.episodeKey,
-        to: next.episodeKey,
-      });
+      this.emitInferredAdvance(prev.episodeKey, next.episodeKey, completedKeys);
     }
 
     if (stateChanged) {
@@ -294,6 +357,48 @@ export class NativeAudioEngine implements PlayerEngine {
   }
 
   /**
+   * Emits `nativeAdvanced` for an advance inferred from a native state payload: synchronously when
+   * the caller already knows the completed episodes (or no classifier is configured), otherwise
+   * once `resolveAdvanceCompletion` classified it (in order, dropped when a newer episode-changing
+   * command superseded it meanwhile).
+   */
+  private emitInferredAdvance(
+    from: EpisodeKey,
+    to: EpisodeKey,
+    completedKeys: ReadonlySet<EpisodeKey> | undefined,
+  ): void {
+    const emitAdvance = (completed: boolean): void => {
+      this.emit(
+        completed
+          ? { type: 'nativeAdvanced', from, to, completed: true }
+          : { type: 'nativeAdvanced', from, to },
+      );
+    };
+    if (completedKeys?.has(from) === true) {
+      emitAdvance(true);
+      return;
+    }
+    const resolve = this.resolveAdvanceCompletion;
+    if (completedKeys !== undefined || resolve === undefined) {
+      emitAdvance(false);
+      return;
+    }
+    const seq = this.opSeq;
+    this.advanceChain = this.advanceChain
+      .then(async () => {
+        let completed = false;
+        try {
+          completed = await resolve(from);
+        } catch {
+          completed = false;
+        }
+        if (this.disposed || this.opSeq !== seq) return;
+        emitAdvance(completed);
+      })
+      .catch(() => undefined);
+  }
+
+  /**
    * Keeps `lastLoadedItem.startMs` at the latest known position of that episode. A `0` is only
    * adopted for an explicit seek (e.g. lock-screen Rewind -10 s from 0:06), never for a transient
    * idle/reset state.
@@ -310,7 +415,12 @@ export class NativeAudioEngine implements PlayerEngine {
     if (episodeKey === undefined) return;
     if (this.lastLoadedItem?.episodeKey === episodeKey) return;
     const queued = this.lastQueueItems.find((q) => q.episodeKey === episodeKey);
-    if (!queued) return;
+    if (!queued) {
+      // Unknown (unqueued) episode: never let a later `play()` after a service reset reload the
+      // previous episode instead (`play()` then trusts the native result and the UI reloads).
+      this.lastLoadedItem = null;
+      return;
+    }
     this.lastLoadedItem = {
       episodeKey: queued.episodeKey,
       source: queued.source,
@@ -340,6 +450,7 @@ export class NativeAudioEngine implements PlayerEngine {
 
   private handleNativeState(payload: NativeMediaStatePayload): void {
     if (this.disposed) return;
+    if (!this.acceptNativeSeq(payload)) return;
     if (this.isStaleDuringPendingOp(payload)) return;
     let effective = payload;
     const completed = this.completedEpisodeKey;
@@ -377,14 +488,35 @@ export class NativeAudioEngine implements PlayerEngine {
     this.pendingSeek = null;
 
     if (payload.autoAdvancedTo) {
-      this.requestedEpisodeKey = payload.autoAdvancedTo;
-      this.adoptQueuedItem(payload.autoAdvancedTo);
+      const nextKey = payload.autoAdvancedTo;
+      this.requestedEpisodeKey = nextKey;
+      this.completedEpisodeKey = null;
+      this.adoptQueuedItem(nextKey);
+      // The native player already plays `nextKey`: never let `getSnapshot()` (and the UI) linger on
+      // the finished episode's key / position / duration until the next native tick, which may
+      // only arrive much later while the WebView is throttled in the background.
+      const advancedState = this.snapshot.episodeKey !== nextKey;
+      if (advancedState) {
+        const adopted = this.lastLoadedItem?.episodeKey === nextKey ? this.lastLoadedItem : null;
+        const durationMs = adopted?.metadata.durationMs;
+        this.snapshot = {
+          episodeKey: nextKey,
+          playing: this.snapshot.playing,
+          buffering: false,
+          positionMs: Math.max(0, Math.trunc(adopted?.startMs ?? 0)),
+          speed: this.snapshot.speed,
+          ...(durationMs !== undefined && durationMs > 0 ? { durationMs } : {}),
+        };
+      }
       this.emit({
         type: 'nativeAdvanced',
         from: payload.episodeKey,
-        to: payload.autoAdvancedTo,
+        to: nextKey,
         completed: true,
       });
+      if (advancedState) {
+        this.emit({ type: 'state', snapshot: this.snapshot });
+      }
     } else {
       this.completedEpisodeKey = payload.episodeKey;
       if (this.lastLoadedItem?.episodeKey === payload.episodeKey) {
@@ -467,6 +599,7 @@ export class NativeAudioEngine implements PlayerEngine {
     }
     // Superseded by a newer `load()` / `stop()` while in flight: stale result.
     if (this.disposed || this.opSeq !== seq) return;
+    if (!this.acceptNativeSeq(state)) return;
     this.applySnapshotFromPayload(state, true);
   }
 
@@ -497,11 +630,15 @@ export class NativeAudioEngine implements PlayerEngine {
       // trust the native result instead of assuming playback started, so the caller can reload
       // from storage when the service could not restore the track (bc737679).
       if (result) {
-        this.applySnapshotFromPayload(result, true);
+        // A newer native state already arrived (and was applied): the result is stale.
+        if (this.acceptNativeSeq(result)) {
+          this.applySnapshotFromPayload(result, true);
+        }
         return;
       }
     } else {
-      let native: NativeMediaStatePayload | null = result ? result : null;
+      let native: NativeMediaStatePayload | null =
+        result && this.acceptNativeSeq(result) ? result : null;
       if (native === null) {
         try {
           native = await this.plugin.media.getState();
@@ -509,6 +646,7 @@ export class NativeAudioEngine implements PlayerEngine {
           native = null;
         }
         if (this.disposed || this.opSeq !== seq) return;
+        if (native !== null && !this.acceptNativeSeq(native)) native = null;
       }
       // `PlaybackService` was stopped/reset while paused in the background (nothing loaded, or
       // stuck idle): reload the last item at the paused position instead of staying at 0:00.
@@ -550,7 +688,7 @@ export class NativeAudioEngine implements PlayerEngine {
       this.endOp(seq);
     }
     if (this.disposed || this.opSeq !== seq) return;
-    if (state) {
+    if (state && this.acceptNativeSeq(state)) {
       this.applySnapshotFromPayload(state, true);
     }
     await this.plugin.media.play();
@@ -567,17 +705,36 @@ export class NativeAudioEngine implements PlayerEngine {
   /**
    * Re-reads native `PlaybackService` state (e.g. on app foreground) without ever clobbering a
    * known paused position to 0 when the service reports no loaded episode.
+   *
+   * `completedKeys`: episodes the native journal recorded as finished (peeked by the host before
+   * reconciling it), so a background auto-advance whose `media-ended` was missed is reported as a
+   * completed `nativeAdvanced` (never as a notification "next" skip).
    */
-  async syncStateFromNative(): Promise<PlayerSnapshot> {
+  async syncStateFromNative(options?: {
+    readonly completedKeys?: ReadonlySet<EpisodeKey>;
+  }): Promise<PlayerSnapshot> {
     try {
       const seq = this.opSeq;
       const state = await this.plugin.media.getState();
       // Never let a foreground re-read clobber an in-flight / newer `load()` or `stop()`.
-      if (!this.disposed && state && this.opSeq === seq && this.pendingOp === null) {
+      if (
+        !this.disposed &&
+        state &&
+        this.opSeq === seq &&
+        this.pendingOp === null &&
+        this.acceptNativeSeq(state)
+      ) {
         if (state.episodeKey !== undefined && this.requestedEpisodeKey === undefined) {
           this.requestedEpisodeKey = state.episodeKey;
         }
-        this.applySnapshotFromPayload(state, true);
+        if (
+          state.episodeKey !== undefined &&
+          this.completedEpisodeKey !== null &&
+          state.episodeKey !== this.completedEpisodeKey
+        ) {
+          this.completedEpisodeKey = null;
+        }
+        this.applySnapshotFromPayload(state, true, options?.completedKeys);
       }
     } catch {
       // Service not reachable; keep current snapshot.

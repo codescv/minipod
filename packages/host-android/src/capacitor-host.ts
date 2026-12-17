@@ -107,7 +107,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.43';
+export const CAPACITOR_HOST_VERSION = '0.1.44';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -282,6 +282,8 @@ export async function createCapacitorPlatformHost(
 
   // Serialized journal reconciliation mutex (`ARCHITECTURE.md §3.3`)
   let journalChain: Promise<void> = Promise.resolve();
+  /** In-flight foreground playback catch-up (`runForegroundCatchUp`), `null` when idle. */
+  let foregroundCatchUp: Promise<void> | null = null;
 
   // Episodes whose in-flight download was stopped (`deleteDownload` / played auto-delete while
   // RUNNING/QUEUED). Declared before the first `reconcileJournal()` (boot) can reach it.
@@ -904,7 +906,9 @@ export async function createCapacitorPlatformHost(
     plugin,
     isVisible: () => deps.schedulerHost.isVisible(),
     onNativeActivity: () => {
-      if (deps.schedulerHost.isVisible()) {
+      // A foreground catch-up in flight reconciles the journal itself, strictly AFTER re-reading
+      // native state (a backlog `media-state` drained on resume must not reconcile ahead of it).
+      if (deps.schedulerHost.isVisible() && foregroundCatchUp === null) {
         void reconcileJournal();
       }
     },
@@ -919,6 +923,16 @@ export async function createCapacitorPlatformHost(
           await plugin.media.ackFlush().catch(() => undefined);
         }
       })();
+    },
+    // An advance inferred from `media-state` (its `media-ended` was missed, or a fresh state raced
+    // the foreground journal peek) is a completion when the native journal recorded it.
+    resolveAdvanceCompletion: async (from) => {
+      try {
+        const journal = await plugin.media.readJournal();
+        return (journal.completed ?? []).some((c) => c.episodeKey === from);
+      } catch {
+        return false;
+      }
     },
   });
 
@@ -1779,23 +1793,59 @@ export async function createCapacitorPlatformHost(
     }
   };
 
+  /**
+   * Foreground playback catch-up, strictly ordered (and coalesced: `visibilitychange` and
+   * `appStateChange` both fire on resume):
+   *  1. peek the native journal's completed episodes (read-only),
+   *  2. re-read native state FIRST, so a background auto-advance A -> B moves the engine snapshot to
+   *     B and emits `nativeAdvanced { from: A, to: B, completed: true }` before any queue change,
+   *  3. only then reconcile the journal (marks A PLAYED and removes it from the queue).
+   * The reverse order let the `queue-changed` for A reach the UI while the engine snapshot still
+   * said "A, playing", which read as "the loaded episode was removed" and stopped B's live playback.
+   */
+  const runForegroundCatchUpOnce = async (): Promise<void> => {
+    let completedKeys: Set<EpisodeKey> | undefined;
+    try {
+      const journal = await plugin.media.readJournal();
+      const keys = (journal.completed ?? []).map((c) => c.episodeKey);
+      if (keys.length > 0) completedKeys = new Set(keys);
+    } catch {
+      // ignore: reconcileJournal() below retries the read
+    }
+    if (disposed) return;
+    // Never clobbers a paused position with 0 when the service was stopped in the background.
+    await engine
+      .syncStateFromNative(completedKeys !== undefined ? { completedKeys } : undefined)
+      .catch(() => undefined);
+    if (disposed) return;
+    await reconcileJournal().catch(() => undefined);
+    if (disposed) return;
+    // Refresh the native queue for the current episode and connectivity.
+    await syncNativeQueue().catch(() => undefined);
+    if (syncEngine.getProvider()) {
+      syncScheduler.request('foreground');
+    }
+  };
+  const runForegroundCatchUp = (): Promise<void> => {
+    if (foregroundCatchUp !== null) return foregroundCatchUp;
+    const run = runForegroundCatchUpOnce()
+      .catch(() => undefined)
+      .finally(() => {
+        if (foregroundCatchUp === run) foregroundCatchUp = null;
+      });
+    foregroundCatchUp = run;
+    return run;
+  };
+
   const deepLinkPluginHandle = await plugin.addListener('deep-link', (payload) => {
     void handleDeepLinkPayload(payload);
   });
 
   const lifecycleUnsub = deps.onAppLifecycle?.({
     onForeground: () => {
-      // Re-read native playback state (never clobbers a paused position with 0 when the service
-      // was stopped in the background) and refresh the native queue for current connectivity.
-      void engine.syncStateFromNative().catch(() => undefined);
       // Downloads that progressed/finished natively while the WebView was frozen.
       void reconcileNativeDownloads();
-      void reconcileJournal().then(() => {
-        void syncNativeQueue().catch(() => undefined);
-        if (syncEngine.getProvider()) {
-          syncScheduler.request('foreground');
-        }
-      });
+      void runForegroundCatchUp();
     },
     onBackground: () => {
       if (syncEngine.getProvider()) {

@@ -144,6 +144,17 @@ export interface NativeMediaStatePayload {
    * Fast-forward +30 s buttons, the System UI seekbar or Bluetooth keys.
    */
   readonly seeked?: boolean;
+  /**
+   * Identifies the native playback engine instance (`PlaybackService` / iOS media engine) that built
+   * this payload. Omitted by older natives and for saved idle states read while nothing is running.
+   */
+  readonly sessionId?: string;
+  /**
+   * Strictly monotonic per `sessionId`, incremented each time the native side builds a live state
+   * payload. Lets `NativeAudioEngine` drop a stale backlog (e.g. queued background `media-state(A)`
+   * events draining after a foreground `getState()` already returned the auto-advanced `B`).
+   */
+  readonly stateSeq?: number;
 }
 
 export interface NativeMediaEndedPayload {

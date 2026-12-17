@@ -725,3 +725,299 @@ describe('NativeAudioEngine', () => {
     engine.dispose();
   });
 });
+
+describe('NativeAudioEngine: background auto-advance keeps the MiniPlayer on the new episode', () => {
+  const META_A = { title: 'Episode A', durationMs: 600_000 } as const;
+
+  async function playingA(options?: { readonly queueB?: boolean }) {
+    const harness = createMockMediaHarness();
+    const engine = new NativeAudioEngine({ plugin: harness.plugin, isVisible: () => false });
+    await new Promise((r) => setTimeout(r, 0));
+    await engine.load({
+      episodeKey: 'e_a',
+      source: { kind: 'url', url: 'https://example.com/a.mp3' },
+      startMs: 0,
+      speed: 1.5,
+      metadata: META_A,
+      mediaType: 'AUDIO',
+    });
+    await engine.play();
+    if (options?.queueB !== false) {
+      engine.setQueue([
+        {
+          episodeKey: 'e_b',
+          source: { kind: 'url', url: 'https://example.com/b.mp3' },
+          startMs: 42_000,
+          metadata: { title: 'Episode B', durationMs: 900_000 },
+        },
+      ]);
+    }
+    const events: PlayerEvent[] = [];
+    engine.subscribe((ev) => events.push(ev));
+    return { ...harness, engine, events };
+  }
+
+  const stateOf = (key: string, positionMs: number, seq: number, sessionId = 'svc-1') => ({
+    episodeKey: key,
+    playing: true,
+    buffering: false,
+    positionMs,
+    durationMs: key === 'e_a' ? 600_000 : 900_000,
+    speed: 1.5,
+    sessionId,
+    stateSeq: seq,
+  });
+
+  it('media-ended(autoAdvancedTo) immediately moves getSnapshot() to B (key, resume position, duration) and publishes it', async () => {
+    const { engine, emitNative, events } = await playingA();
+    emitNative('media-state', stateOf('e_a', 599_000, 10));
+    events.length = 0;
+
+    emitNative('media-ended', { episodeKey: 'e_a', autoAdvancedTo: 'e_b' });
+
+    expect(engine.getSnapshot()).toEqual({
+      episodeKey: 'e_b',
+      playing: true,
+      buffering: false,
+      positionMs: 42_000,
+      durationMs: 900_000,
+      speed: 1.5,
+    });
+    const advancedIdx = events.findIndex((e) => e.type === 'nativeAdvanced');
+    expect(events[advancedIdx]).toEqual({ type: 'nativeAdvanced', from: 'e_a', to: 'e_b', completed: true });
+    // The new snapshot is already in place when `nativeAdvanced` fires, and is published right after.
+    const stateAfter = events.slice(advancedIdx + 1).find((e) => e.type === 'state');
+    expect(stateAfter).toEqual({ type: 'state', snapshot: engine.getSnapshot() });
+    // No `ended` for an auto-advance (the native player keeps playing B).
+    expect(events.some((e) => e.type === 'ended')).toBe(false);
+    engine.dispose();
+  });
+
+  it('media-ended(autoAdvancedTo) for an unqueued B still moves the snapshot to B at 0', async () => {
+    const { engine, emitNative } = await playingA({ queueB: false });
+    emitNative('media-ended', { episodeKey: 'e_a', autoAdvancedTo: 'e_b' });
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_b', positionMs: 0, playing: true, buffering: false });
+    expect(engine.getSnapshot().durationMs).toBeUndefined();
+    engine.dispose();
+  });
+
+  it('drops a stale media-state(A) backlog (lower stateSeq, same session) drained after syncStateFromNative() returned B', async () => {
+    const { engine, emitNative, media, events } = await playingA();
+    emitNative('media-state', stateOf('e_a', 120_000, 5));
+    // Foreground re-read: native already auto-advanced to B (media-ended was missed).
+    vi.mocked(media.getState).mockResolvedValueOnce(stateOf('e_b', 45_000, 20));
+    await engine.syncStateFromNative();
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_b', positionMs: 45_000 });
+    events.length = 0;
+
+    // Queued background `evaluateJavascript` media-state(A) ticks drain afterwards.
+    emitNative('media-state', stateOf('e_a', 121_000, 6));
+    emitNative('media-state', stateOf('e_a', 122_000, 7));
+
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_b', positionMs: 45_000 });
+    expect(events).toEqual([]);
+
+    // Newer B ticks keep flowing.
+    emitNative('media-state', stateOf('e_b', 46_000, 21));
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_b', positionMs: 46_000 });
+    // An equal stateSeq (the same state object emitted and returned, e.g. by `loadTrack`) is accepted.
+    emitNative('media-state', { ...stateOf('e_b', 46_000, 21), playing: false });
+    expect(engine.getSnapshot().playing).toBe(false);
+    engine.dispose();
+  });
+
+  it('accepts a lower stateSeq from a new native session (service restarted) and payloads without seq', async () => {
+    const { engine, emitNative } = await playingA();
+    emitNative('media-state', stateOf('e_a', 120_000, 500));
+    emitNative('media-state', stateOf('e_a', 130_000, 1, 'svc-2'));
+    expect(engine.getSnapshot().positionMs).toBe(130_000);
+    // Older natives / saved idle states omit both fields: always accepted.
+    emitNative('media-state', {
+      episodeKey: 'e_a',
+      playing: true,
+      buffering: false,
+      positionMs: 140_000,
+      durationMs: 600_000,
+      speed: 1.5,
+    });
+    expect(engine.getSnapshot().positionMs).toBe(140_000);
+    // ...and do not reset the session tracking: a stale svc-2 payload is still dropped.
+    emitNative('media-state', stateOf('e_a', 10_000, 0, 'svc-2'));
+    expect(engine.getSnapshot().positionMs).toBe(140_000);
+    engine.dispose();
+  });
+
+  it('ignores a stale getState() result (lower stateSeq) in syncStateFromNative()', async () => {
+    const { engine, emitNative, media } = await playingA();
+    emitNative('media-state', stateOf('e_b', 50_000, 30));
+    vi.mocked(media.getState).mockResolvedValueOnce(stateOf('e_a', 120_000, 29));
+    await engine.syncStateFromNative();
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_b', positionMs: 50_000 });
+    engine.dispose();
+  });
+
+  it('syncStateFromNative({ completedKeys }) flags a missed background auto-advance as completed', async () => {
+    const { engine, media, events } = await playingA();
+    vi.mocked(media.getState).mockResolvedValueOnce(stateOf('e_b', 45_000, 3));
+    await engine.syncStateFromNative({ completedKeys: new Set(['e_a']) });
+    expect(events).toContainEqual({ type: 'nativeAdvanced', from: 'e_a', to: 'e_b', completed: true });
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_b', positionMs: 45_000, playing: true });
+    // The advanced state is published right after `nativeAdvanced`.
+    const idx = events.findIndex((e) => e.type === 'nativeAdvanced');
+    expect(events.slice(idx + 1)).toContainEqual(
+      expect.objectContaining({ type: 'state', snapshot: expect.objectContaining({ episodeKey: 'e_b' }) }),
+    );
+    engine.dispose();
+  });
+
+  it('syncStateFromNative() without completedKeys (or when A is not completed) reports a plain skip', async () => {
+    const first = await playingA();
+    vi.mocked(first.media.getState).mockResolvedValueOnce(stateOf('e_b', 0, 3));
+    await first.engine.syncStateFromNative();
+    expect(first.events).toContainEqual({ type: 'nativeAdvanced', from: 'e_a', to: 'e_b' });
+    first.engine.dispose();
+
+    const second = await playingA();
+    vi.mocked(second.media.getState).mockResolvedValueOnce(stateOf('e_b', 0, 3));
+    await second.engine.syncStateFromNative({ completedKeys: new Set(['e_other']) });
+    expect(second.events).toContainEqual({ type: 'nativeAdvanced', from: 'e_a', to: 'e_b' });
+    expect(second.events.some((e) => e.type === 'nativeAdvanced' && e.completed === true)).toBe(false);
+    second.engine.dispose();
+  });
+
+  it('drops a stale load() result and play() result (lower stateSeq) instead of reverting newer state', async () => {
+    const harness = createMockMediaHarness();
+    const engine = new NativeAudioEngine({ plugin: harness.plugin, isVisible: () => true });
+    await new Promise((r) => setTimeout(r, 0));
+    vi.mocked(harness.media.load).mockImplementationOnce(async (p) => {
+      // A newer state of the episode being loaded arrives before the load() result resolves.
+      harness.emitNative('media-state', { ...stateOf(p.episodeKey, 9_000, 8), playing: false });
+      return { ...stateOf(p.episodeKey, 0, 7), playing: false };
+    });
+    await engine.load({
+      episodeKey: 'e_a',
+      source: { kind: 'url', url: 'https://example.com/a.mp3' },
+      startMs: 0,
+      speed: 1.5,
+      metadata: META_A,
+      mediaType: 'AUDIO',
+    });
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_a', positionMs: 9_000 });
+
+    harness.emitNative('media-state', stateOf('e_a', 10_000, 12));
+    vi.mocked(harness.media.play).mockResolvedValueOnce({ ...stateOf('e_a', 0, 11), playing: false });
+    // The stale play() result is discarded and the native truth re-read instead.
+    vi.mocked(harness.media.getState).mockResolvedValueOnce(stateOf('e_a', 10_500, 13));
+    await engine.play();
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_a', playing: true });
+    expect(engine.getSnapshot().positionMs).toBeGreaterThanOrEqual(10_000);
+    expect(harness.media.load).toHaveBeenCalledTimes(1);
+    engine.dispose();
+  });
+});
+
+describe('NativeAudioEngine: inferred advances are classified by the native journal (resolveAdvanceCompletion)', () => {
+  async function engineOnA(resolve: (from: string) => Promise<boolean>) {
+    const harness = createMockMediaHarness();
+    const engine = new NativeAudioEngine({
+      plugin: harness.plugin,
+      isVisible: () => true,
+      resolveAdvanceCompletion: resolve,
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    await engine.load({
+      episodeKey: 'e_a',
+      source: { kind: 'url', url: 'https://example.com/a.mp3' },
+      startMs: 0,
+      speed: 1,
+      metadata: { title: 'A', durationMs: 600_000 },
+      mediaType: 'AUDIO',
+    });
+    await engine.play();
+    const events: PlayerEvent[] = [];
+    engine.subscribe((ev) => events.push(ev));
+    return { ...harness, engine, events };
+  }
+  const stateB = { episodeKey: 'e_b', playing: true, buffering: false, positionMs: 3_000, durationMs: 900_000, speed: 1 };
+
+  it('a fresh media-state(B) racing the foreground journal peek is reported as a completed advance', async () => {
+    let release!: (v: boolean) => void;
+    const resolve = vi.fn(() => new Promise<boolean>((r) => (release = r)));
+    const { engine, emitNative, events } = await engineOnA(resolve);
+
+    emitNative('media-state', { ...stateB, sessionId: 's', stateSeq: 9 });
+    // The snapshot / state move to B right away (the MiniPlayer never lingers on A)...
+    expect(engine.getSnapshot()).toMatchObject({ episodeKey: 'e_b', positionMs: 3_000 });
+    expect(events).toContainEqual(expect.objectContaining({ type: 'state' }));
+    // ...but the advance is classified by the journal before anyone treats it as a skip.
+    expect(events.some((e) => e.type === 'nativeAdvanced')).toBe(false);
+    await vi.waitFor(() => expect(resolve).toHaveBeenCalledWith('e_a'));
+    expect(events.some((e) => e.type === 'nativeAdvanced')).toBe(false);
+    release(true);
+    await vi.waitFor(() =>
+      expect(events).toContainEqual({ type: 'nativeAdvanced', from: 'e_a', to: 'e_b', completed: true }),
+    );
+    expect(events.filter((e) => e.type === 'nativeAdvanced')).toHaveLength(1);
+    // A later sync with completedKeys sees the engine already on B: no duplicate advance.
+    await engine.syncStateFromNative({ completedKeys: new Set(['e_a']) });
+    expect(events.filter((e) => e.type === 'nativeAdvanced')).toHaveLength(1);
+    engine.dispose();
+  });
+
+  it('a genuine notification "next" skip (A not journaled) stays a non-completed advance', async () => {
+    const { emitNative, events, engine } = await engineOnA(async () => false);
+    emitNative('media-state', stateB);
+    await vi.waitFor(() => expect(events).toContainEqual({ type: 'nativeAdvanced', from: 'e_a', to: 'e_b' }));
+    expect(events.some((e) => e.type === 'nativeAdvanced' && e.completed === true)).toBe(false);
+    engine.dispose();
+  });
+
+  it('a classifier failure falls back to a non-completed advance', async () => {
+    const { emitNative, events, engine } = await engineOnA(async () => {
+      throw new Error('bridge down');
+    });
+    emitNative('media-state', stateB);
+    await vi.waitFor(() => expect(events).toContainEqual({ type: 'nativeAdvanced', from: 'e_a', to: 'e_b' }));
+    engine.dispose();
+  });
+
+  it('drops the deferred advance when a newer load()/stop() superseded it, and keeps multiple advances in order', async () => {
+    const releases: Array<(v: boolean) => void> = [];
+    const { engine, emitNative, events } = await engineOnA(
+      () => new Promise<boolean>((r) => releases.push(r)),
+    );
+    emitNative('media-state', stateB);
+    emitNative('media-state', { ...stateB, episodeKey: 'e_c', positionMs: 0 });
+    // Resolve out of order: emissions still follow the native order (B first, then C).
+    await vi.waitFor(() => expect(releases).toHaveLength(1));
+    releases[0]!(true);
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    releases[1]!(false);
+    await vi.waitFor(() =>
+      expect(events.filter((e) => e.type === 'nativeAdvanced')).toEqual([
+        { type: 'nativeAdvanced', from: 'e_a', to: 'e_b', completed: true },
+        { type: 'nativeAdvanced', from: 'e_b', to: 'e_c' },
+      ]),
+    );
+
+    emitNative('media-state', { ...stateB, episodeKey: 'e_d', positionMs: 0 });
+    engine.stop();
+    await vi.waitFor(() => expect(releases).toHaveLength(3));
+    releases[2]!(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(events.some((e) => e.type === 'nativeAdvanced' && e.to === 'e_d')).toBe(false);
+    engine.dispose();
+  });
+
+  it('an advance to an unqueued episode never lets play() reload the previous episode after a service reset', async () => {
+    const { engine, emitNative, media } = await engineOnA(async () => true);
+    emitNative('media-ended', { episodeKey: 'e_a', autoAdvancedTo: 'e_unqueued' });
+    expect(engine.getSnapshot().episodeKey).toBe('e_unqueued');
+    vi.mocked(media.load).mockClear();
+    // Service reset while paused: native reports nothing loaded.
+    vi.mocked(media.play).mockResolvedValueOnce({ playing: false, buffering: false, positionMs: 0, speed: 1 });
+    await engine.play();
+    expect(media.load).not.toHaveBeenCalled();
+    engine.dispose();
+  });
+});

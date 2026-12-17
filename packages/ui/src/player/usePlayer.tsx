@@ -226,6 +226,12 @@ export function PlayerProvider({
   const reconcileChainRef = useRef<Promise<void>>(Promise.resolve());
   /** `true` while the "loaded episode removed from queue" stop-and-jump is running (no re-entry). */
   const removalInFlightRef = useRef(false);
+  /**
+   * Episode already PLAYED whose live native state `handleQueueChanged` is re-reading before it
+   * decides to stop it: the `state` / `position` events of that re-read must never stamp an
+   * IN_PROGRESS save over PLAYED (e.g. a manual "Mark played" of the playing episode).
+   */
+  const verifyingPlayedKeyRef = useRef<string | null>(null);
 
   const isProgrammaticSeekSuppressed = useCallback((episodeKey: string, positionMs: number): boolean => {
     const s = suppressSeekSaveRef.current;
@@ -286,6 +292,9 @@ export function PlayerProvider({
       readonly state: 'IN_PROGRESS' | 'PLAYED';
       readonly flush?: boolean | undefined;
     }) => {
+      if (params.state === 'IN_PROGRESS' && verifyingPlayedKeyRef.current === params.episodeKey) {
+        return;
+      }
       lastSavedAtRef.current = Date.now();
       hasUnsavedLocalPlaybackRef.current = false;
       void host.progress
@@ -656,6 +665,29 @@ export function PlayerProvider({
       } catch {
         prog = undefined;
       }
+      // A finished (PLAYED) episode removed while the engine still reports it playing: on a native
+      // engine this is usually a background auto-advance whose newer state has not been delivered
+      // yet (the journal reconcile on foreground raced the state re-read). Re-read the native truth
+      // before stopping, so live playback of the next episode is never killed.
+      if (prog?.state === 'PLAYED' && engine.getSnapshot().playing) {
+        const resync = (engine as { syncStateFromNative?: () => Promise<PlayerSnapshot> })
+          .syncStateFromNative;
+        if (typeof resync === 'function') {
+          verifyingPlayedKeyRef.current = curKey;
+          try {
+            await resync.call(engine);
+          } catch {
+            // ignore
+          } finally {
+            if (verifyingPlayedKeyRef.current === curKey) verifyingPlayedKeyRef.current = null;
+          }
+          const after = engine.getSnapshot();
+          if (after.episodeKey !== undefined && after.episodeKey !== curKey) {
+            void syncNativeQueue();
+            return;
+          }
+        }
+      }
       const uiSnap = snapshotRef.current;
       const posMs = uiSnap.episodeKey === curKey ? uiSnap.positionMs : 0;
       const durMs = uiSnap.durationMs ?? curEp.durationMs;
@@ -781,6 +813,9 @@ export function PlayerProvider({
   const handleRemoteActiveEpisode = useCallback(
     async (episodeKey: EpisodeKey | null): Promise<void> => {
       if (snapshotRef.current.playing || engine.getSnapshot().playing) return;
+      // Buffering = a track transition in progress (e.g. the brief buffering of a background
+      // auto-advance on iOS AVPlayer / Media3): never hijack it with a remote switch.
+      if (snapshotRef.current.buffering || engine.getSnapshot().buffering) return;
       if (switchingRef.current !== null || removalInFlightRef.current) return;
       if (episodeKey === null) {
         if (episodeRef.current) clearLoadedEpisode();
@@ -900,7 +935,11 @@ export function PlayerProvider({
     // The engine may have adopted native state (async `getState()` on a cold WebView start)
     // between the initial render and this subscription: pick it up now (bc737679).
     const current = engine.getSnapshot();
-    if (current !== snapshotRef.current && episodeRef.current === null) {
+    if (
+      current !== snapshotRef.current &&
+      (episodeRef.current === null ||
+        (current.episodeKey !== undefined && episodeRef.current.episodeKey !== current.episodeKey))
+    ) {
       snapshotRef.current = current;
       setSnapshot(current);
     }
@@ -928,7 +967,14 @@ export function PlayerProvider({
         snapshotRef.current = nextSnap;
         setSnapshot(nextSnap);
 
-        if (ev.snapshot.playing) {
+        // Playback (re)started on the just-finished episode itself (replay / lock-screen rewind):
+        // it is no longer completed. The NEXT episode starting (auto-advance) must keep the guard
+        // until the finished episode's PLAYED save + queue removal have settled.
+        if (
+          ev.snapshot.playing &&
+          completedEpisodeKeyRef.current !== null &&
+          ev.snapshot.episodeKey === completedEpisodeKeyRef.current
+        ) {
           completedEpisodeKeyRef.current = null;
         }
 
@@ -1066,52 +1112,86 @@ export function PlayerProvider({
         // transition can never interleave with an in-flight removal jump (v0.1.41: a swipe-removed
         // loaded episode was resurrected and moved to the end of the queue).
         enqueueReconcile(async () => {
+          const genAtStart = loadGenRef.current;
           try {
+            // Whether `ev.to` may be (re)inserted at the head / become the synced active episode.
+            let mutateQueue = true;
             if (!ev.completed) {
               // A transition merely inferred from `media-state` (notification / controller "next")
-              // is only genuine while the engine is still on `ev.to` and `ev.to` is still queued.
-              // A stale one (e.g. pointing at a just-removed episode) must never re-insert `ev.to`
-              // or defer `ev.from` to the tail.
+              // is only genuine while the engine is still on `ev.to`. A stale one (e.g. pointing at
+              // a just-removed episode) must never re-insert `ev.to` or defer `ev.from` to the tail.
               if (engine.getSnapshot().episodeKey !== ev.to) return;
               const queued = await host.queue.list().catch(() => null);
-              if (queued === null || !queued.some((q) => q.episode.episodeKey === ev.to)) return;
               if (engine.getSnapshot().episodeKey !== ev.to) return;
+              // The engine really plays `ev.to`: the UI below must reflect it even when `ev.to` is
+              // not queued; only the queue / active-episode writes require it to still be queued
+              // (v0.1.42: never resurrect a removed episode).
+              mutateQueue = queued !== null && queued.some((q) => q.episode.episodeKey === ev.to);
             }
-            // Native auto-advance / skip also moves the new episode to the head of the queue and
-            // syncs it as the active episode.
-            await host.queue.ensureAtHead(ev.to).catch(() => undefined);
-            if (!ev.completed) {
-              // A notification "next" skip keeps the skipped episode queued: defer it to the tail so
-              // repeated skips walk forward instead of ping-ponging between the head two.
-              const after = await host.queue.list().catch(() => [] as const);
-              if (
-                after.length > 1 &&
-                after.some((q) => q.episode.episodeKey === ev.from) &&
-                after.at(-1)?.episode.episodeKey !== ev.from
-              ) {
-                await host.queue.move(ev.from, null).catch(() => undefined);
+            if (mutateQueue) {
+              // Native auto-advance / skip also moves the new episode to the head of the queue and
+              // syncs it as the active episode.
+              await host.queue.ensureAtHead(ev.to).catch(() => undefined);
+              if (!ev.completed) {
+                // A notification "next" skip keeps the skipped episode queued: defer it to the tail
+                // so repeated skips walk forward instead of ping-ponging between the head two. A
+                // finished (PLAYED) episode is never deferred: its queue removal is pending.
+                const after = await host.queue.list().catch(() => [] as const);
+                if (
+                  after.length > 1 &&
+                  after.some((q) => q.episode.episodeKey === ev.from) &&
+                  after.at(-1)?.episode.episodeKey !== ev.from &&
+                  completedEpisodeKeyRef.current !== ev.from
+                ) {
+                  const fromProg = await host.progress.get(ev.from).catch(() => undefined);
+                  if (fromProg?.state !== 'PLAYED' && completedEpisodeKeyRef.current !== ev.from) {
+                    await host.queue.move(ev.from, null).catch(() => undefined);
+                  }
+                }
               }
+              void host.progress.setActiveEpisode(ev.to).catch(() => undefined);
             }
-            void host.progress.setActiveEpisode(ev.to).catch(() => undefined);
             void syncNativeQueue();
             const [row, qList] = await Promise.all([
-              host.episodes.get(ev.to),
-              host.queue.list().catch(() => [] as const),
+              host.episodes.get(ev.to).catch(() => null),
+              host.queue.list().catch(() => null),
             ]);
-            const qMatch = qList.find((q) => q.episode.episodeKey === ev.to);
+            const qMatch = qList?.find((q) => q.episode.episodeKey === ev.to);
+            if (qList !== null && qMatch !== undefined) {
+              // Keep the removal detection in step with the writes above (only while `ev.to` is
+              // still queued, so a concurrent removal of it is never hidden from `queue-changed`).
+              lastQueueKeysRef.current = qList.map((q) => q.episode.episodeKey);
+            }
+            // Synced queue stubs may have no episode row: fall back to the queue row's episode
+            // instead of leaving the UI stuck on `ev.from`.
+            const nextEpisode = row?.episode ?? qMatch?.episode;
+            if (!nextEpisode) return;
+            // Superseded meanwhile (user `playEpisode` / removal jump / newer load), or the engine
+            // moved on to an unrelated track: that flow owns the UI now.
+            const engKey = engine.getSnapshot().episodeKey;
+            if (
+              loadGenRef.current !== genAtStart ||
+              switchingRef.current !== null ||
+              (ev.completed
+                ? engKey !== undefined && engKey !== ev.to && engKey !== ev.from
+                : engKey !== ev.to)
+            ) {
+              return;
+            }
             const stub = qMatch?.entry.stub;
             let nextFeedTitle = nonEmptyUrl(stub?.feedTitle);
             let nextFeedImage: string | undefined;
             try {
-              const feed = await host.feeds.get(row.episode.feedKey);
+              const feed = await host.feeds.get(nextEpisode.feedKey);
               nextFeedTitle = nextFeedTitle ?? nonEmptyUrl(feed.title);
               nextFeedImage = nonEmptyUrl(feed.imageUrl) ?? nonEmptyUrl(stub?.imageUrl);
             } catch {
               nextFeedImage = nonEmptyUrl(stub?.imageUrl);
             }
-            const epImage = nonEmptyUrl(row.episode.imageUrl);
-            episodeRef.current = row.episode;
-            setEpisode(row.episode);
+            if (loadGenRef.current !== genAtStart || switchingRef.current !== null) return;
+            const epImage = nonEmptyUrl(nextEpisode.imageUrl);
+            episodeRef.current = nextEpisode;
+            setEpisode(nextEpisode);
             setFeedTitle(nextFeedTitle ?? '');
             setEpisodeImageUrl(epImage);
             setFeedImageUrl(nextFeedImage);
@@ -1128,41 +1208,60 @@ export function PlayerProvider({
     });
   }, [engine, host, saveProgressSafe, isTransientZero, isProgrammaticSeekSuppressed, syncNativeQueue, enqueueReconcile]);
 
-  // Hydrate the current episode when the engine already has an active/paused track (e.g. the
-  // WebView reloaded while `PlaybackService` kept a paused episode).
+  // Hydrate / self-heal the current episode whenever the engine's track disagrees with the shown
+  // episode: the WebView reloaded while `PlaybackService` kept a paused episode (no episode shown
+  // yet), or the native player auto-advanced A -> B in the background and the `nativeAdvanced`
+  // flow was missed or could not resolve B (the MiniPlayer / progress bar stuck on A). Never
+  // while a user switch or a removal jump owns the player.
   const hydratingKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const key = snapshot.episodeKey;
-    if (!key || episodeRef.current || hydratingKeyRef.current === key) return;
+    if (!key || episodeRef.current?.episodeKey === key || hydratingKeyRef.current === key) return;
+    if (switchingRef.current !== null || removalInFlightRef.current) return;
     hydratingKeyRef.current = key;
+    const genAtStart = loadGenRef.current;
+    const stillWanted = () =>
+      snapshotRef.current.episodeKey === key &&
+      episodeRef.current?.episodeKey !== key &&
+      switchingRef.current === null &&
+      !removalInFlightRef.current &&
+      loadGenRef.current === genAtStart;
     void (async () => {
       try {
-        const row = await host.episodes.get(key);
-        if (episodeRef.current) return;
+        let qList: readonly QueueRow[] | null = null;
+        const loadQueue = async (): Promise<readonly QueueRow[]> => {
+          if (qList === null) qList = await host.queue.list().catch(() => [] as const);
+          return qList;
+        };
+        let target: Episode | undefined;
+        try {
+          target = (await host.episodes.get(key)).episode;
+        } catch {
+          // Synced queue stub without an episode row: use the queue row's episode.
+          target = (await loadQueue()).find((q) => q.episode.episodeKey === key)?.episode;
+        }
+        if (!target || !stillWanted()) return;
         let title = '';
         let feedImg: string | undefined;
         try {
-          const feed = await host.feeds.get(row.episode.feedKey);
+          const feed = await host.feeds.get(target.feedKey);
           title = nonEmptyUrl(feed.title) ?? '';
           feedImg = nonEmptyUrl(feed.imageUrl);
         } catch {
           // Unsubscribed (preview) episode: fall back to its queue stub, like `nativeAdvanced`.
-          try {
-            const qList = await host.queue.list();
-            const stub = qList.find((q) => q.episode.episodeKey === key)?.entry.stub;
-            title = nonEmptyUrl(stub?.feedTitle) ?? '';
-            feedImg = nonEmptyUrl(stub?.imageUrl);
-          } catch {
-            // ignore
-          }
+          const stub = (await loadQueue()).find((q) => q.episode.episodeKey === key)?.entry.stub;
+          title = nonEmptyUrl(stub?.feedTitle) ?? '';
+          feedImg = nonEmptyUrl(stub?.imageUrl);
         }
-        if (episodeRef.current) return;
-        episodeRef.current = row.episode;
-        setEpisode(row.episode);
+        if (!stillWanted()) return;
+        const replacing = episodeRef.current !== null;
+        episodeRef.current = target;
+        setEpisode(target);
         setFeedTitle(title);
-        setEpisodeImageUrl(nonEmptyUrl(row.episode.imageUrl));
+        setEpisodeImageUrl(nonEmptyUrl(target.imageUrl));
         setFeedImageUrl(feedImg);
         setChapterArtworkUrl(undefined);
+        if (replacing) setChapters([]);
         const chs = await host.episodes.chapters(key).catch(() => []);
         if (episodeRef.current?.episodeKey === key) {
           setChapters(chs);
@@ -1170,10 +1269,10 @@ export function PlayerProvider({
       } catch {
         // ignore
       } finally {
-        hydratingKeyRef.current = null;
+        if (hydratingKeyRef.current === key) hydratingKeyRef.current = null;
       }
     })();
-  }, [snapshot.episodeKey, host]);
+  }, [snapshot.episodeKey, episode, host]);
 
   // Flush progress on `pagehide` / hidden visibility change ONLY when local playback has unsaved changes (SYNC-P1-06)
   useEffect(() => {

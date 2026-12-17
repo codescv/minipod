@@ -2328,4 +2328,262 @@ describe('CapacitorPlatformHost', () => {
       await bundle.host.dispose();
     });
   });
+
+  describe('background auto-advance -> foreground: MiniPlayer stuck on the previous episode', () => {
+    async function setupPlayingInBackground(name: string) {
+      const harness = createTestPluginHarness();
+      let visible = true;
+      let foreground: (() => void) | null = null;
+      const bundle = await createCapacitorPlatformHost({
+        plugin: harness.plugin,
+        idbFactory: new IDBFactory(),
+        dbName: `host-bg-advance-${name}-${Math.random().toString(36).slice(2)}`,
+        preferences: createMemoryPreferences(),
+        schedulerHost: {
+          now: () => Date.now(),
+          setTimeout: (fn, ms) => {
+            const id = setTimeout(fn, ms);
+            return () => clearTimeout(id);
+          },
+          setInterval: (fn, ms) => {
+            const id = setInterval(fn, ms);
+            return () => clearInterval(id);
+          },
+          isVisible: () => visible,
+          isMetered: () => false,
+          isOnline: () => true,
+        },
+        onAppLifecycle: (handlers) => {
+          foreground = handlers.onForeground;
+          return () => {
+            foreground = null;
+          };
+        },
+      });
+      const { host, engine } = bundle;
+      const feed = await host.feeds.subscribe('https://pod.example.com/rss.xml');
+      const ep1Key = deriveEpisodeKey(feed.feedKey, 'ep-1');
+      const ep2Key = deriveEpisodeKey(feed.feedKey, 'ep-2');
+      await host.queue.add(ep1Key);
+      await host.queue.add(ep2Key);
+      await engine.load({
+        episodeKey: ep1Key,
+        source: await host.playback.sourceFor(ep1Key),
+        startMs: 0,
+        speed: 1,
+        metadata: { title: 'Episode One', durationMs: 600_000 },
+        mediaType: 'AUDIO',
+      });
+      await engine.play();
+      engine.setQueue(await host.playback.queueSources());
+      harness.emitNative('media-state', {
+        episodeKey: ep1Key,
+        playing: true,
+        buffering: false,
+        positionMs: 590_000,
+        durationMs: 600_000,
+        speed: 1,
+        sessionId: 'svc-1',
+        stateSeq: 10,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Screen off.
+      visible = false;
+      const order: string[] = [];
+      engine.subscribe((ev) => {
+        if (ev.type === 'nativeAdvanced') {
+          order.push(`nativeAdvanced:${ev.from}->${ev.to}:${ev.completed === true ? 'completed' : 'skip'}`);
+        }
+      });
+      host.subscribe((ev) => {
+        if (ev.type === 'queue-changed') order.push('queue-changed');
+      });
+      const callOrder: string[] = [];
+      const realGetState = harness.plugin.media.getState;
+      harness.plugin.media.getState = vi.fn(async () => {
+        callOrder.push('media.getState');
+        return realGetState();
+      });
+      const realReadJournal = harness.plugin.media.readJournal;
+      harness.plugin.media.readJournal = vi.fn(async () => {
+        callOrder.push('media.readJournal');
+        return realReadJournal();
+      });
+      const queueKeys = async () => (await host.queue.list()).map((r) => r.episode.episodeKey);
+      return {
+        harness,
+        bundle,
+        ep1Key,
+        ep2Key,
+        order,
+        callOrder,
+        queueKeys,
+        setVisible: (v: boolean) => {
+          visible = v;
+        },
+        fireForeground: () => foreground?.(),
+      };
+    }
+
+    it('media-ended missed while frozen: foreground syncs B BEFORE reconciling A, never stops B, marks A PLAYED, never keeps A queued', async () => {
+      const ctx = await setupPlayingInBackground('missed-ended');
+      const { harness, bundle, ep1Key, ep2Key } = ctx;
+      // Native auto-advanced A -> B in the background (journaled), but `media-ended` never reached JS.
+      const endedWallMs = Date.now();
+      harness.setJournal({
+        completed: [{ episodeKey: ep1Key, durationMs: 600_000, endedWallMs }],
+        current: { episodeKey: ep2Key, positionMs: 5_000, durationMs: 120_000, wallMs: endedWallMs + 5_000 },
+      });
+      vi.mocked(harness.plugin.media.getState).mockClear();
+      const realGetState = harness.plugin.media.getState;
+      harness.plugin.media.getState = vi.fn(async () => {
+        await realGetState();
+        return {
+          episodeKey: ep2Key,
+          playing: true,
+          buffering: false,
+          positionMs: 6_000,
+          durationMs: 120_000,
+          speed: 1,
+          sessionId: 'svc-1',
+          stateSeq: 50,
+        };
+      });
+      vi.mocked(harness.plugin.media.stop).mockClear();
+      vi.mocked(harness.plugin.media.setQueue).mockClear();
+
+      // `visibilitychange` + `appStateChange` both fire on resume: coalesced into one catch-up.
+      ctx.setVisible(true);
+      ctx.fireForeground();
+      ctx.fireForeground();
+
+      await vi.waitFor(async () => {
+        expect(await ctx.queueKeys()).toEqual([ep2Key]);
+        expect((await bundle.host.progress.get(ep1Key))?.state).toBe('PLAYED');
+      });
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Peek journal -> re-read native state -> THEN reconcile (read + clear) the journal.
+      expect(ctx.callOrder.slice(0, 3)).toEqual(['media.readJournal', 'media.getState', 'media.readJournal']);
+      expect(ctx.callOrder.filter((c) => c === 'media.getState')).toHaveLength(1);
+      // The completed advance reaches listeners before A's queue removal.
+      const advIdx = ctx.order.indexOf(`nativeAdvanced:${ep1Key}->${ep2Key}:completed`);
+      const queueIdx = ctx.order.indexOf('queue-changed');
+      expect(advIdx).toBeGreaterThanOrEqual(0);
+      expect(queueIdx).toBeGreaterThan(advIdx);
+      expect(ctx.order.some((o) => o.endsWith(':skip'))).toBe(false);
+      // Live playback of B never stopped; the engine (and MiniPlayer source of truth) is on B.
+      expect(harness.plugin.media.stop).not.toHaveBeenCalled();
+      expect(bundle.engine.getSnapshot()).toMatchObject({ episodeKey: ep2Key, playing: true, positionMs: 6_000 });
+      // Native queue rebuilt after B (A is gone, B itself is never re-queued after itself).
+      const lastQueue = vi.mocked(harness.plugin.media.setQueue).mock.calls.at(-1)?.[0].items ?? [];
+      expect(lastQueue.map((i) => i.episodeKey)).not.toContain(ep1Key);
+      expect(lastQueue.map((i) => i.episodeKey)).not.toContain(ep2Key);
+
+      // The stale background backlog for A draining afterwards is dropped (lower stateSeq).
+      harness.emitNative('media-state', {
+        episodeKey: ep1Key,
+        playing: true,
+        buffering: false,
+        positionMs: 595_000,
+        durationMs: 600_000,
+        speed: 1,
+        sessionId: 'svc-1',
+        stateSeq: 11,
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bundle.engine.getSnapshot()).toMatchObject({ episodeKey: ep2Key, playing: true });
+      expect(await ctx.queueKeys()).toEqual([ep2Key]);
+      expect(harness.plugin.media.stop).not.toHaveBeenCalled();
+      await bundle.host.dispose();
+    });
+
+    it('a fresh media-state(B) arriving BEFORE the foreground catch-up (iOS didBecomeActive / Android tick) is still a completed advance', async () => {
+      const ctx = await setupPlayingInBackground('state-races-peek');
+      const { harness, bundle, ep1Key, ep2Key } = ctx;
+      const endedWallMs = Date.now();
+      harness.setJournal({
+        completed: [{ episodeKey: ep1Key, durationMs: 600_000, endedWallMs }],
+        current: { episodeKey: ep2Key, positionMs: 5_000, durationMs: 120_000, wallMs: endedWallMs + 5_000 },
+      });
+      vi.mocked(harness.plugin.media.stop).mockClear();
+      const stateB = {
+        episodeKey: ep2Key,
+        playing: true,
+        buffering: false,
+        positionMs: 6_000,
+        durationMs: 120_000,
+        speed: 1,
+        sessionId: 'svc-1',
+        stateSeq: 60,
+      } as const;
+      const realGetState = harness.plugin.media.getState;
+      harness.plugin.media.getState = vi.fn(async () => {
+        await realGetState();
+        return { ...stateB, positionMs: 7_000, stateSeq: 61 };
+      });
+
+      // The fresh B state reaches JS first (media-ended was missed)...
+      ctx.setVisible(true);
+      harness.emitNative('media-state', stateB);
+      expect(bundle.engine.getSnapshot()).toMatchObject({ episodeKey: ep2Key, playing: true });
+      // ...then the lifecycle foreground fires.
+      ctx.fireForeground();
+
+      await vi.waitFor(async () => {
+        expect(await ctx.queueKeys()).toEqual([ep2Key]);
+        expect((await bundle.host.progress.get(ep1Key))?.state).toBe('PLAYED');
+        expect(ctx.order).toContain(`nativeAdvanced:${ep1Key}->${ep2Key}:completed`);
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      // Never a "next" skip (which would defer the finished A to the queue tail).
+      expect(ctx.order.some((o) => o.endsWith(':skip'))).toBe(false);
+      expect(ctx.order.filter((o) => o.startsWith('nativeAdvanced'))).toHaveLength(1);
+      expect(harness.plugin.media.stop).not.toHaveBeenCalled();
+      expect(bundle.engine.getSnapshot()).toMatchObject({ episodeKey: ep2Key, playing: true });
+      await bundle.host.dispose();
+    });
+
+    it('media-ended delivered while hidden: the engine moves to B immediately and the foreground keeps it', async () => {
+      const ctx = await setupPlayingInBackground('delivered-ended');
+      const { harness, bundle, ep1Key, ep2Key } = ctx;
+      harness.setJournal({ completed: [{ episodeKey: ep1Key, durationMs: 600_000, endedWallMs: Date.now() }] });
+      vi.mocked(harness.plugin.media.stop).mockClear();
+
+      harness.emitNative('media-ended', { episodeKey: ep1Key, autoAdvancedTo: ep2Key });
+      // No native tick needed: `getSnapshot()` already names B (not A at 590 s / 600 s).
+      expect(bundle.engine.getSnapshot()).toMatchObject({ episodeKey: ep2Key, playing: true, positionMs: 0 });
+      expect(ctx.order).toEqual([`nativeAdvanced:${ep1Key}->${ep2Key}:completed`]);
+
+      const realGetState = harness.plugin.media.getState;
+      harness.plugin.media.getState = vi.fn(async () => {
+        await realGetState();
+        return {
+          episodeKey: ep2Key,
+          playing: true,
+          buffering: false,
+          positionMs: 30_000,
+          durationMs: 120_000,
+          speed: 1,
+          sessionId: 'svc-1',
+          stateSeq: 80,
+        };
+      });
+      ctx.setVisible(true);
+      ctx.fireForeground();
+      await vi.waitFor(async () => {
+        expect(await ctx.queueKeys()).toEqual([ep2Key]);
+        expect((await bundle.host.progress.get(ep1Key))?.state).toBe('PLAYED');
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bundle.engine.getSnapshot()).toMatchObject({ episodeKey: ep2Key, playing: true, positionMs: 30_000 });
+      // Exactly one advance, never reported a second time as a skip.
+      expect(ctx.order.filter((o) => o.startsWith('nativeAdvanced'))).toEqual([
+        `nativeAdvanced:${ep1Key}->${ep2Key}:completed`,
+      ]);
+      expect(harness.plugin.media.stop).not.toHaveBeenCalled();
+      await bundle.host.dispose();
+    });
+  });
 });
