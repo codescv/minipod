@@ -90,6 +90,16 @@ describe('discovery/UrlNormalizer', () => {
     expect(UrlNormalizer.isDeeplinkWithoutUrl('https://antennapod.org/deeplink/subscribe')).toBe(
       true,
     );
+    // Ximalaya album webpage URLs normalize to official XML RSS URLs
+    expect(prepareUrl('https://www.ximalaya.com/album/46199233')).toBe(
+      'https://www.ximalaya.com/album/46199233.xml',
+    );
+    expect(prepareUrl('https://m.ximalaya.com/album/46199233?share=1')).toBe(
+      'https://www.ximalaya.com/album/46199233.xml',
+    );
+    expect(prepareUrl('http://www.ximalaya.com/album/46199233.xml')).toBe(
+      'http://www.ximalaya.com/album/46199233.xml',
+    );
   });
 
   it('computes scheme-less canonical feedKey matching AntennaPod urlEquals', async () => {
@@ -541,5 +551,143 @@ describe('discovery/FeedUrlResolver', () => {
       'http://www.ximalaya.com/album/46199233.xml',
       'https://www.ximalaya.com/album/46199233.xml',
     ]);
+  });
+
+  it('auto-filters restricted feed.xyzfm.space duplicates when an open mirror exists and heals pure-Xiaoyuzhou shows to RSSHub in CombinedSearcher', async () => {
+    const apple = {
+      id: 'apple' as const,
+      displayName: 'Apple',
+      combinedWeight: 1.0,
+      search: async () => [
+        {
+          title: '知行小酒馆',
+          author: '有知有行',
+          feedUrl: 'https://feed.xyzfm.space/j8yp8gxkmgqr',
+          source: 'apple' as const,
+        },
+        {
+          title: '面基',
+          author: '面基',
+          feedUrl: 'https://feed.xyzfm.space/6hpdgggtxpxb',
+          source: 'apple' as const,
+        },
+        {
+          title: '无ID受限播客',
+          feedUrl: 'https://feed.xyzfm.space/unknownslug',
+          source: 'apple' as const,
+        },
+      ],
+    };
+    const pi = {
+      id: 'podcastindex' as const,
+      displayName: 'PodcastIndex',
+      combinedWeight: 1.0,
+      search: async () => [
+        {
+          title: '知行小酒馆｜关注投资理财',
+          author: '有知有行',
+          feedUrl: 'http://www.ximalaya.com/album/46199233.xml',
+          source: 'podcastindex' as const,
+        },
+        {
+          title: '面基',
+          author: '面基',
+          feedUrl: 'https://feed.xyzfm.space/6hpdgggtxpxb',
+          websiteUrl: 'https://www.xiaoyuzhoufm.com/podcast/6388760f22567e8ea6ad070f?utm_source=rss',
+          source: 'podcastindex' as const,
+        },
+      ],
+    };
+
+    const combined = new CombinedSearcher({
+      searchers: [apple, pi],
+      getRsshubBaseUrl: () => 'https://my.rsshub.example/',
+    });
+    const out = await combined.search('test');
+
+    // `知行小酒馆` xyzfm.space duplicate is auto-filtered because ximalaya mirror exists;
+    // `面基` has no open mirror so it is healed to the custom RSSHub instance;
+    // `无ID受限播客` has neither and is demoted to the end.
+    expect(out.map((r) => [r.title, r.feedUrl])).toEqual([
+      ['面基', 'https://my.rsshub.example/xiaoyuzhou/podcast/6388760f22567e8ea6ad070f'],
+      ['知行小酒馆｜关注投资理财', 'http://www.ximalaya.com/album/46199233.xml'],
+      ['无ID受限播客', 'https://feed.xyzfm.space/unknownslug'],
+    ]);
+  });
+
+  it('resolves Xiaoyuzhou podcast & episode URLs via RSSHub with automatic multi-instance failover', async () => {
+    const requested: string[] = [];
+    const http: HttpClient = async (req) => {
+      requested.push(req.url);
+      if (req.url === 'https://custom.rsshub.example/xiaoyuzhou/podcast/6388760f22567e8ea6ad070f') {
+        return xmlOrHtmlResp(503, 'Down', { finalUrl: req.url, contentType: 'text/plain' });
+      }
+      if (req.url === 'https://rsshub.rssforever.com/xiaoyuzhou/podcast/6388760f22567e8ea6ad070f') {
+        return xmlOrHtmlResp(200, sampleRss, { finalUrl: req.url });
+      }
+      if (req.url === 'https://www.xiaoyuzhoufm.com/episode/67580123456789abcdef0123') {
+        return xmlOrHtmlResp(
+          200,
+          '<html><head><title>Episode</title></head><body><a href="/podcast/6388760f22567e8ea6ad070f">Show</a></body></html>',
+          { finalUrl: req.url, contentType: 'text/html' },
+        );
+      }
+      return xmlOrHtmlResp(404, 'Not found', { finalUrl: req.url });
+    };
+
+    const registry = createSearcherRegistry({ http });
+    const resolver = new FeedUrlResolver({
+      http,
+      registry,
+      getRsshubBaseUrl: () => 'https://custom.rsshub.example',
+    });
+
+    const directRes = await resolver.resolve(
+      '分享给你《面基》 https://www.xiaoyuzhoufm.com/podcast/6388760f22567e8ea6ad070f?s=abc',
+    );
+    expect(directRes.kind).toBe('feed');
+    expect(requested).toEqual([
+      'https://custom.rsshub.example/xiaoyuzhou/podcast/6388760f22567e8ea6ad070f',
+      'https://rsshub.rssforever.com/xiaoyuzhou/podcast/6388760f22567e8ea6ad070f',
+    ]);
+
+    requested.length = 0;
+    const epRes = await resolver.resolve('https://www.xiaoyuzhoufm.com/episode/67580123456789abcdef0123');
+    expect(epRes.kind).toBe('feed');
+    expect(requested[0]).toBe('https://www.xiaoyuzhoufm.com/episode/67580123456789abcdef0123');
+    expect(requested).toContain('https://rsshub.rssforever.com/xiaoyuzhou/podcast/6388760f22567e8ea6ad070f');
+  });
+
+  it('auto-recovers blocked feed.xyzfm.space URLs via PodcastIndex byfeedurl -> RSSHub failover', async () => {
+    const http: HttpClient = async (req) => {
+      if (req.url === 'https://feed.xyzfm.space/ahng8d9qlywl') {
+        return xmlOrHtmlResp(
+          200,
+          '<!doctype html><html><head><title>403 · 无法访问</title></head><body>403 FORBIDDEN</body></html>',
+          { contentType: 'text/html', finalUrl: 'https://other-qiniu.jellow.site/block.html' },
+        );
+      }
+      if (req.url.includes('api.podcastindex.org/api/1.0/podcasts/byfeedurl')) {
+        return jsonResp(200, {
+          feed: {
+            title: '起朱楼宴宾客',
+            link: 'https://www.xiaoyuzhoufm.com/podcast/61dd99a47b29652ff572257b?utm_source=rss',
+          },
+        });
+      }
+      if (req.url === 'https://rsshub.rssforever.com/xiaoyuzhou/podcast/61dd99a47b29652ff572257b') {
+        return xmlOrHtmlResp(200, sampleRss, { finalUrl: req.url });
+      }
+      return xmlOrHtmlResp(404, 'Not found', { finalUrl: req.url });
+    };
+
+    const registry = createSearcherRegistry({ http });
+    const resolver = new FeedUrlResolver({ http, registry });
+    const res = await resolver.resolve('https://feed.xyzfm.space/ahng8d9qlywl');
+
+    expect(res.kind).toBe('feed');
+    if (res.kind === 'feed') {
+      expect(res.preview.parsed.title).toBe('Resolved Show');
+    }
   });
 });

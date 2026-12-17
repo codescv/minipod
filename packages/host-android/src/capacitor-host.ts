@@ -107,7 +107,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.47';
+export const CAPACITOR_HOST_VERSION = '0.1.48';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -267,12 +267,21 @@ export async function createCapacitorPlatformHost(
 
   const writeSettings = async (patch: Partial<AppSettings>): Promise<AppSettings> => {
     const cur = await readSettings();
+    const rawRsshub =
+      'rsshubBaseUrl' in patch ? patch.rsshubBaseUrl : cur.rsshubBaseUrl;
+    const rsshubBaseUrl =
+      typeof rawRsshub === 'string' && rawRsshub.trim() ? rawRsshub.trim() : undefined;
+    const { rsshubBaseUrl: _dropCur, ...curRest } = cur;
+    const { rsshubBaseUrl: _dropPatch, ...patchRest } = patch;
+    void _dropCur;
+    void _dropPatch;
     const merged: AppSettings = {
-      ...cur,
-      ...patch,
+      ...curRest,
+      ...patchRest,
       // Every write is at the current schema so an explicit `deleteDownloadWhenPlayed` is honored.
       schemaVersion: APP_SETTINGS_SCHEMA_VERSION,
       sync: patch.sync ? { ...cur.sync, ...patch.sync } : cur.sync,
+      ...(rsshubBaseUrl !== undefined ? { rsshubBaseUrl } : {}),
     };
     await db.put('settings', { key: 'app', value: merged });
     return merged;
@@ -1085,9 +1094,12 @@ export async function createCapacitorPlatformHost(
   }
 
   // Discovery & URL Resolver (`@minipod/core`)
+  const getRsshubBaseUrl = async () => (await readSettings()).rsshubBaseUrl;
+
   const searcherRegistry = createSearcherRegistry({
     http,
     userAgent,
+    getRsshubBaseUrl,
     ...(deps.podcastIndexKeys !== undefined ? { podcastIndexKeys: deps.podcastIndexKeys } : {}),
   });
 
@@ -1101,6 +1113,7 @@ export async function createCapacitorPlatformHost(
     http,
     registry: searcherRegistry,
     userAgent,
+    getRsshubBaseUrl,
     isSubscribed: (fk) => syncStore.isSubscribed(fk),
   });
 

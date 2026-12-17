@@ -197,7 +197,7 @@ describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / O
     expect((await screen.findAllByText('CS Lectures')).length).toBeGreaterThan(0);
   });
 
-  it('shows feed host in search results and offers one-tap mirror retry or Search all when a host returns 403 access-denied', async () => {
+  it('shows feed host in search results, auto-hides unreachable results, and offers one-tap mirror retry or Search all on 403', async () => {
     const { host } = renderMiniPod({ width: 1024 });
 
     const xyzResult: SearchResult = {
@@ -212,14 +212,30 @@ describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / O
       feedUrl: 'https://www.ximalaya.com/album/46199233.xml',
       source: 'podcastindex',
     };
+    const appleOnlyBlocked: SearchResult = {
+      title: '面基',
+      author: '面基',
+      feedUrl: 'https://feed.xyzfm.space/6hpdgggtxpxb',
+      source: 'apple',
+    };
 
-    const querySpy = vi.spyOn(host.search, 'query').mockImplementation(async (_text, source) => {
+    const querySpy = vi.spyOn(host.search, 'query').mockImplementation(async (text, source) => {
+      if (text === '面基') {
+        if (source === 'apple') return [appleOnlyBlocked];
+        return [
+          {
+            ...appleOnlyBlocked,
+            feedUrl: 'https://rsshub.rssforever.com/xiaoyuzhou/podcast/6388760f22567e8ea6ad070f',
+            source: 'podcastindex',
+          },
+        ];
+      }
       if (source === 'apple') return [xyzResult];
       return [xyzResult, xmlyResult];
     });
     const origResolve = host.search.resolveUrl.bind(host.search);
     const resolveSpy = vi.spyOn(host.search, 'resolveUrl').mockImplementation(async (input, creds) => {
-      if (input === xyzResult.feedUrl) {
+      if (input === xyzResult.feedUrl || input === appleOnlyBlocked.feedUrl) {
         throw new MiniPodError('network', 'Feed host (feed.xyzfm.space) blocked access (HTTP 403)', {
           details: { status: 403, reason: 'access-denied', host: 'feed.xyzfm.space' },
         });
@@ -243,11 +259,13 @@ describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / O
       '有知有行 · ximalaya.com',
     );
 
-    // Tapping blocked xyzfm.space result shows 403 message + one-tap Try ximalaya.com action
+    // Tapping blocked xyzfm.space result auto-hides it and offers one-tap Try ximalaya.com action
     fireEvent.click(screen.getByTestId('search-result-0'));
     const snackbar = await screen.findByTestId('snackbar');
     expect(snackbar).toHaveTextContent(/feed\.xyzfm\.space/);
     expect(snackbar).toHaveTextContent(/403/);
+    expect(screen.getByTestId('add-filtered-unavailable-hint')).toBeInTheDocument();
+    expect(screen.getByTestId('search-result-subtitle-0')).toHaveTextContent('ximalaya.com');
     const actionBtn = screen.getByTestId('snackbar-action');
     expect(actionBtn).toHaveTextContent('ximalaya.com');
 
@@ -255,21 +273,102 @@ describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / O
     fireEvent.click(actionBtn);
     expect(await screen.findByTestId('feed-preview-screen')).toBeInTheDocument();
 
-    // Navigate back, re-enter query, and filter to Apple only -> no mirror in list -> offers "Search all"
+    // Navigate back, search another show under Apple only -> blocked -> offers "Search all"
     fireEvent.click(screen.getByTestId('preview-back-btn'));
     const inputAgain = await screen.findByTestId('add-search-input');
-    fireEvent.change(inputAgain, { target: { value: '知行小酒馆' } });
+    fireEvent.change(inputAgain, { target: { value: '面基' } });
     fireEvent.click(await screen.findByTestId('source-chip-apple'));
-    await waitFor(() => {
-      expect(screen.queryByTestId('search-result-1')).toBeNull();
-    });
+    expect(await screen.findByTestId('search-result-subtitle-0')).toHaveTextContent(
+      'feed.xyzfm.space',
+    );
     fireEvent.click(screen.getByTestId('search-result-0'));
     const appleAction = await screen.findByTestId('snackbar-action');
     expect(appleAction).toHaveTextContent(/Search all|搜全部来源|すべて検索/);
     fireEvent.click(appleAction);
-    expect(await screen.findByTestId('search-result-subtitle-1')).toHaveTextContent('ximalaya.com');
+    expect(await screen.findByTestId('search-result-subtitle-0')).toHaveTextContent(
+      'rsshub.rssforever.com',
+    );
 
     querySpy.mockRestore();
     resolveSpy.mockRestore();
+  });
+
+  it('opens web search for Xiaoyuzhou/Ximalaya, auto-pastes link on return, and saves custom RSSHub instance', async () => {
+    const { host } = renderMiniPod({ width: 1024 });
+    const openExtSpy = vi.spyOn(host.files, 'openExternal').mockResolvedValue();
+    const origResolve = host.search.resolveUrl.bind(host.search);
+    const resolveSpy = vi.spyOn(host.search, 'resolveUrl').mockImplementation(async (input, creds) => {
+      if (input.includes('xiaoyuzhoufm.com/podcast/6388760f22567e8ea6ad070f')) {
+        return origResolve('https://feeds.example.org/indie-synth.xml', creds);
+      }
+      return origResolve(input, creds);
+    });
+
+    let clipText = 'https://www.xiaoyuzhoufm.com/podcast/6388760f22567e8ea6ad070f';
+    const origClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        readText: vi.fn(async () => clipText),
+      },
+    });
+
+    try {
+      await screen.findByText('Syntax & Signal');
+      fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+
+      // Configure custom RSSHub instance from overflow menu
+      fireEvent.click(await screen.findByTestId('add-overflow-btn'));
+      fireEvent.click(screen.getByTestId('add-menu-rsshub'));
+      expect(await screen.findByTestId('rsshub-dialog')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('rsshub-preset-rsshub.ktachibana.party'));
+      fireEvent.click(screen.getByTestId('rsshub-save-btn'));
+      await waitFor(async () => {
+        expect((await host.settings.get()).rsshubBaseUrl).toBe('https://rsshub.ktachibana.party');
+      });
+
+      // Type query -> click Web: Xiaoyuzhou -> opens Google site: search
+      const input = await screen.findByTestId('add-search-input');
+      fireEvent.change(input, { target: { value: '面基' } });
+      const xyzBtn = await screen.findByTestId('add-web-search-xiaoyuzhou');
+      fireEvent.click(xyzBtn);
+      expect(openExtSpy).toHaveBeenCalledWith(
+        expect.stringContaining('site%3Axiaoyuzhoufm.com%2Fpodcast'),
+      );
+
+      // Returning to app triggers automatic clipboard paste & preview resolution
+      fireEvent(window, new Event('focus'));
+      expect(await screen.findByTestId('feed-preview-screen')).toBeInTheDocument();
+
+      // When silent clipboard read fails on return (e.g. iOS WKWebView), show one-tap return-paste banner
+      fireEvent.click(screen.getByTestId('preview-back-btn'));
+      const input2 = await screen.findByTestId('add-search-input');
+      fireEvent.change(input2, { target: { value: '知行' } });
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: {
+          readText: vi.fn(async () => {
+            throw new Error('NotAllowedError');
+          }),
+        },
+      });
+      fireEvent.click(await screen.findByTestId('add-web-search-ximalaya'));
+      expect(openExtSpy).toHaveBeenCalledWith(
+        expect.stringContaining('site%3Aximalaya.com%2Falbum'),
+      );
+      fireEvent(window, new Event('focus'));
+      expect(await screen.findByTestId('add-return-paste-btn')).toBeInTheDocument();
+
+      // Suppress unused warning
+      clipText = '';
+      expect(clipText).toBe('');
+    } finally {
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: origClipboard,
+      });
+      openExtSpy.mockRestore();
+      resolveSpy.mockRestore();
+    }
   });
 });

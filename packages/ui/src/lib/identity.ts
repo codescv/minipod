@@ -152,16 +152,23 @@ export function deriveEpisodeKey(feedKey: FeedKey, identity: string): EpisodeKey
 }
 
 /**
- * Detects whether unified Add input is a URL / podcast scheme / Apple link / website
- * rather than plain search text (DESIGN.md §4.2).
+ * Detects whether unified Add input is a URL / podcast scheme / Apple link / Xiaoyuzhou /
+ * Ximalaya link / share text containing a URL rather than plain search text (DESIGN.md §4.2).
  */
 export function looksLikeUrlInput(raw: string): boolean {
   const s = raw.trim();
-  if (!s || /\s/.test(s)) return false;
+  if (!s) return false;
+  if (/\s/.test(s)) {
+    return /https?:\/\/[^\s]+/i.test(s);
+  }
   if (/^(https?:\/\/|itpc:\/\/|itpc:|pcast:\/\/|pcast:|feed:\/\/|antennapod-subscribe:\/\/)/i.test(s)) {
     return true;
   }
-  if (/^(podcasts\.apple\.com|itunes\.apple\.com|subscribeonandroid\.com|antennapod\.org\/deeplink)/i.test(s)) {
+  if (
+    /^(podcasts\.apple\.com|itunes\.apple\.com|subscribeonandroid\.com|antennapod\.org\/deeplink|(?:www\.)?xiaoyuzhoufm\.com|(?:www\.|m\.)?ximalaya\.com)/i.test(
+      s,
+    )
+  ) {
     return true;
   }
   // Domain with a path or common feed TLD, e.g. `example.com/feed.xml` or `atp.fm/rss`

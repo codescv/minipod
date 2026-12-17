@@ -19,6 +19,7 @@ export interface SearcherRegistryDeps {
   readonly now?: () => EpochMs;
   readonly userAgent?: string;
   readonly combinedTimeoutMs?: number;
+  readonly getRsshubBaseUrl?: () => string | undefined | Promise<string | undefined>;
 }
 
 export function createSearcherRegistry(deps: SearcherRegistryDeps): PodcastSearcherRegistry {
@@ -45,6 +46,7 @@ export function createSearcherRegistry(deps: SearcherRegistryDeps): PodcastSearc
   const combined = new CombinedSearcher({
     searchers: peers,
     ...(deps.combinedTimeoutMs !== undefined ? { timeoutMs: deps.combinedTimeoutMs } : {}),
+    ...(deps.getRsshubBaseUrl ? { getRsshubBaseUrl: deps.getRsshubBaseUrl } : {}),
   });
 
   const all: readonly PodcastSearcher[] = [combined, apple, podcastindex, fyyd, gpodder];
@@ -69,6 +71,15 @@ export function createSearcherRegistry(deps: SearcherRegistryDeps): PodcastSearc
         }
       }
       return url;
+    },
+    async lookupWebsiteUrl(feedUrl: string, signal?: AbortSignal): Promise<string | undefined> {
+      for (const p of peers) {
+        if (p.lookupWebsiteUrl) {
+          const link = await p.lookupWebsiteUrl(feedUrl, signal);
+          if (link) return link;
+        }
+      }
+      return undefined;
     },
   };
 }

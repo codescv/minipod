@@ -16,7 +16,15 @@ import type {
   ResolveResult,
 } from '../types';
 import { extractUrlCredentials, extractUrlFromSharedText } from '../util/url';
-import { feedKey, prepareUrl } from './UrlNormalizer';
+import {
+  buildRsshubCandidates,
+  buildXiaoyuzhouRsshubUrl,
+  extractXiaoyuzhouPodcastId,
+  feedKey,
+  isRestrictedFeedHost,
+  isXiaoyuzhouEpisodeUrl,
+  prepareUrl,
+} from './UrlNormalizer';
 
 export interface FeedUrlResolverDeps {
   readonly http: HttpClient;
@@ -24,6 +32,10 @@ export interface FeedUrlResolverDeps {
   readonly userAgent?: string;
   readonly isSubscribed?: (key: FeedKey) => boolean | Promise<boolean>;
   readonly createPreviewId?: () => string;
+  /** Optional custom RSSHub base URL getter (tried first before built-in public fallbacks). */
+  readonly getRsshubBaseUrl?: () => string | undefined | Promise<string | undefined>;
+  /** Per-instance timeout when failing over across RSSHub mirrors (default 8000ms). */
+  readonly rsshubTimeoutMs?: number;
 }
 
 export interface ResolveUrlOptions {
@@ -93,12 +105,37 @@ export function isAccessDeniedHtml(html: string, websiteTitle?: string): boolean
  * 4. Run `TypeDetector` -> `SyndParser` (recording 301/308, `http->https`, or `<itunes:new-feed-url>`).
  * 5. On HTML webpages, run `HtmlFeedDiscoverer`: 1 feed -> auto-follow, N feeds -> `choices`, 0 -> `unsupported-feed`.
  */
+const DEFAULT_RSSHUB_ATTEMPT_TIMEOUT_MS = 8_000;
+
+function extractRsshubOriginFromUrl(rawUrl: string): string | undefined {
+  try {
+    const u = new URL(rawUrl);
+    if (/\/xiaoyuzhou\/podcast\/[0-9a-f]{24}/i.test(u.pathname)) {
+      const idx = u.pathname.toLowerCase().indexOf('/xiaoyuzhou/podcast/');
+      const prefix = idx > 0 ? u.pathname.slice(0, idx) : '';
+      return `${u.origin}${prefix}`;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractXiaoyuzhouPidFromHtml(html: string): string | undefined {
+  const pathMatch = /\/podcast\/([0-9a-f]{24})(?:[/?#"']|$)/i.exec(html);
+  if (pathMatch?.[1]) return pathMatch[1].toLowerCase();
+  const jsonMatch = /"pid"\s*:\s*"([0-9a-f]{24})"/i.exec(html);
+  return jsonMatch?.[1]?.toLowerCase();
+}
+
 export class FeedUrlResolver {
   private readonly http: HttpClient;
   private readonly registry: PodcastSearcherRegistry;
   private readonly userAgent: string;
   private readonly isSubscribed?: (key: FeedKey) => boolean | Promise<boolean>;
   private readonly createPreviewId: () => string;
+  private readonly getRsshubBaseUrl?: () => string | undefined | Promise<string | undefined>;
+  private readonly rsshubTimeoutMs: number;
 
   constructor(deps: FeedUrlResolverDeps) {
     this.http = deps.http;
@@ -106,6 +143,8 @@ export class FeedUrlResolver {
     this.userAgent = deps.userAgent ?? DEFAULT_USER_AGENT;
     if (deps.isSubscribed !== undefined) this.isSubscribed = deps.isSubscribed;
     this.createPreviewId = deps.createPreviewId ?? defaultPreviewId;
+    if (deps.getRsshubBaseUrl !== undefined) this.getRsshubBaseUrl = deps.getRsshubBaseUrl;
+    this.rsshubTimeoutMs = deps.rsshubTimeoutMs ?? DEFAULT_RSSHUB_ATTEMPT_TIMEOUT_MS;
   }
 
   async resolve(input: string, options?: ResolveUrlOptions): Promise<ResolveResult> {
@@ -122,7 +161,75 @@ export class FeedUrlResolver {
       targetUrl = prepareUrl(targetUrl);
     }
 
-    return this.fetchAndInspect(targetUrl, options, true);
+    // Direct Xiaoyuzhou podcast webpage or RSSHub Xiaoyuzhou URL -> resolve via RSSHub failover chain
+    const directXyzId = extractXiaoyuzhouPodcastId(targetUrl);
+    if (directXyzId) {
+      const preferOrigin = extractRsshubOriginFromUrl(targetUrl);
+      return this.resolveViaRsshub(directXyzId, options, preferOrigin);
+    }
+
+    try {
+      return await this.fetchAndInspect(targetUrl, options, true);
+    } catch (err) {
+      const isAccessDenied =
+        err instanceof MiniPodError &&
+        (err.details?.['reason'] === 'access-denied' || err.details?.['status'] === 403);
+      if (isAccessDenied && isRestrictedFeedHost(targetUrl) && this.registry.lookupWebsiteUrl) {
+        const websiteUrl = await this.registry.lookupWebsiteUrl(targetUrl, options?.signal);
+        const fallbackXyzId = websiteUrl ? extractXiaoyuzhouPodcastId(websiteUrl) : undefined;
+        if (fallbackXyzId) {
+          try {
+            return await this.resolveViaRsshub(fallbackXyzId, options);
+          } catch {
+            // Fall through and surface the clear 403 error on the original host
+          }
+        }
+      }
+      throw err;
+    }
+  }
+
+  private async resolveViaRsshub(
+    podcastId: string,
+    options?: ResolveUrlOptions,
+    preferOrigin?: string,
+  ): Promise<ResolveResult> {
+    const customBase = await this.getRsshubBaseUrl?.();
+    const candidates = buildRsshubCandidates(customBase, preferOrigin);
+    let lastError: unknown;
+
+    for (const base of candidates) {
+      if (options?.signal?.aborted) {
+        throw new MiniPodError('cancelled', 'Feed resolution cancelled');
+      }
+      const rsshubUrl = buildXiaoyuzhouRsshubUrl(podcastId, base);
+      const attemptCtrl = new AbortController();
+      const onOuterAbort = () => attemptCtrl.abort(options?.signal?.reason);
+      if (options?.signal) {
+        options.signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+      const timer = setTimeout(() => attemptCtrl.abort(), this.rsshubTimeoutMs);
+      try {
+        return await this.fetchAndInspect(
+          rsshubUrl,
+          { ...(options ?? {}), signal: attemptCtrl.signal },
+          false,
+        );
+      } catch (err) {
+        lastError = err;
+        if (options?.signal?.aborted) {
+          throw new MiniPodError('cancelled', 'Feed resolution cancelled');
+        }
+      } finally {
+        clearTimeout(timer);
+        if (options?.signal) {
+          options.signal.removeEventListener('abort', onOuterAbort);
+        }
+      }
+    }
+
+    if (lastError instanceof Error) throw lastError;
+    throw new MiniPodError('network', `All RSSHub instances failed for Xiaoyuzhou podcast ${podcastId}`);
   }
 
   private async lookupWithSearchFallback(url: string, signal?: AbortSignal): Promise<string> {
@@ -236,6 +343,12 @@ export class FeedUrlResolver {
         Boolean(contentType && /text\/html|application\/xhtml\+xml/i.test(contentType));
 
       if (allowHtmlDiscovery && isHtmlLike) {
+        if (isXiaoyuzhouEpisodeUrl(finalUrl) || isXiaoyuzhouEpisodeUrl(cleanUrl)) {
+          const episodePid = extractXiaoyuzhouPidFromHtml(text);
+          if (episodePid) {
+            return this.resolveViaRsshub(episodePid, options);
+          }
+        }
         const discovered = discoverFeeds(text, finalUrl);
         if (discovered.length === 1) {
           return this.fetchAndInspect(prepareUrl(discovered[0]!.url, finalUrl), options, false);

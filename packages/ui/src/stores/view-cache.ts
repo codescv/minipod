@@ -71,6 +71,8 @@ export interface HostViewCache {
   topChartsCountries: readonly { readonly code: CountryCode; readonly name: string }[];
   readonly topChartsByCountry: Map<CountryCode, readonly SearchResult[]>;
   readonly searchResultsByKey: Map<string, readonly SearchResult[]>;
+  /** Feed URLs confirmed unreachable (403/404) during this session; auto-hidden from search lists. */
+  readonly unavailableFeedUrls: Set<string>;
 }
 
 const hostViewCaches = new WeakMap<PlatformHost, HostViewCache>();
@@ -99,6 +101,7 @@ function createEmptyHostViewCache(): HostViewCache {
     topChartsCountries: [],
     topChartsByCountry: new Map(),
     searchResultsByKey: new Map(),
+    unavailableFeedUrls: new Set(),
   };
 }
 

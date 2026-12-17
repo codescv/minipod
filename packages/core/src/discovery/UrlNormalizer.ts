@@ -6,6 +6,113 @@ import { safeDecodeComponent } from '../util/url';
 const AP_SUBSCRIBE = 'antennapod-subscribe://';
 const AP_SUBSCRIBE_DEEPLINK = 'antennapod.org/deeplink/subscribe';
 
+/** Verified public RSSHub instances tried in order after any user-configured `rsshubBaseUrl`. */
+export const DEFAULT_RSSHUB_INSTANCES: readonly string[] = [
+  'https://rsshub.rssforever.com',
+  'https://rsshub-balancer.virworks.moe',
+  'https://rsshub.ktachibana.party',
+  'https://rss.wudifeixue.com',
+];
+
+const RESTRICTED_FEED_HOSTS = new Set(['feed.xyzfm.space']);
+const XIAOYUZHOU_PODCAST_PATH_RE = /\/(?:xiaoyuzhou\/)?podcast\/([0-9a-f]{24})(?:[/?#]|$)/i;
+const XIAOYUZHOU_HOST_RE = /(?:^|\.)xiaoyuzhoufm\.com$/i;
+const XIAOYUZHOU_RSSHUB_PATH_RE = /\/xiaoyuzhou\/podcast\/([0-9a-f]{24})(?:[/?#]|$)/i;
+const XIMALAYA_HOST_RE = /(?:^|\.)ximalaya\.com$/i;
+
+/** Returns true for feed hosts known to enforce CDN IP whitelists against generic podcast clients. */
+export function isRestrictedFeedHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.trim().toLowerCase();
+    return RESTRICTED_FEED_HOSTS.has(host);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extracts a numeric Ximalaya album ID from a Ximalaya webpage URL
+ * (e.g. `https://www.ximalaya.com/album/46199233`, `https://m.ximalaya.com/album/46199233?foo=1`),
+ * ignoring URLs that already point directly to `.xml`.
+ */
+export function extractXimalayaAlbumId(rawUrl: string): string | undefined {
+  try {
+    const u = new URL(rawUrl);
+    if (!XIMALAYA_HOST_RE.test(u.hostname)) return undefined;
+    if (/\.xml$/i.test(u.pathname)) return undefined;
+    const pathMatch = /^\/album\/(\d+)\/?$/i.exec(u.pathname);
+    if (pathMatch?.[1]) return pathMatch[1];
+    const queryId = u.searchParams.get('albumId');
+    if (queryId && /^\d+$/.test(queryId)) return queryId;
+    return undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Extracts a 24-hex Xiaoyuzhou podcast ID from either a `xiaoyuzhoufm.com/podcast/<id>` URL
+ * or an RSSHub `/xiaoyuzhou/podcast/<id>` URL.
+ */
+export function extractXiaoyuzhouPodcastId(rawUrl: string): string | undefined {
+  try {
+    const u = new URL(rawUrl);
+    if (XIAOYUZHOU_HOST_RE.test(u.hostname)) {
+      const m = XIAOYUZHOU_PODCAST_PATH_RE.exec(u.pathname);
+      return m?.[1]?.toLowerCase();
+    }
+    const rsshubMatch = XIAOYUZHOU_RSSHUB_PATH_RE.exec(u.pathname);
+    return rsshubMatch?.[1]?.toLowerCase();
+  } catch {
+    return undefined;
+  }
+}
+
+/** Returns true if `rawUrl` is a `xiaoyuzhoufm.com/episode/<id>` single-episode share URL. */
+export function isXiaoyuzhouEpisodeUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    return XIAOYUZHOU_HOST_RE.test(u.hostname) && /^\/episode\/[0-9a-f]{24}(?:\/|$)/i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** Normalizes a user-configured RSSHub base URL (origin + optional path prefix, no trailing slash). */
+export function normalizeRsshubBaseUrl(raw?: string): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const u = new URL(withScheme);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
+    const cleanPath = u.pathname.replace(/\/+$/, '');
+    return `${u.origin}${cleanPath}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Builds an ordered, deduplicated list of RSSHub base URLs (custom first, then built-in public fallbacks). */
+export function buildRsshubCandidates(customBaseUrl?: string, preferOrigin?: string): string[] {
+  const out: string[] = [];
+  const push = (raw?: string) => {
+    const norm = normalizeRsshubBaseUrl(raw);
+    if (norm && !out.includes(norm)) out.push(norm);
+  };
+  push(preferOrigin);
+  push(customBaseUrl);
+  for (const fallback of DEFAULT_RSSHUB_INSTANCES) {
+    push(fallback);
+  }
+  return out;
+}
+
+export function buildXiaoyuzhouRsshubUrl(podcastId: string, baseUrl: string): string {
+  const norm = normalizeRsshubBaseUrl(baseUrl) ?? DEFAULT_RSSHUB_INSTANCES[0]!;
+  return `${norm}/xiaoyuzhou/podcast/${podcastId.toLowerCase()}`;
+}
+
 /**
  * Port of AntennaPod's `UrlChecker.prepareUrl(url, base)`.
  *
@@ -88,13 +195,17 @@ export function prepareUrl(rawUrl: string, baseUrl?: string): string {
     const stripped = trimmed.replace(/(?:www\.)?subscribeonandroid\.com\//i, '');
     return prepareUrl(stripped);
   }
-  if (trimmed.startsWith('//')) {
-    return `https:${trimmed}`;
+  const normalized = trimmed.startsWith('//')
+    ? `https:${trimmed}`
+    : !lower.startsWith('http://') && !lower.startsWith('https://')
+      ? `http://${trimmed}`
+      : trimmed;
+
+  const ximalayaAlbumId = extractXimalayaAlbumId(normalized);
+  if (ximalayaAlbumId) {
+    return `https://www.ximalaya.com/album/${ximalayaAlbumId}.xml`;
   }
-  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
-    return `http://${trimmed}`;
-  }
-  return trimmed;
+  return normalized;
 }
 
 /**

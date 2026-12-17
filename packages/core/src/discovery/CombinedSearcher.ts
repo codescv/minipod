@@ -5,11 +5,93 @@ import {
   type PodcastSearcher,
   type SearchResult,
 } from '../types';
-import { feedKey } from './UrlNormalizer';
+import {
+  buildRsshubCandidates,
+  buildXiaoyuzhouRsshubUrl,
+  extractXiaoyuzhouPodcastId,
+  feedKey,
+  isRestrictedFeedHost,
+} from './UrlNormalizer';
 
 export interface CombinedSearcherDeps {
   readonly searchers: readonly PodcastSearcher[];
   readonly timeoutMs?: number;
+  readonly getRsshubBaseUrl?: () => string | undefined | Promise<string | undefined>;
+}
+
+function normalizeShowTitleBase(title: string): string {
+  const trimmed = title.trim().toLowerCase();
+  const base = trimmed.split(/[｜|—–:：（(]|\s+-\s+/)[0]?.trim() ?? trimmed;
+  return base.replace(/\s+/g, ' ');
+}
+
+function hasOpenMirrorForShow(restricted: SearchResult, openResults: readonly SearchResult[]): boolean {
+  const base = normalizeShowTitleBase(restricted.title);
+  const full = restricted.title.trim().toLowerCase();
+  if (base.length < 2) return false;
+  return openResults.some((cand) => {
+    const candBase = normalizeShowTitleBase(cand.title);
+    const candFull = cand.title.trim().toLowerCase();
+    return (
+      candBase === base ||
+      (candBase.length >= 2 && (full.includes(candBase) || candFull.includes(base)))
+    );
+  });
+}
+
+/**
+ * Post-processes federated search results to hide or transparently heal IP-restricted hosts
+ * (e.g. `feed.xyzfm.space`):
+ * - Drops a restricted entry when an open mirror (e.g. `ximalaya.com`, `fireside.fm`) for the
+ *   same show is already present in the result list.
+ * - Otherwise, if directory metadata supplied a Xiaoyuzhou `websiteUrl` with a 24-hex podcast ID,
+ *   rewrites the feed URL to the primary RSSHub instance so the show opens directly.
+ * - Any remaining restricted entries without an open mirror or Xiaoyuzhou ID are demoted to the end.
+ */
+export function filterAndHealRestrictedResults(
+  results: readonly SearchResult[],
+  rsshubBaseUrl?: string,
+): SearchResult[] {
+  const openResults = results.filter((r) => !isRestrictedFeedHost(r.feedUrl));
+  const primaryRsshub = buildRsshubCandidates(rsshubBaseUrl)[0]!;
+  const preferred: SearchResult[] = [];
+  const demoted: SearchResult[] = [];
+  const seenKeys = new Set<FeedKey>();
+
+  for (const r of results) {
+    if (!isRestrictedFeedHost(r.feedUrl)) {
+      const k = safeDedupeKey(r.feedUrl);
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        preferred.push(r);
+      }
+      continue;
+    }
+
+    if (hasOpenMirrorForShow(r, openResults)) {
+      // Open mirror for the same show already exists — auto-filter out the blocked duplicate.
+      continue;
+    }
+
+    const xyzId = r.websiteUrl ? extractXiaoyuzhouPodcastId(r.websiteUrl) : undefined;
+    if (xyzId) {
+      const healedUrl = buildXiaoyuzhouRsshubUrl(xyzId, primaryRsshub);
+      const k = safeDedupeKey(healedUrl);
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        preferred.push({ ...r, feedUrl: healedUrl });
+      }
+      continue;
+    }
+
+    const k = safeDedupeKey(r.feedUrl);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      demoted.push(r);
+    }
+  }
+
+  return [...preferred, ...demoted];
 }
 
 function safeDedupeKey(rawFeedUrl: string): FeedKey {
@@ -72,11 +154,16 @@ export function weightSearchResults(
       const existing = byKey.get(k);
       if (!existing) {
         byKey.set(k, r);
-      } else if ((!existing.imageUrl && r.imageUrl) || (!existing.author && r.author)) {
+      } else if (
+        (!existing.imageUrl && r.imageUrl) ||
+        (!existing.author && r.author) ||
+        (!existing.websiteUrl && r.websiteUrl)
+      ) {
         byKey.set(k, {
           ...existing,
           ...(existing.author ? {} : r.author ? { author: r.author } : {}),
           ...(existing.imageUrl ? {} : r.imageUrl ? { imageUrl: r.imageUrl } : {}),
+          ...(existing.websiteUrl ? {} : r.websiteUrl ? { websiteUrl: r.websiteUrl } : {}),
         });
       }
 
@@ -97,10 +184,12 @@ export class CombinedSearcher implements PodcastSearcher {
 
   private readonly searchers: readonly PodcastSearcher[];
   private readonly timeoutMs: number;
+  private readonly getRsshubBaseUrl?: () => string | undefined | Promise<string | undefined>;
 
   constructor(deps: CombinedSearcherDeps) {
     this.searchers = deps.searchers;
     this.timeoutMs = deps.timeoutMs ?? COMBINED_SEARCH_TIMEOUT_MS;
+    if (deps.getRsshubBaseUrl) this.getRsshubBaseUrl = deps.getRsshubBaseUrl;
   }
 
   async search(query: string, signal?: AbortSignal): Promise<SearchResult[]> {
@@ -135,7 +224,9 @@ export class CombinedSearcher implements PodcastSearcher {
       }
     }
 
-    return weightSearchResults(fulfilledLists);
+    const weighted = weightSearchResults(fulfilledLists);
+    const customRsshub = await this.getRsshubBaseUrl?.();
+    return filterAndHealRestrictedResults(weighted, customRsshub);
   }
 }
 

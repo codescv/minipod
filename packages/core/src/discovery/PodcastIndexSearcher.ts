@@ -23,10 +23,15 @@ interface PodcastIndexFeedJson {
   readonly image?: string;
   readonly artwork?: string;
   readonly url?: string;
+  readonly link?: string;
 }
 
 interface PodcastIndexResponseJson {
   readonly feeds?: readonly PodcastIndexFeedJson[];
+}
+
+interface PodcastIndexByFeedUrlJson {
+  readonly feed?: PodcastIndexFeedJson | readonly unknown[];
 }
 
 /**
@@ -100,15 +105,46 @@ export class PodcastIndexSearcher implements PodcastSearcher {
       const title = feed.title?.trim() || 'Unknown';
       const author = feed.author?.trim();
       const imageUrl = feed.image?.trim() || feed.artwork?.trim();
+      const websiteUrl = feed.link?.trim();
       out.push({
         title,
         feedUrl,
         source: 'podcastindex',
         ...(author ? { author } : {}),
         ...(imageUrl ? { imageUrl } : {}),
+        ...(websiteUrl ? { websiteUrl } : {}),
       });
     }
     return out;
+  }
+
+  async lookupWebsiteUrl(feedUrl: string, signal?: AbortSignal): Promise<string | undefined> {
+    const trimmed = feedUrl.trim();
+    if (!trimmed) return undefined;
+    try {
+      const apiHeaderTime = String(Math.floor(this.now() / 1000));
+      const authorization = await sha1Hex(`${this.keys.key}${this.keys.secret}${apiHeaderTime}`);
+      const url = `https://api.podcastindex.org/api/1.0/podcasts/byfeedurl?url=${encodeURIComponent(trimmed)}`;
+      const resp = await this.http({
+        url,
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'X-Auth-Date': apiHeaderTime,
+          'X-Auth-Key': this.keys.key,
+          Authorization: authorization,
+          'User-Agent': this.userAgent,
+        },
+        ...(signal ? { signal } : {}),
+      });
+      if (resp.status < 200 || resp.status >= 300) return undefined;
+      const parsed = JSON.parse(await resp.text()) as PodcastIndexByFeedUrlJson;
+      if (!parsed.feed || Array.isArray(parsed.feed)) return undefined;
+      const link = (parsed.feed as PodcastIndexFeedJson).link?.trim();
+      return link || undefined;
+    } catch {
+      return undefined;
+    }
   }
 }
 

@@ -216,7 +216,7 @@ export class MockPlatformHost implements PlatformHost {
     this.info = {
       platform,
       os: platform === 'android' ? 'Android 15' : 'Linux x86_64',
-      appVersion: options?.appVersion ?? '0.1.47',
+      appVersion: options?.appVersion ?? '0.1.48',
       capabilities,
       deviceId: 'd_0123456789abcdef0123456789abcdef',
       deviceName,
@@ -1630,10 +1630,19 @@ export class MockPlatformHost implements PlatformHost {
     get: async () => this.settingsState,
 
     update: async (patch) => {
+      const rawRsshub =
+        'rsshubBaseUrl' in patch ? patch.rsshubBaseUrl : this.settingsState.rsshubBaseUrl;
+      const rsshubBaseUrl =
+        typeof rawRsshub === 'string' && rawRsshub.trim() ? rawRsshub.trim() : undefined;
+      const { rsshubBaseUrl: _dropCur, ...curRest } = this.settingsState;
+      const { rsshubBaseUrl: _dropPatch, ...patchRest } = patch;
+      void _dropCur;
+      void _dropPatch;
       this.settingsState = {
-        ...this.settingsState,
-        ...patch,
+        ...curRest,
+        ...patchRest,
         sync: patch.sync ? { ...this.settingsState.sync, ...patch.sync } : this.settingsState.sync,
+        ...(rsshubBaseUrl !== undefined ? { rsshubBaseUrl } : {}),
       };
       this.emit({ type: 'settings-changed', settings: this.settingsState });
       return this.settingsState;

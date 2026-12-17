@@ -85,6 +85,11 @@ function sanitizeSettings(raw: Partial<AppSettings> | undefined, fallbackDeviceN
   // Legacy (`schemaVersion < 2`) rows may carry a stale `deleteDownloadWhenPlayed: false` from before
   // the toggle was removed (v0.1.14): auto-deleting played downloads is now always-on, so force `true`.
   const legacySchema = (Number(raw.schemaVersion) || 1) < APP_SETTINGS_SCHEMA_VERSION;
+  const rsshubBaseUrl =
+    typeof raw.rsshubBaseUrl === 'string' && raw.rsshubBaseUrl.trim()
+      ? raw.rsshubBaseUrl.trim()
+      : undefined;
+
   return {
     schemaVersion: APP_SETTINGS_SCHEMA_VERSION,
     deleteDownloadWhenPlayed:
@@ -103,6 +108,7 @@ function sanitizeSettings(raw: Partial<AppSettings> | undefined, fallbackDeviceN
       raw.uiLanguage === 'en' || raw.uiLanguage === 'zh-CN' || raw.uiLanguage === 'ja'
         ? raw.uiLanguage
         : 'system',
+    ...(rsshubBaseUrl !== undefined ? { rsshubBaseUrl } : {}),
   };
 }
 

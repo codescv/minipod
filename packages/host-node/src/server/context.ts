@@ -84,7 +84,7 @@ import { SettingsStore } from '../settings/store';
 import { NodeSyncService } from '../sync/scheduler-host';
 import { applyNodeUpdate, checkNodeUpdate } from '../updater/self-updater';
 
-export const MINIPOD_VERSION = '0.1.47';
+export const MINIPOD_VERSION = '0.1.48';
 
 const DESKTOP_CAPABILITIES: HostCapabilities = {
   nativeAudio: false,
@@ -350,9 +350,12 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
   refresherRef = refresher;
   refresher.configureBackgroundRefresh(bootSettings.backgroundRefreshHours);
 
+  const getRsshubBaseUrl = () => settingsStore.get().rsshubBaseUrl;
+
   const searcherRegistry = createSearcherRegistry({
     http,
     userAgent,
+    getRsshubBaseUrl,
     ...(options?.podcastIndexKeys ? { podcastIndexKeys: options.podcastIndexKeys } : {}),
   });
 
@@ -366,6 +369,7 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
     http,
     registry: searcherRegistry,
     userAgent,
+    getRsshubBaseUrl,
     isSubscribed: (fk) => feedsRepo.isSubscribed(fk),
   });
 

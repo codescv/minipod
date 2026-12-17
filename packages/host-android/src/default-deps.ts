@@ -17,7 +17,7 @@ import {
 } from './storage/idb';
 
 /** Bumped automatically by `scripts/bump-version.mjs` when packaging APKs. */
-export const version = '0.1.47';
+export const version = '0.1.48';
 
 export interface CapacitorHostDeps {
   readonly plugin: MiniPodPlugin;

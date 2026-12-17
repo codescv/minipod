@@ -130,6 +130,8 @@ export interface SearchResult {
   readonly imageUrl?: string;
   /** May be an `https://itunes.apple.com/lookup?id=…` URL until resolved via `lookupUrl`. */
   readonly feedUrl: string;
+  /** Optional show homepage URL reported by directories (e.g. PodcastIndex `feed.link`). */
+  readonly websiteUrl?: string;
   readonly source: SourceId;
 }
 
@@ -142,6 +144,8 @@ export interface PodcastSearcher {
   /** True when `url` must be translated before fetching (Apple: `itunes.apple.com` or `podcasts.apple.com/…/idNNN`). */
   urlNeedsLookup?(url: string): boolean;
   lookupUrl?(url: string, signal?: AbortSignal): Promise<string>;
+  /** Optional directory lookup returning a feed's homepage `websiteUrl` (e.g. PodcastIndex `byfeedurl`). */
+  lookupWebsiteUrl?(feedUrl: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 export interface PodcastSearcherRegistry {
@@ -150,6 +154,7 @@ export interface PodcastSearcherRegistry {
   byId(id: SourceId): PodcastSearcher;
   urlNeedsLookup(url: string): boolean;
   lookupUrl(url: string, signal?: AbortSignal): Promise<string>;
+  lookupWebsiteUrl?(feedUrl: string, signal?: AbortSignal): Promise<string | undefined>;
 }
 
 export interface TopListLoader {
@@ -835,6 +840,8 @@ export interface AppSettings {
   readonly topChartsCountry: CountryCode;
   readonly subscriptionsLayout: 'grid' | 'list';
   readonly uiLanguage: 'system' | 'en' | 'zh-CN' | 'ja';
+  /** Optional user-configured RSSHub instance origin (tried first before built-in public fallbacks). */
+  readonly rsshubBaseUrl?: string;
 }
 
 // ---------------------------------------------------------------------------
