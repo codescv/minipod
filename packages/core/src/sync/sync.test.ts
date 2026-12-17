@@ -1341,7 +1341,9 @@ describe('sync/subscriptions excludeFromTimeline CRDT & schema v1 compatibility'
     expect(entityMapsEqual(reIncluded, mergeSyncDocuments(docAbsent, docExcluded))).toBe(true);
     expect(entityMapsEqual(reIncluded, mergeSyncDocuments(reIncluded, reIncluded))).toBe(true);
 
-    // Equal-HLC tie-break with same deviceId is commutative and idempotent.
+    // Equal-HLC tie-break with same deviceId is commutative, associative, idempotent,
+    // AND prefers `excludeFromTimeline: true` over omitted/false even when the stripped
+    // row has a lexicographically smaller `title` / `imageUrl` (e.g. RSS refresh drift).
     const eqA: SyncDocument = {
       ...base,
       subscriptions: {
@@ -1349,6 +1351,8 @@ describe('sync/subscriptions excludeFromTimeline CRDT & schema v1 compatibility'
         items: {
           f_tie: {
             url: 'https://tie.example/rss.xml',
+            title: 'Zeta Show',
+            imageUrl: 'https://cdn.example/z.jpg',
             excludeFromTimeline: true,
             updatedAt: 5_000,
             deleted: false,
@@ -1364,6 +1368,7 @@ describe('sync/subscriptions excludeFromTimeline CRDT & schema v1 compatibility'
         items: {
           f_tie: {
             url: 'https://tie.example/rss.xml',
+            title: 'Alpha Show',
             updatedAt: 5_000,
             deleted: false,
             deviceId: 'd_same',
@@ -1371,6 +1376,197 @@ describe('sync/subscriptions excludeFromTimeline CRDT & schema v1 compatibility'
         },
       },
     };
-    expect(entityMapsEqual(mergeSyncDocuments(eqA, eqB), mergeSyncDocuments(eqB, eqA))).toBe(true);
+    const eqC: SyncDocument = {
+      ...base,
+      subscriptions: {
+        floor: 0,
+        items: {
+          f_tie: {
+            url: 'https://tie.example/rss.xml',
+            movedTo: 'https://moved.example/rss.xml',
+            updatedAt: 5_000,
+            deleted: false,
+            deviceId: 'd_same',
+          },
+        },
+      },
+    };
+    const mergedAB = mergeSyncDocuments(eqA, eqB);
+    const mergedBA = mergeSyncDocuments(eqB, eqA);
+    expect(entityMapsEqual(mergedAB, mergedBA)).toBe(true);
+    expect(mergedAB.subscriptions.items['f_tie']?.excludeFromTimeline).toBe(true);
+    expect(mergedBA.subscriptions.items['f_tie']?.excludeFromTimeline).toBe(true);
+    expect(entityMapsEqual(mergeSyncDocuments(mergedAB, eqC), mergeSyncDocuments(eqA, mergeSyncDocuments(eqB, eqC)))).toBe(true);
+    expect(mergeSyncDocuments(mergedAB, eqC).subscriptions.items['f_tie']?.excludeFromTimeline).toBe(true);
+    expect(mergeSyncDocuments(mergedAB, eqC).subscriptions.items['f_tie']?.movedTo).toBe('https://moved.example/rss.xml');
+  });
+
+  it('forces one full blob pull after app upgrade (hydrating excludeFromTimeline despite matching ETag, preventing 304+dirty wipe) and self-heals stripped older-client uploads', async () => {
+    let now = 1_900_000_000_000;
+    let remoteBytes: Uint8Array | null = null;
+    let remoteEtag = 'etag_1';
+    const seenIfNoneMatch: Array<string | null> = [];
+    const provider: CloudFileProvider = {
+      id: 'drive-appdata',
+      supportsNativeConditionalWrite: false,
+      supportsCheapHead: true,
+      probe: async () => ({ ok: true, exists: remoteBytes !== null, etag: remoteBytes ? remoteEtag : null }),
+      head: async () => (remoteBytes ? remoteEtag : null),
+      read: async (ifNoneMatch) => {
+        seenIfNoneMatch.push(ifNoneMatch);
+        if (!remoteBytes) return { kind: 'missing' };
+        if (ifNoneMatch !== null && ifNoneMatch === remoteEtag) return { kind: 'not-modified' };
+        return { kind: 'blob', bytes: remoteBytes.slice(), etag: remoteEtag };
+      },
+      write: async (bytes, ifMatch) => {
+        if (ifMatch !== null && ifMatch !== remoteEtag) return { kind: 'conflict' };
+        remoteBytes = bytes.slice();
+        remoteEtag = `etag_${Number(remoteEtag.split('_')[1] ?? '1') + 1}`;
+        return { kind: 'ok', newEtag: remoteEtag };
+      },
+    };
+
+    // Device A (v0.1.50) sets `excludeFromTimeline: true` and uploads (with Device B already registered in remote devices).
+    const storeA = new InMemorySyncStore('d_A', 'iPhone');
+    await storeA.setSyncState({
+      remoteDevices: { d_B: { name: 'Android', app: 'test/0.0.45', lastSeenAt: now - 60_000 } },
+    });
+    const hlcA = new HybridLogicalClock(0, () => now);
+    const engineA = new SyncEngine({ store: storeA, provider, hlc: hlcA, backgroundSync: false, now: () => now });
+    const subTs = hlcA.now();
+    storeA.subs.set('f_news', {
+      item: {
+        url: 'https://news.example/rss.xml',
+        title: 'Daily News',
+        excludeFromTimeline: true,
+        updatedAt: subTs,
+        deleted: false,
+        deviceId: 'd_A',
+      },
+      dirty: true,
+    });
+    expect((await engineA.run('subscriptions-changed')).uploaded).toBe(true);
+    const etagWithExclude = remoteEtag;
+
+    // Scenario 1: Device B previously synced on pre-v0.1.46 -> cached `remoteEtag = etagWithExclude`
+    // and saved `f_news` at the EXACT same `(subTs, 'd_A')` WITHOUT `excludeFromTimeline` (`syncedAppVersion` unset).
+    const storeB = new InMemorySyncStore('d_B', 'Android');
+    storeB.subs.set('f_news', {
+      item: {
+        url: 'https://news.example/rss.xml',
+        title: 'Daily News',
+        updatedAt: subTs,
+        deleted: false,
+        deviceId: 'd_A',
+      },
+      dirty: false,
+    });
+    await storeB.setSyncState({
+      remoteEtag: etagWithExclude,
+      remoteRev: 1,
+      remoteDevices: { d_A: { name: 'iPhone', app: 'test/0.1.0', lastSeenAt: now } },
+      lastPullAt: now - 60_000,
+    });
+
+    const engineB = new SyncEngine({
+      store: storeB,
+      provider,
+      hlc: new HybridLogicalClock(0, () => now),
+      backgroundSync: false,
+      now: () => now,
+    });
+
+    seenIfNoneMatch.length = 0;
+    const pullRes = await engineB.run('foreground');
+    // Must bypass 304 once on upgrade (`ifNoneMatch === null`), hydrate `excludeFromTimeline: true`, and NOT upload.
+    expect(seenIfNoneMatch).toEqual([null]);
+    expect(pullRes.pulled).toBe(true);
+    expect(pullRes.uploaded).toBe(false);
+    expect(storeB.subs.get('f_news')?.item.excludeFromTimeline).toBe(true);
+    expect(storeB.state.syncedAppVersion).toBe('test/0.1.0');
+
+    // Subsequent automatic pull on the same app version uses cheap 304!
+    seenIfNoneMatch.length = 0;
+    const secondPull = await engineB.run('periodic');
+    expect(seenIfNoneMatch).toEqual([etagWithExclude]);
+    expect(secondPull.uploaded).toBe(false);
+
+    // Explicit idle `manual` ("Sync Now") bypasses 304 to reconcile fresh remote bytes.
+    seenIfNoneMatch.length = 0;
+    const manualPull = await engineB.run('manual');
+    expect(seenIfNoneMatch).toEqual([null]);
+    expect(manualPull.uploaded).toBe(false);
+
+    // Scenario 2: Device C upgrades from pre-v0.1.46 WITH an unrelated local dirty progress edit
+    // while its cached ETag still matches cloud -> must NOT take `304 + dirty` and wipe `excludeFromTimeline`!
+    const storeC = new InMemorySyncStore('d_C', 'Android2');
+    storeC.subs.set('f_news', {
+      item: {
+        url: 'https://news.example/rss.xml',
+        title: 'Daily News',
+        updatedAt: subTs,
+        deleted: false,
+        deviceId: 'd_A',
+      },
+      dirty: false,
+    });
+    storeC.progress.set('e_ep1', {
+      item: {
+        feedKey: 'f_news',
+        positionMs: 15_000,
+        state: 'IN_PROGRESS',
+        updatedAt: now + 5_000,
+        deviceId: 'd_C',
+      },
+      dirty: true,
+    });
+    await storeC.setSyncState({
+      remoteEtag: etagWithExclude,
+      remoteRev: 1,
+      remoteDevices: { d_A: { name: 'iPhone', app: 'test/0.1.0', lastSeenAt: now } },
+      lastPullAt: now - 60_000,
+    });
+    const engineC = new SyncEngine({
+      store: storeC,
+      provider,
+      hlc: new HybridLogicalClock(0, () => now + 5_000),
+      backgroundSync: false,
+      now: () => now + 5_000,
+    });
+    seenIfNoneMatch.length = 0;
+    const resC = await engineC.run('progress-paused');
+    expect(seenIfNoneMatch).toEqual([null]);
+    expect(resC.uploaded).toBe(true);
+    expect(storeC.subs.get('f_news')?.item.excludeFromTimeline).toBe(true);
+    const cloudAfterC = await parseSyncDocumentBytes(remoteBytes!);
+    expect(cloudAfterC.subscriptions.items['f_news']?.excludeFromTimeline).toBe(true);
+    expect(cloudAfterC.progress.items['e_ep1']?.positionMs).toBe(15_000);
+
+    // Scenario 3: An older pre-v0.1.46 client strips `excludeFromTimeline` and re-uploads at the SAME `(subTs, 'd_A')`.
+    // When Device A pulls, `excludeFromTimeline: true` beats stripped `false` and automatically self-heals the cloud!
+    const strippedDoc: SyncDocument = {
+      ...cloudAfterC,
+      rev: cloudAfterC.rev + 1,
+      subscriptions: {
+        floor: cloudAfterC.subscriptions.floor,
+        items: {
+          f_news: {
+            url: 'https://news.example/rss.xml',
+            title: 'Daily News',
+            updatedAt: subTs,
+            deleted: false,
+            deviceId: 'd_A',
+          },
+        },
+      },
+    };
+    remoteBytes = serializeSyncDocument(strippedDoc);
+    remoteEtag = 'etag_stripped';
+
+    const healRes = await engineA.run('foreground');
+    expect(healRes.uploaded).toBe(true);
+    expect(storeA.subs.get('f_news')?.item.excludeFromTimeline).toBe(true);
+    const healedCloud = await parseSyncDocumentBytes(remoteBytes!);
+    expect(healedCloud.subscriptions.items['f_news']?.excludeFromTimeline).toBe(true);
   });
 });

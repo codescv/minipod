@@ -718,6 +718,8 @@ export interface SyncState {
   readonly lastRemoteFingerprint?: string | null;
   /** Set when switching to a different remote target or re-authorizing an account; cleared once new-lineage restamp commits. */
   readonly pendingLineageReset?: boolean;
+  /** App version (`minipod/x.y.z`) that last completed a full sync; changing it forces one full blob pull after upgrade. */
+  readonly syncedAppVersion?: string | null;
 }
 
 /** Local document plus dirtiness, as produced by `SyncStore.loadLocalDoc()` (ARCHITECTURE.md §7.6). */

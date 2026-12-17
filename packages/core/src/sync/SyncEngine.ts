@@ -525,10 +525,18 @@ export class SyncEngine {
 
         // If dirty and we have not yet cached remote `devices` (or a lineage reset is pending),
         // force a full `blob` read instead of 304 so `devices` and `newLineage` are accurate (SYNC-P0-04, SYNC-P0-05).
+        // Also force a full `blob` read once after an app version upgrade (so backward-compatible
+        // schema-v1 fields like `excludeFromTimeline` are hydrated instead of skipped on 304 or
+        // clobbered by a `304 + dirty` upload) and on idle manual sync (`reason === 'manual' && dirtyTotal === 0`).
         const hasCachedRemoteDevices =
           state.remoteDevices !== undefined && Object.keys(state.remoteDevices).length > 0;
+        const appVersionChanged =
+          state.remoteEtag !== null && state.syncedAppVersion !== localSnap.device.app;
         const mustReadBlob =
-          (dirtyTotal > 0 && !hasCachedRemoteDevices) || state.pendingLineageReset === true;
+          (dirtyTotal > 0 && !hasCachedRemoteDevices) ||
+          state.pendingLineageReset === true ||
+          appVersionChanged ||
+          (reason === 'manual' && dirtyTotal === 0);
 
         // On conflict retry (`attempt > 0`), pass `null` for `ifNoneMatch` so we always read fresh remote bytes
         const ifNoneMatch = attempt === 0 && !mustReadBlob ? state.remoteEtag : null;
@@ -750,6 +758,7 @@ export class SyncEngine {
               hlcLast: this.hlc.current(),
               lastPullAt: attemptNow,
               remoteDevices: merged.devices,
+              syncedAppVersion: localSnap.device.app,
               ...(clearPendingLineageReset ? { pendingLineageReset: false } : {}),
               ...computeDriveFingerprintPatch(provider, providerFileId),
             }),
@@ -837,6 +846,7 @@ export class SyncEngine {
               ...(pulled ? { lastPullAt: attemptNow } : {}),
               lastPushAt: attemptNow,
               remoteDevices: docToUpload.devices,
+              syncedAppVersion: localSnap.device.app,
               ...(clearPendingLineageReset ? { pendingLineageReset: false } : {}),
               ...computeDriveFingerprintPatch(provider, providerFileId),
             }),
@@ -974,6 +984,7 @@ export class SyncEngine {
         remoteRev: 0,
         remoteDevices: {},
         pendingLineageReset: false,
+        syncedAppVersion: null,
         hlcLast: this.hlc.current(),
       }),
     );

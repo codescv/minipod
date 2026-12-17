@@ -66,6 +66,7 @@ interface SyncStateRow {
   remote_devices_json?: string | null;
   last_remote_fingerprint?: string | null;
   pending_lineage_reset?: number | null;
+  synced_app_version?: string | null;
   timeline_cutoff_ms?: number | null;
   timeline_cutoff_dirty?: number | null;
   active_episode_json?: string | null;
@@ -277,6 +278,7 @@ export class SqliteSyncStore implements SyncStore {
       ...(remoteDevices !== undefined ? { remoteDevices } : {}),
       ...(row.last_remote_fingerprint !== undefined ? { lastRemoteFingerprint: row.last_remote_fingerprint } : {}),
       ...(row.pending_lineage_reset ? { pendingLineageReset: true } : {}),
+      ...(row.synced_app_version !== undefined ? { syncedAppVersion: row.synced_app_version } : {}),
     };
   }
 
@@ -332,6 +334,10 @@ export class SqliteSyncStore implements SyncStore {
             ? 1
             : 0
           : (current.pending_lineage_reset ?? 0);
+      const syncedAppVersion =
+        'syncedAppVersion' in patch
+          ? (patch.syncedAppVersion ?? null)
+          : (current.synced_app_version ?? null);
 
       this.db
         .prepare(
@@ -351,7 +357,8 @@ export class SqliteSyncStore implements SyncStore {
              backoff_until = ?,
              remote_devices_json = ?,
              last_remote_fingerprint = ?,
-             pending_lineage_reset = ?
+             pending_lineage_reset = ?,
+             synced_app_version = ?
            WHERE id = 1`,
         )
         .run(
@@ -371,6 +378,7 @@ export class SqliteSyncStore implements SyncStore {
           remoteDevicesJson,
           lastRemoteFingerprint,
           pendingLineageReset,
+          syncedAppVersion,
         );
     });
   }

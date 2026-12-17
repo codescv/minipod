@@ -382,6 +382,7 @@ export class NodeSyncService {
             remoteDevices: {},
             lastRemoteFingerprint: nextFingerprint,
             pendingLineageReset: true,
+            syncedAppVersion: null,
           } as unknown as Partial<SyncState>)
         : {
             deviceName: settings.deviceName,

@@ -140,6 +140,8 @@ export interface IdbSyncStateRecord {
   readonly remoteDevices?: Readonly<Record<DeviceId, SyncDevice>>;
   readonly lastRemoteFingerprint?: string | null;
   readonly pendingLineageReset?: boolean;
+  /** App version (`minipod/x.y.z`) that last completed a full sync; changing it forces one full blob pull after upgrade. */
+  readonly syncedAppVersion?: string | null;
   /** Synced 「全部标为已播」 timeline watermark (monotone max, wall-clock `pubDate`). */
   readonly timelineCutoffMs?: EpochMs;
   /** `1` while the local watermark advanced since the last successful upload. */

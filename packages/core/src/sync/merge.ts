@@ -60,19 +60,24 @@ export function pickSubscription(a: SyncSubscription, b: SyncSubscription): Sync
   // Identical HLC tie-break (§7.5):
   // 1. Prefer `deleted === false`
   // 2. Smaller `deviceId`
-  // 3. Deterministic tie-break on base fields (independent of non-empty `movedTo`)
+  // 3. Prefer `excludeFromTimeline === true` over absent/false so an older pre-v0.1.46 replica
+  //    or pre-upgrade local row that stripped `excludeFromTimeline` at identical
+  //    `(updatedAt, deleted, deviceId)` never erases it (even when `title`/`imageUrl` differ
+  //    across RSS refreshes). Genuine toggles always bump `updatedAt` via LWW.
+  // 4. Deterministic tie-break on base fields (independent of non-empty `movedTo`)
   let winner: SyncSubscription;
   if (na.deleted !== nb.deleted) {
     winner = !na.deleted ? na : nb;
   } else if (na.deviceId !== nb.deviceId) {
     winner = na.deviceId < nb.deviceId ? na : nb;
+  } else if (Boolean(na.excludeFromTimeline) !== Boolean(nb.excludeFromTimeline)) {
+    winner = na.excludeFromTimeline ? na : nb;
   } else {
     const jsonA = JSON.stringify([
       na.url,
       na.title ?? '',
       na.imageUrl ?? '',
       na.hasCredentials ?? false,
-      na.excludeFromTimeline ?? false,
       na.movedTo === null ? 0 : 1,
     ]);
     const jsonB = JSON.stringify([
@@ -80,7 +85,6 @@ export function pickSubscription(a: SyncSubscription, b: SyncSubscription): Sync
       nb.title ?? '',
       nb.imageUrl ?? '',
       nb.hasCredentials ?? false,
-      nb.excludeFromTimeline ?? false,
       nb.movedTo === null ? 0 : 1,
     ]);
     winner = jsonA <= jsonB ? na : nb;

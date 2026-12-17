@@ -5,6 +5,9 @@ import {
   mergeSyncDocuments,
   SYNC_SCHEMA_ID,
   SYNC_SCHEMA_VERSION,
+  SyncEngine,
+  type ApplyDecisions,
+  type CloudFileProvider,
   type SyncDocument,
 } from '@minipod/core';
 import {
@@ -464,6 +467,129 @@ describe('IdbSyncStore & AndroidSecretsStore', () => {
       nowWallMs: wall + 2_000,
       deviceId: stA.deviceId,
     });
+    expect((await storeA.getFeed(fk)).excludeFromTimeline).toBeUndefined();
+
+    dbA.close();
+    dbB.close();
+  });
+
+  it('SyncEngine + IdbSyncStore: upgraded device hydrates excludeFromTimeline despite matching remoteEtag & stripped equal-HLC local feed', async () => {
+    let wall = 1_900_000_000_000;
+    let remoteBytes: Uint8Array | null = null;
+    let remoteEtag = 'e1';
+    let blobReads = 0;
+    let notModifiedReads = 0;
+    const provider: CloudFileProvider = {
+      id: 'drive-appdata',
+      supportsNativeConditionalWrite: false,
+      supportsCheapHead: true,
+      probe: async () => ({ ok: true, exists: remoteBytes !== null, etag: remoteBytes ? remoteEtag : null }),
+      head: async () => (remoteBytes ? remoteEtag : null),
+      read: async (ifNoneMatch) => {
+        if (!remoteBytes) return { kind: 'missing' };
+        if (ifNoneMatch !== null && ifNoneMatch === remoteEtag) {
+          notModifiedReads += 1;
+          return { kind: 'not-modified' };
+        }
+        blobReads += 1;
+        return { kind: 'blob', bytes: remoteBytes.slice(), etag: remoteEtag };
+      },
+      write: async (bytes, ifMatch) => {
+        if (ifMatch !== null && ifMatch !== remoteEtag) return { kind: 'conflict' };
+        remoteBytes = bytes.slice();
+        remoteEtag = `e${Number(remoteEtag.slice(1)) + 1}`;
+        return { kind: 'ok', newEtag: remoteEtag };
+      },
+    };
+
+    const dbA = await openMiniPodDb(new IDBFactory(), 'test-upgrade-a');
+    const dbB = await openMiniPodDb(new IDBFactory(), 'test-upgrade-b');
+    const hlcA = new HybridLogicalClock(0, () => wall);
+    const hlcB = new HybridLogicalClock(0, () => wall);
+    const storeA = new IdbSyncStore({ db: dbA, hlc: hlcA, appVersion: '0.1.50', defaultDeviceName: 'iPhone' });
+    const storeB = new IdbSyncStore({ db: dbB, hlc: hlcB, appVersion: '0.1.50', defaultDeviceName: 'Android' });
+    const stA = await storeA.init();
+    const stB = await storeB.init();
+    await storeA.setSyncState({
+      remoteDevices: { [stB.deviceId]: { name: 'Android', app: 'minipod/0.1.45', lastSeenAt: wall - 60_000 } },
+    });
+
+    const fk = 'f_daily_upgrade_0000000000000000000000000';
+    const url = 'https://daily.example.com/rss.xml';
+    await storeA.upsertParsedFeed({
+      feedKey: fk,
+      kind: 'RSS',
+      url,
+      subscribed: true,
+      parsed: { type: 'rss20', title: 'Daily', episodes: [] },
+      nowWallMs: wall,
+      deviceId: stA.deviceId,
+    });
+    wall += 1_000;
+    await storeA.setFeedExcludeFromTimeline(fk, true, stA.deviceId);
+    const feedA = await storeA.getFeedRecord(fk);
+
+    const engA = new SyncEngine({ store: storeA, provider, hlc: hlcA, backgroundSync: false, now: () => wall });
+    expect((await engA.run('subscriptions-changed')).uploaded).toBe(true);
+    const cloudEtag = remoteEtag;
+
+    // Simulate Device B upgraded from pre-v0.1.46: it already stored `fk` at the exact same
+    // `(updatedAt, deviceId)` WITHOUT `excludeFromTimeline` and cached `remoteEtag = cloudEtag`,
+    // with `syncedAppVersion` unset.
+    await dbB.put('feeds', {
+      feedKey: fk,
+      kind: 'RSS',
+      subscribedNum: 1,
+      url,
+      movedTo: null,
+      title: 'Daily',
+      hasCredentials: false,
+      lastEpisodeAt: 0,
+      addedAt: feedA!.updatedAt,
+      updatedAt: feedA!.updatedAt,
+      deletedAt: null,
+      deviceId: feedA!.deviceId!,
+      syncDirty: 0,
+    });
+    await storeB.setSyncState({
+      remoteEtag: cloudEtag,
+      remoteRev: 1,
+      remoteDevices: { [stA.deviceId]: { name: 'iPhone', app: 'minipod/0.1.50', lastSeenAt: wall } },
+      lastPullAt: wall - 60_000,
+    });
+
+    const decisionsB: ApplyDecisions[] = [];
+    const engB = new SyncEngine({
+      store: storeB,
+      provider,
+      hlc: hlcB,
+      backgroundSync: false,
+      now: () => wall,
+      onDecisions: (d) => {
+        decisionsB.push(d);
+      },
+    });
+
+    blobReads = 0;
+    notModifiedReads = 0;
+    const res1 = await engB.run('foreground');
+    expect(blobReads).toBe(1);
+    expect(notModifiedReads).toBe(0);
+    expect(res1.uploaded).toBe(false);
+    expect((await storeB.getFeed(fk)).excludeFromTimeline).toBe(true);
+    expect(decisionsB.some((d) => d.changed?.subscriptions)).toBe(true);
+    expect((await storeB.getSyncState()).syncedAppVersion).toBe('minipod/0.1.50');
+
+    // Subsequent periodic pull hits cheap 304 and stays clean.
+    const res2 = await engB.run('periodic');
+    expect(notModifiedReads).toBe(1);
+    expect(res2.uploaded).toBe(false);
+
+    // Toggling OFF on B bumps HLC and syncs back cleanly to A.
+    wall += 5_000;
+    expect(await storeB.setFeedExcludeFromTimeline(fk, false, (await storeB.getSyncState()).deviceId)).toBe(true);
+    expect((await engB.run('subscriptions-changed')).uploaded).toBe(true);
+    expect((await engA.run('foreground')).uploaded).toBe(false);
     expect((await storeA.getFeed(fk)).excludeFromTimeline).toBeUndefined();
 
     dbA.close();

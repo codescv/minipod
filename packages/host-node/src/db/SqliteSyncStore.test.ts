@@ -5,6 +5,9 @@ import {
   mergeSyncDocuments,
   SYNC_SCHEMA_ID,
   SYNC_SCHEMA_VERSION,
+  SyncEngine,
+  type ApplyDecisions,
+  type CloudFileProvider,
   type ParsedFeed,
   type SyncDocument,
 } from '@minipod/core';
@@ -254,18 +257,24 @@ describe('SqliteSyncStore & SQLite repositories', () => {
   });
 
   it('persists and syncs excludeFromTimeline (migration 005, LWW toggle true/false, preserved on refresh, reset on resubscribe, local feeds never dirty)', async () => {
-    // 1. Migration 005 upgrades cleanly from a 004 DB.
+    // 1. Migrations 005 & 006 upgrade cleanly from a 004 DB.
     const legacyDb = new DatabaseSync(':memory:');
     legacyDb.exec('PRAGMA foreign_keys = ON');
     const allMigs = loadMigrations();
     expect(allMigs.some((m) => m.version === 5 && m.name === 'feed_exclude_from_timeline')).toBe(true);
+    expect(allMigs.some((m) => m.version === 6 && m.name === 'sync_state_synced_app')).toBe(true);
     expect(migrate(legacyDb, allMigs.filter((m) => m.version <= 4))).toEqual([1, 2, 3, 4]);
-    expect(migrate(legacyDb)).toEqual([5]);
+    expect(migrate(legacyDb, allMigs.filter((m) => m.version <= 5))).toEqual([5]);
+    expect(migrate(legacyDb)).toEqual([6]);
     expect(migrate(legacyDb)).toEqual([]);
     const feedCols = (legacyDb.prepare('PRAGMA table_info(feeds)').all() as Array<{ name: string }>).map(
       (c) => c.name,
     );
     expect(feedCols).toContain('exclude_from_timeline');
+    const syncCols = (legacyDb.prepare('PRAGMA table_info(sync_state)').all() as Array<{ name: string }>).map(
+      (c) => c.name,
+    );
+    expect(syncCols).toContain('synced_app_version');
     legacyDb.close();
 
     // 2. Two-device CRDT sync roundtrip (true -> refresh preserves -> false -> zero ping-pong).
@@ -396,6 +405,139 @@ describe('SqliteSyncStore & SQLite repositories', () => {
       deviceId: stA.deviceId,
     });
     expect(feedsA.get(fk).excludeFromTimeline).toBeUndefined();
+
+    // `syncedAppVersion` persists cleanly across setSyncState / getSyncState reloads.
+    await storeA.setSyncState({ syncedAppVersion: 'minipod/0.1.50' });
+    expect((await storeA.getSyncState()).syncedAppVersion).toBe('minipod/0.1.50');
+
+    dbA.close();
+    dbB.close();
+  });
+
+  it('SyncEngine + SqliteSyncStore: 005->006 upgraded DB hydrates excludeFromTimeline despite matching remoteEtag & differing title/imageUrl, then hits 304 while preserving syncedAppVersion', async () => {
+    let wall = 1_900_000_000_000;
+    let remoteBytes: Uint8Array | null = null;
+    let remoteEtag = 'e1';
+    let blobReads = 0;
+    let notModifiedReads = 0;
+    const provider: CloudFileProvider = {
+      id: 'drive-appdata',
+      supportsNativeConditionalWrite: false,
+      supportsCheapHead: true,
+      probe: async () => ({ ok: true, exists: remoteBytes !== null, etag: remoteBytes ? remoteEtag : null }),
+      head: async () => (remoteBytes ? remoteEtag : null),
+      read: async (ifNoneMatch) => {
+        if (!remoteBytes) return { kind: 'missing' };
+        if (ifNoneMatch !== null && ifNoneMatch === remoteEtag) {
+          notModifiedReads += 1;
+          return { kind: 'not-modified' };
+        }
+        blobReads += 1;
+        return { kind: 'blob', bytes: remoteBytes.slice(), etag: remoteEtag };
+      },
+      write: async (bytes, ifMatch) => {
+        if (ifMatch !== null && ifMatch !== remoteEtag) return { kind: 'conflict' };
+        remoteBytes = bytes.slice();
+        remoteEtag = `e${Number(remoteEtag.slice(1)) + 1}`;
+        return { kind: 'ok', newEtag: remoteEtag };
+      },
+    };
+
+    const dbA = openDatabase(':memory:');
+    const hlcA = new HybridLogicalClock(0, () => wall);
+    const storeA = new SqliteSyncStore({ db: dbA, hlc: hlcA, appVersion: '0.1.50', defaultDeviceName: 'iPhone' });
+    const feedsA = new FeedsRepository(dbA);
+
+    // Build Device B starting from a pre-006 (v0.1.45/v0.1.46) SQLite DB, then upgrade via migration 006.
+    const dbB = new DatabaseSync(':memory:');
+    dbB.exec('PRAGMA foreign_keys = ON');
+    const allMigs = loadMigrations();
+    expect(migrate(dbB, allMigs.filter((m) => m.version <= 5))).toEqual([1, 2, 3, 4, 5]);
+    const hlcB = new HybridLogicalClock(0, () => wall);
+    // Seed sync_state on schema 005 (no synced_app_version column yet).
+    const devB = 'd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const stA = await storeA.getSyncState();
+    const rssUrl = 'https://zeta-news.example.com/rss.xml';
+    const fk = feedKey(rssUrl);
+
+    await storeA.setSyncState({
+      remoteDevices: { [devB]: { name: 'Desktop', app: 'minipod/0.1.45', lastSeenAt: wall - 60_000 } },
+    });
+    feedsA.upsertParsedFeed({
+      feedKey: fk,
+      kind: 'RSS',
+      url: rssUrl,
+      subscribed: true,
+      parsed: { ...SAMPLE_PARSED_FEED, title: 'Zeta News', imageUrl: 'https://cdn.example/z.jpg' },
+      hlc: hlcA,
+      nowWallMs: wall,
+      deviceId: stA.deviceId,
+    });
+    wall += 1_000;
+    feedsA.setExcludeFromTimeline(fk, true, hlcA, stA.deviceId);
+    const feedARow = feedsA.getRaw(fk)!;
+
+    const engA = new SyncEngine({ store: storeA, provider, hlc: hlcA, backgroundSync: true, now: () => wall });
+    expect((await engA.run('subscriptions-changed')).uploaded).toBe(true);
+    const cloudEtag = remoteEtag;
+
+    // Seed Device B on schema 005 with matching remote_etag and stripped equal-HLC feed whose title sorts earlier.
+    dbB
+      .prepare(
+        `INSERT INTO sync_state
+         (id, device_id, device_name, remote_etag, remote_rev, floor_subscriptions, floor_queue, floor_progress, hlc_last, last_pull_at, remote_devices_json)
+         VALUES (1, ?, 'Desktop', ?, 1, 0, 0, 0, ?, ?, ?)`,
+      )
+      .run(
+        devB,
+        cloudEtag,
+        wall,
+        wall - 60_000,
+        JSON.stringify({ [stA.deviceId]: { name: 'iPhone', app: 'minipod/0.1.50', lastSeenAt: wall } }),
+      );
+    dbB
+      .prepare(
+        `INSERT INTO feeds
+         (feed_key, kind, subscribed, url, title, image_url, exclude_from_timeline, added_at, updated_at, deleted_at, device_id, sync_dirty)
+         VALUES (?, 'RSS', 1, ?, 'Alpha News', NULL, 0, ?, ?, NULL, ?, 0)`,
+      )
+      .run(fk, rssUrl, feedARow.updated_at, feedARow.updated_at, feedARow.device_id ?? stA.deviceId);
+
+    // Upgrade DB B via migration 006 -> synced_app_version starts as NULL.
+    expect(migrate(dbB)).toEqual([6]);
+    const storeB = new SqliteSyncStore({ db: dbB, hlc: hlcB, appVersion: '0.1.50', defaultDeviceName: 'Desktop' });
+    const feedsB = new FeedsRepository(dbB);
+    expect((await storeB.getSyncState()).syncedAppVersion).toBeNull();
+
+    const decisionsB: ApplyDecisions[] = [];
+    const engB = new SyncEngine({
+      store: storeB,
+      provider,
+      hlc: hlcB,
+      backgroundSync: true,
+      now: () => wall,
+      onDecisions: (d) => {
+        decisionsB.push(d);
+      },
+    });
+
+    blobReads = 0;
+    notModifiedReads = 0;
+    const pull1 = await engB.run('foreground');
+    expect(blobReads).toBe(1);
+    expect(notModifiedReads).toBe(0);
+    expect(pull1.uploaded).toBe(false);
+    expect(feedsB.get(fk).excludeFromTimeline).toBe(true);
+    expect(decisionsB.some((d) => d.changed?.subscriptions)).toBe(true);
+    expect((await storeB.getSyncState()).syncedAppVersion).toBe('minipod/0.1.50');
+
+    // Subsequent periodic pull hits cheap 304 and preserves `syncedAppVersion` across `lastPullAt` patch.
+    wall += 60_000;
+    const pull2 = await engB.run('periodic');
+    expect(notModifiedReads).toBe(1);
+    expect(pull2.uploaded).toBe(false);
+    expect((await storeB.getSyncState()).syncedAppVersion).toBe('minipod/0.1.50');
+    expect((await storeB.getSyncState()).lastPullAt).toBe(wall);
 
     dbA.close();
     dbB.close();

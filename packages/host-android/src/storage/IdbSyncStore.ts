@@ -286,6 +286,7 @@ function toSyncStateModel(row: IdbSyncStateRecord): SyncState {
     ...(row.remoteDevices !== undefined ? { remoteDevices: row.remoteDevices } : {}),
     ...(row.lastRemoteFingerprint !== undefined ? { lastRemoteFingerprint: row.lastRemoteFingerprint } : {}),
     ...(row.pendingLineageReset ? { pendingLineageReset: true } : {}),
+    ...(row.syncedAppVersion !== undefined ? { syncedAppVersion: row.syncedAppVersion } : {}),
   };
 }
 
@@ -472,6 +473,8 @@ export class IdbSyncStore implements SyncStore {
       'pendingLineageReset' in patch
         ? Boolean(patch.pendingLineageReset)
         : Boolean(current.pendingLineageReset);
+    const syncedAppVersion =
+      'syncedAppVersion' in patch ? (patch.syncedAppVersion ?? null) : current.syncedAppVersion;
 
     const maxAllowedHlc = Date.now() + HLC_MAX_FORWARD_SKEW_MS;
     const clampedCurrentHlc = Math.min(current.hlcLast, maxAllowedHlc);
@@ -496,6 +499,7 @@ export class IdbSyncStore implements SyncStore {
       ...(remoteDevices !== undefined ? { remoteDevices } : {}),
       ...(lastRemoteFingerprint !== undefined ? { lastRemoteFingerprint } : {}),
       ...(pendingLineageReset ? { pendingLineageReset: true } : {}),
+      ...(syncedAppVersion !== undefined ? { syncedAppVersion } : {}),
       // Timeline watermark is owned by `advanceTimelineCutoff` / `applyMerged` / `markClean`.
       ...(current.timelineCutoffMs !== undefined ? { timelineCutoffMs: current.timelineCutoffMs } : {}),
       ...(current.timelineCutoffDirty !== undefined ? { timelineCutoffDirty: current.timelineCutoffDirty } : {}),
