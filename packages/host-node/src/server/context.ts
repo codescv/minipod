@@ -84,7 +84,7 @@ import { SettingsStore } from '../settings/store';
 import { NodeSyncService } from '../sync/scheduler-host';
 import { applyNodeUpdate, checkNodeUpdate } from '../updater/self-updater';
 
-export const MINIPOD_VERSION = '0.1.50';
+export const MINIPOD_VERSION = '0.1.51';
 
 const DESKTOP_CAPABILITIES: HostCapabilities = {
   nativeAudio: false,
@@ -334,6 +334,8 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
     ...(options?.schedulerHost ? { schedulerHost: options.schedulerHost } : {}),
   });
 
+  const getRsshubBaseUrl = () => settingsStore.get().rsshubBaseUrl;
+
   const refresher = new FeedRefresher({
     db,
     http,
@@ -341,6 +343,7 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
     userAgent,
     getDeviceId: () => syncStore.getSyncStateSync().deviceId,
     getCredentials: (fk) => settingsStore.getFeedCredentials(fk),
+    getRsshubBaseUrl,
     getCurrentPlayingEpisodeKey: () => currentPlayingEpisodeKey,
     emit,
     onFeedMoved: () => {
@@ -349,8 +352,6 @@ export function createNodePlatformHost(options?: NodeHostOptions): NodeHostBundl
   });
   refresherRef = refresher;
   refresher.configureBackgroundRefresh(bootSettings.backgroundRefreshHours);
-
-  const getRsshubBaseUrl = () => settingsStore.get().rsshubBaseUrl;
 
   const searcherRegistry = createSearcherRegistry({
     http,

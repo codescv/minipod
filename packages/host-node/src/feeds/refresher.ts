@@ -11,13 +11,12 @@ import {
   decodeFeedBytes,
   detectFeedType,
   extractUrlCredentials,
+  fetchFeedForRefresh,
   fetchWithBasicAuth,
   HybridLogicalClock,
   LOCAL_FOLDER_URL_PREFIX,
   MiniPodError,
   parseFeed,
-  prepareUrl,
-  RedirectRecorder,
   type DeviceId,
   type EpisodeKey,
   type FeedKey,
@@ -38,6 +37,8 @@ export interface FeedRefresherDeps {
   readonly userAgent: string;
   readonly getDeviceId: () => DeviceId;
   readonly getCredentials: (feedKey: FeedKey) => HttpBasicCredentials | undefined;
+  readonly getRsshubBaseUrl?: () => string | undefined | Promise<string | undefined>;
+  readonly rsshubTimeoutMs?: number;
   readonly getCurrentPlayingEpisodeKey?: () => EpisodeKey | undefined;
   readonly emit: (event: HostEvent) => void;
   readonly onFeedMoved?: () => void;
@@ -220,74 +221,34 @@ export class FeedRefresher {
   private async refreshRssRow(row: FeedDbRow): Promise<void> {
     const wasSubscribedBeforeFetch = row.subscribed !== 0;
     const fetchUrl = row.moved_to || row.url;
-    const { cleanUrl, credentials: inlineCreds } = extractUrlCredentials(fetchUrl);
-    const creds = inlineCreds ?? this.deps.getCredentials(row.feed_key);
+    const creds = this.deps.getCredentials(row.feed_key);
 
-    const conditionalHeaders: Record<string, string> = {
-      Accept:
-        'application/rss+xml, application/atom+xml, application/rdf+xml, application/xml, text/xml;q=0.9, */*;q=0.5',
-      'User-Agent': this.deps.userAgent,
-    };
-    if (row.etag) {
-      conditionalHeaders['If-None-Match'] = row.etag;
-    }
-    if (row.last_modified) {
-      conditionalHeaders['If-Modified-Since'] = row.last_modified;
-    }
-
-    const resp = await fetchWithBasicAuth(
-      this.http,
-      {
-        url: cleanUrl,
-        method: 'GET',
-        headers: conditionalHeaders,
-      },
-      creds,
-    );
+    const fetchRes = await fetchFeedForRefresh({
+      http: this.http,
+      fetchUrl,
+      userAgent: this.deps.userAgent,
+      ...(creds !== undefined ? { credentials: creds } : {}),
+      ...(row.etag !== null ? { etag: row.etag } : {}),
+      ...(row.last_modified !== null ? { lastModified: row.last_modified } : {}),
+      ...(this.deps.getRsshubBaseUrl ? { getRsshubBaseUrl: this.deps.getRsshubBaseUrl } : {}),
+      ...(this.deps.rsshubTimeoutMs !== undefined
+        ? { rsshubTimeoutMs: this.deps.rsshubTimeoutMs }
+        : {}),
+    });
 
     const nowMs = Date.now();
 
-    if (resp.status === 304) {
+    if (fetchRes.kind === 'not-modified') {
       this.feedsRepo.updateConditionalHeaders(row.feed_key, {
-        etag: resp.headers['etag'],
-        lastModified: resp.headers['last-modified'],
+        etag: fetchRes.etag,
+        lastModified: fetchRes.lastModified,
         refreshedAt: nowMs,
       });
       this.deps.emit({ type: 'feed-refreshed', feedKey: row.feed_key });
       return;
     }
 
-    if (resp.status === 401) {
-      throw new MiniPodError('auth-required', `Authentication required for ${cleanUrl}`, {
-        details: { url: resp.finalUrl || cleanUrl },
-      });
-    }
-    if (resp.status === 404 || resp.status === 410) {
-      throw new MiniPodError(
-        'feed-not-found',
-        `Feed returned HTTP ${resp.status} at ${resp.finalUrl || cleanUrl}`,
-        { details: { status: resp.status } },
-      );
-    }
-    if (resp.status < 200 || resp.status >= 300) {
-      throw new MiniPodError('network', `Feed refresh failed with HTTP ${resp.status}`, {
-        details: { status: resp.status },
-      });
-    }
-
-    const finalUrl = resp.finalUrl || cleanUrl;
-    const xmlText = decodeFeedBytes(await resp.bytes(), resp.headers['content-type']);
-    detectFeedType(xmlText);
-    const parsed = parseFeed(xmlText, { baseUrl: finalUrl });
-
-    // Check permanent redirect (301/308/http->https or <itunes:new-feed-url>)
-    let newPermUrl: string | undefined = RedirectRecorder.analyse(resp.chain)?.to;
-    if (parsed.redirectUrl) {
-      const candidate = prepareUrl(parsed.redirectUrl, finalUrl);
-      if (candidate !== cleanUrl) {
-        newPermUrl = candidate;
-      }
-    }
+    const { parsed, permanentRedirectUrl: newPermUrl } = fetchRes;
 
     // Verify feed was not unsubscribed/deleted during HTTP fetch before committing redirect/episodes (SYNC-P0-02).
     // Stub feeds (`subscribed = 0 && deleted_at IS NULL` when `!wasSubscribedBeforeFetch`) are still allowed to refresh.
@@ -325,8 +286,8 @@ export class FeedRefresher {
       parsed,
       hlc: this.hlc,
       nowWallMs: nowMs,
-      etag: resp.headers['etag'],
-      lastModified: resp.headers['last-modified'],
+      etag: fetchRes.etag,
+      lastModified: fetchRes.lastModified,
       ...(wasSubscribedBeforeFetch && newPermUrl ? { movedTo: newPermUrl } : {}),
       ...(moved ? { markSyncDirty: true } : {}),
     });

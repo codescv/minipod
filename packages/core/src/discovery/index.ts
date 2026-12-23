@@ -7,3 +7,4 @@ export * from './GpodderSearcher';
 export * from './CombinedSearcher';
 export * from './PodcastSearcherRegistry';
 export * from './FeedUrlResolver';
+export * from './FeedRefreshFetcher';

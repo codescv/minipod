@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_RSSHUB_INSTANCES,
+  findOpenMirrorMatch,
   isMiniPodError,
   normalizeRsshubBaseUrl,
   type ResolveResult,
@@ -53,35 +54,14 @@ export function extractFeedDisplayHost(rawUrl: string): string | undefined {
   }
 }
 
-function normalizeTitleBase(title: string): string {
-  const trimmed = title.trim().toLowerCase();
-  const base = trimmed.split(/[｜|—–:：（(]|\s+-\s+/)[0]?.trim() ?? trimmed;
-  return base.replace(/\s+/g, ' ');
-}
-
 export function findAlternativeSearchResult(
   clicked: SearchResult,
   candidates: readonly SearchResult[],
 ): SearchResult | undefined {
-  const clickedHost = extractFeedDisplayHost(clicked.feedUrl);
-  const clickedBase = normalizeTitleBase(clicked.title);
-  const clickedFull = clicked.title.trim().toLowerCase();
-  if (clickedBase.length < 2) return undefined;
-
-  for (const cand of candidates) {
-    if (cand.feedUrl === clicked.feedUrl) continue;
-    const candHost = extractFeedDisplayHost(cand.feedUrl);
-    if (clickedHost && candHost && candHost === clickedHost) continue;
-    const candBase = normalizeTitleBase(cand.title);
-    const candFull = cand.title.trim().toLowerCase();
-    if (
-      candBase === clickedBase ||
-      (candBase.length >= 2 && (clickedFull.includes(candBase) || candFull.includes(clickedBase)))
-    ) {
-      return cand;
-    }
-  }
-  return undefined;
+  return findOpenMirrorMatch(clicked, candidates, {
+    excludeSameFeedUrl: true,
+    excludeSameHost: true,
+  });
 }
 
 function getAccessDeniedHost(err: unknown, fallbackUrl: string): string | undefined {

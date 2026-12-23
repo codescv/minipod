@@ -1,11 +1,14 @@
 import { IDBFactory } from 'fake-indexeddb';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_RSSHUB_INSTANCES,
   decodeBase64,
   encodeBase64,
   episodeKey as deriveEpisodeKey,
   type ApplyDecisions,
   type HostEvent,
+  type HttpClient,
+  type HttpResponse,
   parseSyncDocumentBytes,
 } from '@minipod/core';
 import { createCapacitorPlatformHost, extractActionSendInput } from './capacitor-host';
@@ -2584,6 +2587,125 @@ describe('CapacitorPlatformHost', () => {
       ]);
       expect(harness.plugin.media.stop).not.toHaveBeenCalled();
       await bundle.host.dispose();
+    });
+  });
+
+  describe('Xiaoyuzhou RSSHub refresh failover & custom rsshubBaseUrl precedence', () => {
+    it('fails over across mirrors during refresh, protects stored ETag & feedKey, and immediately prioritizes updated rsshubBaseUrl', async () => {
+      const pid = '64a01234567890abcdef4321';
+      const primaryUrl = `${DEFAULT_RSSHUB_INSTANCES[0]}/xiaoyuzhou/podcast/${pid}`;
+      const secondMirrorUrl = `${DEFAULT_RSSHUB_INSTANCES[1]}/xiaoyuzhou/podcast/${pid}`;
+      const customMirrorUrl = `https://custom.rsshub.example/xiaoyuzhou/podcast/${pid}`;
+
+      const buildFeedXml = (count: number) => `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+  <title>Capacitor XYZ Show</title>
+  ${Array.from(
+    { length: count },
+    (_, i) => `<item>
+    <guid>cap-xyz-${i + 1}</guid>
+    <title>Episode ${i + 1}</title>
+    <enclosure url="https://media.example.com/cap-${i + 1}.mp3" type="audio/mpeg" length="1024" />
+  </item>`,
+  ).join('\n')}
+</channel></rss>`;
+
+      const makeResp = (
+        status: number,
+        body: string,
+        url: string,
+        headers?: Record<string, string>,
+        contentType = 'application/rss+xml; charset=utf-8',
+      ): HttpResponse => {
+        const bytes = new TextEncoder().encode(body);
+        return {
+          status,
+          headers: { 'content-type': contentType, ...headers },
+          finalUrl: url,
+          chain: [],
+          bytes: async () => bytes,
+          text: async () => body,
+        };
+      };
+
+      let mode: 'initial' | 'failover' | 'custom' = 'initial';
+      const calls: Array<{ url: string; headers?: Readonly<Record<string, string>> }> = [];
+
+      const http: HttpClient = async (req) => {
+        calls.push({ url: req.url, ...(req.headers ? { headers: { ...req.headers } } : {}) });
+        if (mode === 'initial') {
+          if (req.url === primaryUrl) {
+            return makeResp(200, buildFeedXml(1), req.url, {
+              etag: '"cap-primary-etag"',
+              'last-modified': 'Mon, 21 Dec 2026 08:00:00 GMT',
+            });
+          }
+          return makeResp(503, 'Down', req.url, undefined, 'text/plain');
+        }
+        if (mode === 'failover') {
+          if (req.url === primaryUrl) {
+            return makeResp(503, 'Primary Down', req.url, undefined, 'text/plain');
+          }
+          if (req.url === secondMirrorUrl) {
+            return makeResp(200, buildFeedXml(2), req.url, {
+              etag: '"cap-mirror2-etag-should-not-overwrite"',
+            });
+          }
+          return makeResp(404, 'Not Found', req.url, undefined, 'text/plain');
+        }
+        if (req.url === customMirrorUrl) {
+          return makeResp(200, buildFeedXml(3), req.url, { etag: '"cap-custom-etag"' });
+        }
+        return makeResp(503, 'Unexpected fallback', req.url, undefined, 'text/plain');
+      };
+
+      const harness = createTestPluginHarness();
+      const bundle = await createCapacitorPlatformHost({
+        plugin: harness.plugin,
+        idbFactory: new IDBFactory(),
+        dbName: `cap-xyz-failover-${Math.random()}`,
+        preferences: createMemoryPreferences(),
+        http,
+      });
+
+      try {
+        const feed = await bundle.host.feeds.subscribe(primaryUrl);
+        const origKey = feed.feedKey;
+        await bundle.host.feeds.refresh(origKey);
+
+        const recBefore = await bundle.syncStore.getFeedRecord(origKey);
+        expect(recBefore?.etag).toBe('"cap-primary-etag"');
+
+        // Fail over from 503 primary to healthy mirror 2
+        mode = 'failover';
+        calls.length = 0;
+        await bundle.host.feeds.refresh(origKey);
+
+        expect(calls.map((c) => c.url)).toEqual([primaryUrl, secondMirrorUrl]);
+        expect(calls[0]?.headers?.['If-None-Match']).toBe('"cap-primary-etag"');
+        expect(calls[1]?.headers?.['If-None-Match']).toBeUndefined();
+        expect((await bundle.host.episodes.list(origKey, 'all')).items).toHaveLength(2);
+
+        const recAfterFailover = await bundle.syncStore.getFeedRecord(origKey);
+        expect(recAfterFailover?.url).toBe(primaryUrl);
+        expect(recAfterFailover?.movedTo ?? null).toBeNull();
+        expect(recAfterFailover?.etag).toBe('"cap-primary-etag"');
+
+        // Configure custom rsshubBaseUrl -> next refresh hits custom first, feedKey unchanged
+        await bundle.host.settings.update({ rsshubBaseUrl: 'https://custom.rsshub.example' });
+        mode = 'custom';
+        calls.length = 0;
+        await bundle.host.feeds.refresh(origKey);
+
+        expect(calls.map((c) => c.url)).toEqual([customMirrorUrl]);
+        expect(calls[0]?.headers?.['If-None-Match']).toBeUndefined();
+        expect((await bundle.host.episodes.list(origKey, 'all')).items).toHaveLength(3);
+        expect((await bundle.host.feeds.list()).map((f) => [f.feedKey, f.url])).toEqual([
+          [origKey, primaryUrl],
+        ]);
+      } finally {
+        await bundle.host.dispose();
+      }
     });
   });
 });

@@ -19,6 +19,7 @@ import { extractUrlCredentials, extractUrlFromSharedText } from '../util/url';
 import {
   buildRsshubCandidates,
   buildXiaoyuzhouRsshubUrl,
+  extractRsshubBaseFromXiaoyuzhouUrl,
   extractXiaoyuzhouPodcastId,
   feedKey,
   isRestrictedFeedHost,
@@ -107,20 +108,6 @@ export function isAccessDeniedHtml(html: string, websiteTitle?: string): boolean
  */
 const DEFAULT_RSSHUB_ATTEMPT_TIMEOUT_MS = 8_000;
 
-function extractRsshubOriginFromUrl(rawUrl: string): string | undefined {
-  try {
-    const u = new URL(rawUrl);
-    if (/\/xiaoyuzhou\/podcast\/[0-9a-f]{24}/i.test(u.pathname)) {
-      const idx = u.pathname.toLowerCase().indexOf('/xiaoyuzhou/podcast/');
-      const prefix = idx > 0 ? u.pathname.slice(0, idx) : '';
-      return `${u.origin}${prefix}`;
-    }
-    return undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function extractXiaoyuzhouPidFromHtml(html: string): string | undefined {
   const pathMatch = /\/podcast\/([0-9a-f]{24})(?:[/?#"']|$)/i.exec(html);
   if (pathMatch?.[1]) return pathMatch[1].toLowerCase();
@@ -164,7 +151,7 @@ export class FeedUrlResolver {
     // Direct Xiaoyuzhou podcast webpage or RSSHub Xiaoyuzhou URL -> resolve via RSSHub failover chain
     const directXyzId = extractXiaoyuzhouPodcastId(targetUrl);
     if (directXyzId) {
-      const preferOrigin = extractRsshubOriginFromUrl(targetUrl);
+      const preferOrigin = extractRsshubBaseFromXiaoyuzhouUrl(targetUrl);
       return this.resolveViaRsshub(directXyzId, options, preferOrigin);
     }
 

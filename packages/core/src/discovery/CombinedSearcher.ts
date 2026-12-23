@@ -19,24 +19,132 @@ export interface CombinedSearcherDeps {
   readonly getRsshubBaseUrl?: () => string | undefined | Promise<string | undefined>;
 }
 
-function normalizeShowTitleBase(title: string): string {
+const SHOW_TITLE_SUBTITLE_SPLIT_RE = /[｜|—–:：（(]|\s+-\s+/;
+const SHOW_TITLE_BRAND_SPLIT_RE = /[·•・]/;
+const ASCII_WORD_CHAR_RE = /^[a-z0-9]$/i;
+
+export function normalizeShowTitleBase(title: string): string {
   const trimmed = title.trim().toLowerCase();
-  const base = trimmed.split(/[｜|—–:：（(]|\s+-\s+/)[0]?.trim() ?? trimmed;
+  const base = trimmed.split(SHOW_TITLE_SUBTITLE_SPLIT_RE)[0]?.trim() ?? trimmed;
   return base.replace(/\s+/g, ' ');
 }
 
+function normalizeShowAuthor(author?: string): string {
+  return (author ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function hasCleanMatchBoundaries(haystack: string, needle: string): boolean {
+  if (!needle || needle.length > haystack.length) return false;
+  const firstChar = needle[0]!;
+  const lastChar = needle[needle.length - 1]!;
+  const firstIsAsciiWord = ASCII_WORD_CHAR_RE.test(firstChar);
+  const lastIsAsciiWord = ASCII_WORD_CHAR_RE.test(lastChar);
+
+  let fromIndex = 0;
+  while (fromIndex <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, fromIndex);
+    if (idx < 0) return false;
+    const before = idx > 0 ? haystack[idx - 1]! : '';
+    const after = idx + needle.length < haystack.length ? haystack[idx + needle.length]! : '';
+    const leftOk = !firstIsAsciiWord || !before || !ASCII_WORD_CHAR_RE.test(before);
+    const rightOk = !lastIsAsciiWord || !after || !ASCII_WORD_CHAR_RE.test(after);
+    if (leftOk && rightOk) return true;
+    fromIndex = idx + 1;
+  }
+  return false;
+}
+
+function splitTitleSegments(titleBase: string): string[] {
+  return titleBase
+    .split(SHOW_TITLE_BRAND_SPLIT_RE)
+    .map((seg) => seg.trim())
+    .filter((seg) => seg.length > 0);
+}
+
+/**
+ * Determines whether two search results represent the same podcast show (e.g. a restricted
+ * `feed.xyzfm.space` entry and an open `ximalaya.com` / `fireside.fm` mirror).
+ *
+ * Intentionally strict so short or generic titles (`"科技"`, `"AI"`, `"面基"`) never collide
+ * with distinct shows (`"科技早知道"`, `"Brain & Philosophy Podcast"`, `"周末和网友面基翻车实录合集"`):
+ * 1. Exact normalized base-title match (subtitle delimiters like `｜|—–:：（(` already stripped).
+ * 2. Exact brand-delimiter segment match (e.g. `"有知有行·知行小酒馆"` <-> `"知行小酒馆"` when the
+ *    matched segment is specific enough, or corroborated by identical non-empty author).
+ * 3. Author-corroborated boundary-clean containment when normalized non-empty authors match
+ *    (requiring either exact segment match or length >= 3 / ratio >= 0.5 with clean ASCII word boundaries).
+ * 4. Uncorroborated containment ONLY when the shorter base title is specific (length >= 4,
+ *    shorter/longer length ratio >= 0.6) AND appears on clean ASCII word boundaries.
+ */
+export function isSameShowMirror(a: SearchResult, b: SearchResult): boolean {
+  const baseA = normalizeShowTitleBase(a.title);
+  const baseB = normalizeShowTitleBase(b.title);
+  if (baseA.length < 2 || baseB.length < 2) return false;
+  if (baseA === baseB) return true;
+
+  const shorter = baseA.length <= baseB.length ? baseA : baseB;
+  const longer = baseA.length <= baseB.length ? baseB : baseA;
+
+  const authorA = normalizeShowAuthor(a.author);
+  const authorB = normalizeShowAuthor(b.author);
+  const sameAuthor = authorA.length > 0 && authorA === authorB;
+
+  const longerSegments = splitTitleSegments(longer);
+  if (longerSegments.length > 1 && longerSegments.includes(shorter)) {
+    // Delimiter-bounded branded prefix/suffix (e.g. "有知有行·知行小酒馆" <-> "知行小酒馆"):
+    // always accept with matching author; without author require a specific title segment (>= 4 chars).
+    if (sameAuthor || shorter.length >= 4) {
+      return true;
+    }
+  }
+
+  const ratio = shorter.length / longer.length;
+  if (sameAuthor) {
+    if (shorter.length >= 3 && ratio >= 0.5 && hasCleanMatchBoundaries(longer, shorter)) {
+      return true;
+    }
+    return false;
+  }
+
+  return shorter.length >= 4 && ratio >= 0.6 && hasCleanMatchBoundaries(longer, shorter);
+}
+
+/**
+ * Finds the first matching open/alternative mirror for `target` within `candidates`.
+ * Shared by `CombinedSearcher` (for restricted-host dedup) and `AddSearch` (for 403 mirror retry).
+ */
+export function findOpenMirrorMatch(
+  target: SearchResult,
+  candidates: readonly SearchResult[],
+  options?: {
+    readonly excludeSameFeedUrl?: boolean;
+    readonly excludeSameHost?: boolean;
+  },
+): SearchResult | undefined {
+  const targetHost = options?.excludeSameHost ? extractComparableHost(target.feedUrl) : undefined;
+  for (const cand of candidates) {
+    if (options?.excludeSameFeedUrl && cand.feedUrl === target.feedUrl) continue;
+    if (options?.excludeSameHost && targetHost) {
+      const candHost = extractComparableHost(cand.feedUrl);
+      if (candHost && candHost === targetHost) continue;
+    }
+    if (isSameShowMirror(target, cand)) {
+      return cand;
+    }
+  }
+  return undefined;
+}
+
+function extractComparableHost(rawUrl: string): string | undefined {
+  try {
+    const host = new URL(rawUrl).hostname.trim().toLowerCase().replace(/^www\./, '');
+    return host || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function hasOpenMirrorForShow(restricted: SearchResult, openResults: readonly SearchResult[]): boolean {
-  const base = normalizeShowTitleBase(restricted.title);
-  const full = restricted.title.trim().toLowerCase();
-  if (base.length < 2) return false;
-  return openResults.some((cand) => {
-    const candBase = normalizeShowTitleBase(cand.title);
-    const candFull = cand.title.trim().toLowerCase();
-    return (
-      candBase === base ||
-      (candBase.length >= 2 && (full.includes(candBase) || candFull.includes(base)))
-    );
-  });
+  return findOpenMirrorMatch(restricted, openResults) !== undefined;
 }
 
 /**

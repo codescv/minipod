@@ -1,6 +1,7 @@
 import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { MiniPodError, type SearchResult } from '@minipod/core';
 import { describe, expect, it, vi } from 'vitest';
+import { findAlternativeSearchResult } from '../features/add/AddSearch';
 import { renderMiniPod } from './test-helpers';
 
 describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / OPML', () => {
@@ -374,6 +375,93 @@ describe('Unified Add / Search / Top Charts / FeedPreview / 401 / Multi-Feed / O
         value: origClipboard,
       });
       openExtSpy.mockRestore();
+      resolveSpy.mockRestore();
+    }
+  });
+
+  it('findAlternativeSearchResult uses strict mirror matching and refuses unrelated short-substring shows on 403', async () => {
+    const techGenericOpen: SearchResult = {
+      title: '科技｜每日新闻速递',
+      author: '新闻电台',
+      feedUrl: 'https://feeds.example.com/tech-daily.xml',
+      source: 'apple',
+    };
+    const techMorningBlocked: SearchResult = {
+      title: '科技早知道',
+      author: '声动活泼',
+      feedUrl: 'https://feed.xyzfm.space/techmorning01',
+      source: 'podcastindex',
+    };
+    const aiBriefOpen: SearchResult = {
+      title: 'AI: Daily Brief',
+      author: 'Tech News',
+      feedUrl: 'https://feeds.example.com/ai-brief.xml',
+      source: 'apple',
+    };
+    const brainBlocked: SearchResult = {
+      title: 'Brain & Philosophy Podcast',
+      author: 'Mind Lab',
+      feedUrl: 'https://feed.xyzfm.space/brainphil03',
+      source: 'podcastindex',
+    };
+    const meetupOpen: SearchResult = {
+      title: '周末和网友面基翻车实录合集',
+      author: '闲聊频道',
+      feedUrl: 'https://feeds.example.com/meetup.xml',
+      source: 'apple',
+    };
+    const mianjiBlocked: SearchResult = {
+      title: '面基',
+      author: '面基',
+      feedUrl: 'https://feed.xyzfm.space/mianji05',
+      source: 'podcastindex',
+    };
+    const legitBlocked: SearchResult = {
+      title: '知行小酒馆',
+      author: '有知有行',
+      feedUrl: 'https://feed.xyzfm.space/j8yp8gxkmgqr',
+      source: 'apple',
+    };
+    const legitBrandedOpen: SearchResult = {
+      title: '有知有行·知行小酒馆｜关注投资理财',
+      author: '有知有行',
+      feedUrl: 'https://www.ximalaya.com/album/46199233.xml',
+      source: 'podcastindex',
+    };
+
+    expect(findAlternativeSearchResult(techMorningBlocked, [techGenericOpen])).toBeUndefined();
+    expect(findAlternativeSearchResult(brainBlocked, [aiBriefOpen])).toBeUndefined();
+    expect(findAlternativeSearchResult(mianjiBlocked, [meetupOpen])).toBeUndefined();
+    expect(findAlternativeSearchResult(legitBlocked, [legitBrandedOpen])).toEqual(legitBrandedOpen);
+
+    // End-to-end UI check: tapping blocked "科技早知道" when "科技｜每日新闻速递" is listed must NOT suggest feeds.example.com
+    const { host } = renderMiniPod({ width: 1024 });
+    const querySpy = vi.spyOn(host.search, 'query').mockResolvedValue([
+      techMorningBlocked,
+      techGenericOpen,
+    ]);
+    const resolveSpy = vi.spyOn(host.search, 'resolveUrl').mockRejectedValue(
+      new MiniPodError('network', 'Feed host (feed.xyzfm.space) blocked access (HTTP 403)', {
+        details: { status: 403, reason: 'access-denied', host: 'feed.xyzfm.space' },
+      }),
+    );
+
+    try {
+      await screen.findByText('Syntax & Signal');
+      fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+      fireEvent.change(await screen.findByTestId('add-search-input'), {
+        target: { value: '科技' },
+      });
+
+      expect(await screen.findByTestId('search-result-subtitle-0')).toHaveTextContent(
+        'feed.xyzfm.space',
+      );
+      fireEvent.click(screen.getByTestId('search-result-0'));
+      const snackbar = await screen.findByTestId('snackbar');
+      expect(snackbar).toHaveTextContent(/403/);
+      expect(screen.queryByTestId('snackbar-action')).not.toBeInTheDocument();
+    } finally {
+      querySpy.mockRestore();
       resolveSpy.mockRestore();
     }
   });

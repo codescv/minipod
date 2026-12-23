@@ -93,15 +93,35 @@ export function normalizeRsshubBaseUrl(raw?: string): string | undefined {
   }
 }
 
-/** Builds an ordered, deduplicated list of RSSHub base URLs (custom first, then built-in public fallbacks). */
+/** Extracts the RSSHub base URL (origin + optional path prefix) from a `/xiaoyuzhou/podcast/<24-hex>` URL. */
+export function extractRsshubBaseFromXiaoyuzhouUrl(rawUrl: string): string | undefined {
+  try {
+    const u = new URL(rawUrl);
+    if (XIAOYUZHOU_HOST_RE.test(u.hostname)) return undefined;
+    if (!XIAOYUZHOU_RSSHUB_PATH_RE.test(u.pathname)) return undefined;
+    const idx = u.pathname.toLowerCase().indexOf('/xiaoyuzhou/podcast/');
+    if (idx < 0) return undefined;
+    const prefix = idx > 0 ? u.pathname.slice(0, idx).replace(/\/+$/, '') : '';
+    return `${u.origin}${prefix}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Builds an ordered, deduplicated list of RSSHub base URLs:
+ * 1. Explicit user-configured `customBaseUrl` (highest priority so saved overrides immediately take effect)
+ * 2. Stored/preferred origin (`preferOrigin`, if distinct)
+ * 3. Built-in public `DEFAULT_RSSHUB_INSTANCES`
+ */
 export function buildRsshubCandidates(customBaseUrl?: string, preferOrigin?: string): string[] {
   const out: string[] = [];
   const push = (raw?: string) => {
     const norm = normalizeRsshubBaseUrl(raw);
     if (norm && !out.includes(norm)) out.push(norm);
   };
-  push(preferOrigin);
   push(customBaseUrl);
+  push(preferOrigin);
   for (const fallback of DEFAULT_RSSHUB_INSTANCES) {
     push(fallback);
   }

@@ -4,6 +4,7 @@ import { DEFAULT_PODCASTINDEX_KEYS, type HttpClient, type HttpRequest, type Http
 import { sha1Hex } from '../util/sha1';
 import {
   CombinedSearcher,
+  DEFAULT_RSSHUB_INSTANCES,
   FeedUrlResolver,
   FyydSearcher,
   GpodderSearcher,
@@ -11,10 +12,15 @@ import {
   ItunesTopListLoader,
   PodcastIndexSearcher,
   UrlNormalizer,
+  buildRsshubCandidates,
   createSearcherRegistry,
   feedKey,
   feedKeyAsync,
+  fetchFeedForRefresh,
+  filterAndHealRestrictedResults,
   filterOutSubscribed,
+  findOpenMirrorMatch,
+  isSameShowMirror,
   localFolderFeedKey,
   prepareUrl,
   schemeLessCanonical,
@@ -688,6 +694,337 @@ describe('discovery/FeedUrlResolver', () => {
     expect(res.kind).toBe('feed');
     if (res.kind === 'feed') {
       expect(res.preview.parsed.title).toBe('Resolved Show');
+    }
+  });
+
+  it('strict open-mirror matcher preserves legitimate mirrors and prevents false-positive dedup on short/generic substrings', () => {
+    // 1. Open "科技｜每日新闻速递" MUST NOT drop "科技早知道" or "硬核科技评论" — both heal to RSSHub!
+    const techResults = filterAndHealRestrictedResults(
+      [
+        {
+          title: '科技｜每日新闻速递',
+          author: '新闻电台',
+          feedUrl: 'https://feeds.example.com/tech-daily.xml',
+          source: 'apple',
+        },
+        {
+          title: '科技早知道',
+          author: '声动活泼',
+          feedUrl: 'https://feed.xyzfm.space/techmorning01',
+          websiteUrl: 'https://www.xiaoyuzhoufm.com/podcast/64a01234567890abcdef0001',
+          source: 'podcastindex',
+        },
+        {
+          title: '硬核科技评论',
+          author: '极客观察',
+          feedUrl: 'https://feed.xyzfm.space/hardcoretech02',
+          websiteUrl: 'https://www.xiaoyuzhoufm.com/podcast/64a01234567890abcdef0002',
+          source: 'podcastindex',
+        },
+      ],
+      'https://custom.rsshub.example',
+    );
+    expect(techResults.map((r) => [r.title, r.feedUrl])).toEqual([
+      ['科技｜每日新闻速递', 'https://feeds.example.com/tech-daily.xml'],
+      ['科技早知道', 'https://custom.rsshub.example/xiaoyuzhou/podcast/64a01234567890abcdef0001'],
+      ['硬核科技评论', 'https://custom.rsshub.example/xiaoyuzhou/podcast/64a01234567890abcdef0002'],
+    ]);
+
+    // 2. Open "AI: Daily Brief" MUST NOT drop "Brain & Philosophy Podcast" or "Daily Chinese Stories"
+    const aiResults = filterAndHealRestrictedResults(
+      [
+        {
+          title: 'AI: Daily Brief',
+          author: 'Tech News',
+          feedUrl: 'https://feeds.example.com/ai-brief.xml',
+          source: 'apple',
+        },
+        {
+          title: 'Brain & Philosophy Podcast',
+          author: 'Mind Lab',
+          feedUrl: 'https://feed.xyzfm.space/brainphil03',
+          websiteUrl: 'https://www.xiaoyuzhoufm.com/podcast/64a01234567890abcdef0003',
+          source: 'podcastindex',
+        },
+        {
+          title: 'Daily Chinese Stories',
+          author: 'Mandarin Hub',
+          feedUrl: 'https://feed.xyzfm.space/dailychinese04',
+          websiteUrl: 'https://www.xiaoyuzhoufm.com/podcast/64a01234567890abcdef0004',
+          source: 'podcastindex',
+        },
+      ],
+      'https://custom.rsshub.example',
+    );
+    expect(aiResults.map((r) => [r.title, r.feedUrl])).toEqual([
+      ['AI: Daily Brief', 'https://feeds.example.com/ai-brief.xml'],
+      [
+        'Brain & Philosophy Podcast',
+        'https://custom.rsshub.example/xiaoyuzhou/podcast/64a01234567890abcdef0003',
+      ],
+      [
+        'Daily Chinese Stories',
+        'https://custom.rsshub.example/xiaoyuzhou/podcast/64a01234567890abcdef0004',
+      ],
+    ]);
+
+    // 3. Open "周末和网友面基翻车实录合集" MUST NOT drop "面基"
+    const mianjiResults = filterAndHealRestrictedResults(
+      [
+        {
+          title: '周末和网友面基翻车实录合集',
+          author: '闲聊频道',
+          feedUrl: 'https://feeds.example.com/meetup-stories.xml',
+          source: 'apple',
+        },
+        {
+          title: '面基',
+          author: '面基',
+          feedUrl: 'https://feed.xyzfm.space/mianji05',
+          websiteUrl: 'https://www.xiaoyuzhoufm.com/podcast/64a01234567890abcdef0005',
+          source: 'podcastindex',
+        },
+      ],
+      'https://custom.rsshub.example',
+    );
+    expect(mianjiResults.map((r) => [r.title, r.feedUrl])).toEqual([
+      ['周末和网友面基翻车实录合集', 'https://feeds.example.com/meetup-stories.xml'],
+      ['面基', 'https://custom.rsshub.example/xiaoyuzhou/podcast/64a01234567890abcdef0005'],
+    ]);
+
+    // 4. Legitimate mirrors STILL match & dedup cleanly:
+    //    - subtitle suffix mirror ("知行小酒馆" <-> "知行小酒馆｜关注投资理财")
+    //    - author-corroborated branded prefix ("有知有行·知行小酒馆" <-> "知行小酒馆")
+    //    - delimiter-bounded branded prefix even without author when show name is specific (>= 4 chars)
+    const legitOpen = {
+      title: '有知有行·知行小酒馆｜关注投资理财',
+      author: '有知有行',
+      feedUrl: 'https://www.ximalaya.com/album/46199233.xml',
+      source: 'podcastindex' as const,
+    };
+    const legitRestricted = {
+      title: '知行小酒馆',
+      author: '有知有行',
+      feedUrl: 'https://feed.xyzfm.space/j8yp8gxkmgqr',
+      websiteUrl: 'https://www.xiaoyuzhoufm.com/podcast/64a01234567890abcdef0006',
+      source: 'apple' as const,
+    };
+    const { author: _a1, ...legitRestrictedNoAuthor } = legitRestricted;
+    const { author: _a2, ...legitOpenNoAuthor } = legitOpen;
+    void _a1;
+    void _a2;
+    expect(isSameShowMirror(legitRestricted, legitOpen)).toBe(true);
+    expect(isSameShowMirror(legitRestrictedNoAuthor, legitOpenNoAuthor)).toBe(true);
+    expect(findOpenMirrorMatch(legitRestricted, [legitOpen])).toEqual(legitOpen);
+    const deduped = filterAndHealRestrictedResults([legitRestricted, legitOpen]);
+    expect(deduped).toEqual([legitOpen]);
+  });
+
+  it('buildRsshubCandidates prioritizes explicit customBaseUrl ahead of preferOrigin and defaults', () => {
+    expect(
+      buildRsshubCandidates('https://custom.rsshub.example/', 'https://stored.rsshub.example'),
+    ).toEqual([
+      'https://custom.rsshub.example',
+      'https://stored.rsshub.example',
+      ...DEFAULT_RSSHUB_INSTANCES,
+    ]);
+
+    // Deduplicates when customBaseUrl equals preferOrigin or a default instance
+    expect(
+      buildRsshubCandidates('https://rsshub.ktachibana.party/', 'https://rsshub.ktachibana.party'),
+    ).toEqual([
+      'https://rsshub.ktachibana.party',
+      ...DEFAULT_RSSHUB_INSTANCES.filter((u) => u !== 'https://rsshub.ktachibana.party'),
+    ]);
+
+    // Falls back to preferOrigin first when customBaseUrl is unset
+    expect(buildRsshubCandidates(undefined, 'https://stored.rsshub.example/')).toEqual([
+      'https://stored.rsshub.example',
+      ...DEFAULT_RSSHUB_INSTANCES,
+    ]);
+  });
+
+  it('FeedUrlResolver prioritizes custom rsshubBaseUrl over stored origin when re-resolving an RSSHub URL', async () => {
+    const requested: string[] = [];
+    const http: HttpClient = async (req) => {
+      requested.push(req.url);
+      if (req.url === 'https://custom.rsshub.example/xiaoyuzhou/podcast/64a01234567890abcdef1234') {
+        return xmlOrHtmlResp(200, sampleRss, { finalUrl: req.url });
+      }
+      return xmlOrHtmlResp(503, 'Down', { finalUrl: req.url });
+    };
+
+    const registry = createSearcherRegistry({ http });
+    const resolver = new FeedUrlResolver({
+      http,
+      registry,
+      getRsshubBaseUrl: () => 'https://custom.rsshub.example',
+    });
+
+    const res = await resolver.resolve(
+      'https://rsshub.rssforever.com/xiaoyuzhou/podcast/64a01234567890abcdef1234',
+    );
+    expect(res.kind).toBe('feed');
+    expect(requested).toEqual([
+      'https://custom.rsshub.example/xiaoyuzhou/podcast/64a01234567890abcdef1234',
+    ]);
+  });
+
+  it('fetchFeedForRefresh fails over across RSSHub mirrors on 503/403/timeout/HTML-challenge while protecting ETags and feedKey invariants', async () => {
+    const pid = '64a01234567890abcdef1234';
+    const storedUrl = `${DEFAULT_RSSHUB_INSTANCES[0]}/xiaoyuzhou/podcast/${pid}`;
+    const calls: Array<{ url: string; headers?: Readonly<Record<string, string>> }> = [];
+
+    const rssWithRedirect = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+        <channel>
+          <title>Xiaoyuzhou Mirror Show</title>
+          <itunes:new-feed-url>https://other-mirror.example/xiaoyuzhou/podcast/${pid}</itunes:new-feed-url>
+          <item>
+            <guid>xyz-ep-1</guid>
+            <title>Episode 1</title>
+            <enclosure url="https://media.example.com/ep1.mp3" type="audio/mpeg" length="1234" />
+          </item>
+        </channel>
+      </rss>`;
+
+    const http: HttpClient = async (req) => {
+      calls.push({ url: req.url, ...(req.headers ? { headers: { ...req.headers } } : {}) });
+      if (req.url === `https://custom.rsshub.example/xiaoyuzhou/podcast/${pid}`) {
+        // Simulate hanging custom instance -> per-attempt timeout triggers failover
+        return new Promise<HttpResponse>((_resolve, reject) => {
+          req.signal?.addEventListener('abort', () => {
+            reject(new MiniPodError('cancelled', 'aborted'));
+          });
+        });
+      }
+      if (req.url === `${DEFAULT_RSSHUB_INSTANCES[0]}/xiaoyuzhou/podcast/${pid}`) {
+        return xmlOrHtmlResp(503, 'Service Unavailable', {
+          finalUrl: req.url,
+          contentType: 'text/plain',
+        });
+      }
+      if (req.url === `${DEFAULT_RSSHUB_INSTANCES[1]}/xiaoyuzhou/podcast/${pid}`) {
+        return xmlOrHtmlResp(
+          200,
+          '<html><head><title>Just a moment...</title></head><body><script src="/cdn-cgi/challenge-platform/h/b"></script></body></html>',
+          { finalUrl: req.url, contentType: 'text/html' },
+        );
+      }
+      if (req.url === `${DEFAULT_RSSHUB_INSTANCES[2]}/xiaoyuzhou/podcast/${pid}`) {
+        return xmlOrHtmlResp(403, 'Forbidden', { finalUrl: req.url, contentType: 'text/plain' });
+      }
+      if (req.url === `${DEFAULT_RSSHUB_INSTANCES[3]}/xiaoyuzhou/podcast/${pid}`) {
+        return xmlOrHtmlResp(200, rssWithRedirect, {
+          finalUrl: req.url,
+          headers: {
+            etag: '"mirror-3-etag"',
+            'last-modified': 'Wed, 23 Dec 2026 09:00:00 GMT',
+          },
+          chain: [
+            {
+              status: 301,
+              url: req.url,
+              location: `https://redirected.example/xiaoyuzhou/podcast/${pid}`,
+            },
+          ],
+        });
+      }
+      return xmlOrHtmlResp(404, 'Not found', { finalUrl: req.url });
+    };
+
+    const res = await fetchFeedForRefresh({
+      http,
+      fetchUrl: storedUrl,
+      etag: '"stored-origin-etag"',
+      lastModified: 'Tue, 22 Dec 2026 09:00:00 GMT',
+      getRsshubBaseUrl: () => 'https://custom.rsshub.example',
+      rsshubTimeoutMs: 40,
+    });
+
+    expect(calls.map((c) => c.url)).toEqual([
+      `https://custom.rsshub.example/xiaoyuzhou/podcast/${pid}`,
+      `${DEFAULT_RSSHUB_INSTANCES[0]}/xiaoyuzhou/podcast/${pid}`,
+      `${DEFAULT_RSSHUB_INSTANCES[1]}/xiaoyuzhou/podcast/${pid}`,
+      `${DEFAULT_RSSHUB_INSTANCES[2]}/xiaoyuzhou/podcast/${pid}`,
+      `${DEFAULT_RSSHUB_INSTANCES[3]}/xiaoyuzhou/podcast/${pid}`,
+    ]);
+
+    // Conditional headers MUST ONLY be sent to the stored origin (index 1), never to alternate mirrors
+    expect(calls[0]?.headers?.['If-None-Match']).toBeUndefined();
+    expect(calls[0]?.headers?.['If-Modified-Since']).toBeUndefined();
+    expect(calls[1]?.headers?.['If-None-Match']).toBe('"stored-origin-etag"');
+    expect(calls[1]?.headers?.['If-Modified-Since']).toBe('Tue, 22 Dec 2026 09:00:00 GMT');
+    expect(calls[2]?.headers?.['If-None-Match']).toBeUndefined();
+    expect(calls[3]?.headers?.['If-None-Match']).toBeUndefined();
+    expect(calls[4]?.headers?.['If-None-Match']).toBeUndefined();
+
+    expect(res.kind).toBe('parsed');
+    if (res.kind === 'parsed') {
+      expect(res.parsed.title).toBe('Xiaoyuzhou Mirror Show');
+      expect(res.usedRsshubMirror).toBe(true);
+      expect(res.sameOriginAsStored).toBe(false);
+      // Fallback mirror validators must NOT overwrite stored origin validators
+      expect(res.etag).toBeUndefined();
+      expect(res.lastModified).toBeUndefined();
+      // Mirror failover must NEVER emit a permanentRedirectUrl (protects CRDT feedKey)
+      expect(res.permanentRedirectUrl).toBeUndefined();
+    }
+  });
+
+  it('fetchFeedForRefresh sends conditional headers and preserves 304 / validators when custom rsshubBaseUrl matches stored origin', async () => {
+    const pid = '64a01234567890abcdef5678';
+    const storedUrl = `https://custom.rsshub.example/xiaoyuzhou/podcast/${pid}`;
+    let seenHeaders: Readonly<Record<string, string>> | undefined;
+
+    const http: HttpClient = async (req) => {
+      seenHeaders = req.headers;
+      return xmlOrHtmlResp(304, '', {
+        finalUrl: req.url,
+        headers: { etag: '"same-origin-etag-v2"' },
+      });
+    };
+
+    const res = await fetchFeedForRefresh({
+      http,
+      fetchUrl: storedUrl,
+      etag: '"same-origin-etag-v1"',
+      lastModified: 'Tue, 22 Dec 2026 09:00:00 GMT',
+      getRsshubBaseUrl: () => 'https://custom.rsshub.example',
+    });
+
+    expect(seenHeaders?.['If-None-Match']).toBe('"same-origin-etag-v1"');
+    expect(seenHeaders?.['If-Modified-Since']).toBe('Tue, 22 Dec 2026 09:00:00 GMT');
+    expect(res).toEqual({
+      kind: 'not-modified',
+      etag: '"same-origin-etag-v2"',
+    });
+  });
+
+  it('fetchFeedForRefresh keeps standard non-Xiaoyuzhou RSS feeds unchanged (conditional GET + permanent redirects)', async () => {
+    const calls: string[] = [];
+    const http: HttpClient = async (req) => {
+      calls.push(req.url);
+      return xmlOrHtmlResp(200, sampleRss, {
+        finalUrl: req.url,
+        headers: { etag: '"std-etag"' },
+      });
+    };
+
+    const res = await fetchFeedForRefresh({
+      http,
+      fetchUrl: 'https://feeds.example.com/regular.xml',
+      etag: '"prev-etag"',
+      getRsshubBaseUrl: () => 'https://custom.rsshub.example',
+    });
+
+    expect(calls).toEqual(['https://feeds.example.com/regular.xml']);
+    expect(res.kind).toBe('parsed');
+    if (res.kind === 'parsed') {
+      expect(res.usedRsshubMirror).toBe(false);
+      expect(res.sameOriginAsStored).toBe(true);
+      expect(res.etag).toBe('"std-etag"');
+      expect(res.permanentRedirectUrl).toBe('https://migrated.example.com/rss.xml');
     }
   });
 });

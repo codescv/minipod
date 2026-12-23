@@ -21,6 +21,7 @@ import {
   detectFeedType,
   encodeBase64,
   extractUrlCredentials,
+  fetchFeedForRefresh,
   fetchLatestRelease,
   fetchWithBasicAuth,
   filterOutSubscribed,
@@ -39,7 +40,6 @@ import {
   queueMove,
   queuePlayNext,
   queueRemove,
-  RedirectRecorder,
   stampMarkPlayed,
   stampProgressSave,
   stampUndoResume,
@@ -107,7 +107,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.50';
+export const CAPACITOR_HOST_VERSION = '0.1.51';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -1261,59 +1261,30 @@ export async function createCapacitorPlatformHost(
 
         const wasSubscribedBeforeFetch = feedRec.subscribedNum === 1;
         const fetchUrl = feedRec.movedTo || feedRec.url;
-        const { cleanUrl, credentials: inlineCreds } = extractUrlCredentials(fetchUrl);
         const storedCreds = await secretsStore.getFeedCredentials(feedKey);
-        const creds = inlineCreds ?? storedCreds;
 
-        const headers: Record<string, string> = {
-          Accept:
-            'application/rss+xml, application/atom+xml, application/rdf+xml, application/xml, text/xml;q=0.9, */*;q=0.5',
-          'User-Agent': userAgent,
-        };
-        if (feedRec.etag) headers['If-None-Match'] = feedRec.etag;
-        if (feedRec.lastModified) headers['If-Modified-Since'] = feedRec.lastModified;
-
-        const resp = await fetchWithBasicAuth(
+        const fetchRes = await fetchFeedForRefresh({
           http,
-          { url: cleanUrl, method: 'GET', headers },
-          creds,
-        );
+          fetchUrl,
+          userAgent,
+          ...(storedCreds !== undefined ? { credentials: storedCreds } : {}),
+          ...(feedRec.etag !== undefined ? { etag: feedRec.etag } : {}),
+          ...(feedRec.lastModified !== undefined ? { lastModified: feedRec.lastModified } : {}),
+          getRsshubBaseUrl,
+        });
         const nowMs = Date.now();
 
-        if (resp.status === 304) {
+        if (fetchRes.kind === 'not-modified') {
           await syncStore.updateConditionalHeaders(feedKey, {
-            etag: resp.headers['etag'],
-            lastModified: resp.headers['last-modified'],
+            etag: fetchRes.etag,
+            lastModified: fetchRes.lastModified,
             refreshedAt: nowMs,
           });
           emit({ type: 'feed-refreshed', feedKey });
           return;
         }
-        if (resp.status === 401) {
-          throw new MiniPodError('auth-required', `Authentication required for ${cleanUrl}`, {
-            details: { url: resp.finalUrl || cleanUrl },
-          });
-        }
-        if (resp.status === 404 || resp.status === 410) {
-          throw new MiniPodError(
-            'feed-not-found',
-            `Feed returned HTTP ${resp.status} at ${resp.finalUrl || cleanUrl}`,
-          );
-        }
-        if (resp.status < 200 || resp.status >= 300) {
-          throw new MiniPodError('network', `Feed refresh failed with HTTP ${resp.status}`);
-        }
 
-        const finalUrl = resp.finalUrl || cleanUrl;
-        const xmlText = decodeFeedBytes(await resp.bytes(), resp.headers['content-type']);
-        detectFeedType(xmlText);
-        const parsed = parseFeed(xmlText, { baseUrl: finalUrl });
-
-        let newPermUrl: string | undefined = RedirectRecorder.analyse(resp.chain)?.to;
-        if (parsed.redirectUrl) {
-          const candidate = prepareUrl(parsed.redirectUrl, finalUrl);
-          if (candidate !== cleanUrl) newPermUrl = candidate;
-        }
+        const { parsed, permanentRedirectUrl: newPermUrl } = fetchRes;
 
         // Verify feed was not unsubscribed/deleted during HTTP fetch before committing redirect/episodes (SYNC-P0-02).
         // Stub feeds (`subscribedNum === 0 && deletedAt == null` when `!wasSubscribedBeforeFetch`) are still allowed to refresh.
@@ -1345,10 +1316,8 @@ export async function createCapacitorPlatformHost(
           deviceId: st.deviceId,
           parsed,
           nowWallMs: nowMs,
-          ...(resp.headers['etag'] !== undefined ? { etag: resp.headers['etag'] } : {}),
-          ...(resp.headers['last-modified'] !== undefined
-            ? { lastModified: resp.headers['last-modified'] }
-            : {}),
+          ...(fetchRes.etag !== undefined ? { etag: fetchRes.etag } : {}),
+          ...(fetchRes.lastModified !== undefined ? { lastModified: fetchRes.lastModified } : {}),
           ...(wasSubscribedBeforeFetch && newPermUrl !== undefined ? { movedTo: newPermUrl } : {}),
           ...(moved ? { markSyncDirty: true } : {}),
         });
