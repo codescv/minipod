@@ -246,6 +246,7 @@ export const zhCN = {
   'settings.sectionAbout': '关于',
   'settings.aboutRow': '关于 Podcasts',
   'settings.aboutSummary': '版本 {version} · 开源许可 · 源代码',
+  'settings.otaPendingNextLaunch': 'v{version} 已就绪，下次启动生效',
   'settings.aboutDescription': '极简全源播客播放器：完整保留 AntennaPod 发现与解析源，零成本云文件多端同步。',
   'settings.aboutPlatform': '平台：{platform} ({os})',
   'settings.aboutDeviceId': '设备 ID：{id}',

@@ -13,3 +13,4 @@ packages/host-node/dist/
 packages/host-android/www/
 packages/ui/dist-dev/
 .minipod/
+*.pem

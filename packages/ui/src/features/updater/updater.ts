@@ -28,7 +28,8 @@ import {
   type ReleaseFetchResponseLike,
   type ReleaseInfo,
 } from '@minipod/core';
-import { isIosCapacitorRuntime } from '../../lib/platform-runtime';
+import { isIosCapacitorRuntime, isNativeCapacitorRuntime } from '../../lib/platform-runtime';
+import { getOtaStatus } from '../../lib/web-ota';
 import { resolveLocale, translate, type MessageKey, type TranslateVars } from '../../i18n';
 import { useSettingsStore } from '../../stores/settings';
 import { showSnackbar } from '../../stores/snackbar';
@@ -182,7 +183,7 @@ export interface UpdateStoreState {
 
 export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   status: 'idle',
-  currentVersion: '0.1.51',
+  currentVersion: '0.1.56',
   release: undefined,
   progressPercent: 0,
   downloadedBytes: 0,
@@ -213,7 +214,13 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       return state.release;
     }
 
-    const currentVersion = host.info.appVersion || '0.1.51';
+    // Compare GitHub APK releases against the installed native binary (`bundledVersion`), not an
+    // active Web OTA bundle version, so newer native APKs with bridge changes are never hidden.
+    const otaStatus =
+      isNativeCapacitorRuntime() && !isIosCapacitorRuntime()
+        ? await getOtaStatus().catch(() => null)
+        : null;
+    const currentVersion = otaStatus?.bundledVersion || host.info.appVersion || '0.1.56';
     set({
       status: 'checking',
       currentVersion,
@@ -416,7 +423,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   reset() {
     set({
       status: 'idle',
-      currentVersion: '0.1.51',
+      currentVersion: '0.1.56',
       release: undefined,
       progressPercent: 0,
       downloadedBytes: 0,

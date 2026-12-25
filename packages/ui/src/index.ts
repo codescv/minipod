@@ -129,6 +129,23 @@ export {
   WEB_DIAG_DEFAULT_EXPORT_BYTES,
 } from './features/settings/web-diag-log';
 export {
+  getMiniPodOtaPlugin,
+  getOtaStatus,
+  initWebOta,
+  notifyOtaAppReady,
+  OTA_BOOT_SYNC_DELAY_MS,
+  OTA_ERROR_RETRY_BACKOFF_MS,
+  OTA_FOREGROUND_SYNC_COOLDOWN_MS,
+  resetOtaClientState,
+  resetOtaToBundled,
+  syncOtaInBackground,
+  type MiniPodOtaPluginLike,
+  type OtaReadyResult,
+  type OtaStatus,
+  type OtaSyncResult,
+  type OtaSyncState,
+} from './lib/web-ota';
+export {
   useUpdateStore,
   GITHUB_REPO,
   GITHUB_RELEASE_API_URL,

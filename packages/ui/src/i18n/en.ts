@@ -248,6 +248,7 @@ export const en: Messages = {
   'settings.sectionAbout': 'About',
   'settings.aboutRow': 'About',
   'settings.aboutSummary': 'Version {version} · Licences · Source code',
+  'settings.otaPendingNextLaunch': 'v{version} ready for next launch',
   'settings.aboutDescription': 'Ultra-minimalist podcast player with 100% AntennaPod discovery & feed sources and zero-cost cloud file sync.',
   'settings.aboutPlatform': 'Platform: {platform} ({os})',
   'settings.aboutDeviceId': 'Device ID: {id}',

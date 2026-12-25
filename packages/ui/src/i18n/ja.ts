@@ -248,6 +248,7 @@ export const ja: Messages = {
   'settings.sectionAbout': 'このアプリについて',
   'settings.aboutRow': 'Podcasts について',
   'settings.aboutSummary': 'バージョン {version} · ライセンス · ソースコード',
+  'settings.otaPendingNextLaunch': 'v{version} 準備完了（次回起動時に適用）',
   'settings.aboutDescription': 'AntennaPod の検索・フィード解析ソースを完全収録し、ゼロコストのクラウドファイル同期を備えたミニマルなポッドキャストプレーヤーです。',
   'settings.aboutPlatform': 'プラットフォーム: {platform} ({os})',
   'settings.aboutDeviceId': 'デバイス ID: {id}',
