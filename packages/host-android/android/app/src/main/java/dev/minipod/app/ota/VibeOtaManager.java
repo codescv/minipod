@@ -137,6 +137,7 @@ public final class VibeOtaManager {
     private boolean launchPrepared = false;
     private File runningOtaDir = null;
     private String runningVersion;
+    private String lastRolledBackFrom = null;
 
     public VibeOtaManager(VibeOtaConfig config, VibeOtaHttp http, Logger logger) {
         this.config = config;
@@ -255,6 +256,7 @@ public final class VibeOtaManager {
             }
 
             launchPrepared = true;
+            lastRolledBackFrom = rolledBackFrom;
             if (state.activeVersion != null) {
                 runningOtaDir = bundleDir(state.activeVersion);
                 runningVersion = state.activeVersion;
@@ -274,6 +276,38 @@ public final class VibeOtaManager {
                 log("launch target=bundled version=" + bundled);
                 return new LaunchDecision(bundled, bundled, null, false, rolledBackFrom);
             }
+        }
+    }
+
+    /**
+     * Returns the live launch target for the current process without mutating boot-attempt
+     * counters or promoting a staged {@code pendingVersion}. Safe to call on Activity recreations
+     * after {@link #prepareLaunch()}, {@link #notifyAppReady()},
+     * {@link #rollbackUnconfirmedLaunch(String)}, or {@link #resetToBundled()}.
+     *
+     * <p>If {@code runningOtaDir} is missing or invalid on disk, falls back safely to bundled APK
+     * assets so Capacitor never mounts a deleted directory.
+     */
+    public LaunchDecision currentLaunchDecision() {
+        synchronized (stateLock) {
+            String bundled = config.bundledWebVersion;
+            if (runningOtaDir != null) {
+                if (hasValidBundleOnDisk(runningOtaDir)) {
+                    boolean needsConfirm =
+                        runningVersion != null && runningVersion.equals(state.unconfirmedVersion);
+                    return new LaunchDecision(
+                        bundled,
+                        runningVersion,
+                        runningOtaDir,
+                        needsConfirm,
+                        lastRolledBackFrom
+                    );
+                }
+                log("running OTA missing on disk, falling back to bundled: " + runningVersion);
+                runningOtaDir = null;
+                runningVersion = bundled;
+            }
+            return new LaunchDecision(bundled, bundled, null, false, lastRolledBackFrom);
         }
     }
 
@@ -304,6 +338,7 @@ public final class VibeOtaManager {
             String failed = state.unconfirmedVersion;
             log("watchdog rollback version=" + failed + " reason=" + reason);
             state.markFailed(failed);
+            lastRolledBackFrom = failed;
             String fallback = usableVersionOrNull(state.previousVersion, config.bundledWebVersion);
             state.activeVersion = fallback;
             state.previousVersion = null;
@@ -597,7 +632,11 @@ public final class VibeOtaManager {
 
     private boolean hasValidBundleOnDisk(String version) {
         if (!VibeOtaSemver.isValid(version)) return false;
-        File dir = bundleDir(version);
+        return hasValidBundleOnDisk(bundleDir(version));
+    }
+
+    private boolean hasValidBundleOnDisk(File dir) {
+        if (dir == null) return false;
         File index = new File(dir, "index.html");
         return dir.isDirectory() && index.isFile() && index.length() > 0;
     }

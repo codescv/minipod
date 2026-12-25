@@ -11,9 +11,11 @@ import java.util.concurrent.Executors;
 
 /**
  * Process-scoped OTA coordinator shared between {@link MainActivity} and {@link MiniPodOtaPlugin}.
- * Latches {@link #prepareLaunchOnce(Context)} per process so Activity recreations never mutate
- * boot-attempt counters or promote staged bundles mid-session, and owns the background sync
- * executor so Activity teardown never interrupts an in-flight bundle commit.
+ * Runs {@link VibeOtaManager#prepareLaunch()} once per process so Activity recreations never
+ * mutate boot-attempt counters or promote staged bundles mid-session, while always returning the
+ * manager's live {@link VibeOtaManager#currentLaunchDecision()} after confirmations or watchdog
+ * rollbacks. Also owns the background sync executor so Activity teardown never interrupts an
+ * in-flight bundle commit.
  */
 final class MiniPodOtaRuntime {
     private static final Object LOCK = new Object();
@@ -23,7 +25,7 @@ final class MiniPodOtaRuntime {
         return t;
     });
     @Nullable private static VibeOtaManager manager;
-    @Nullable private static VibeOtaManager.LaunchDecision latchedLaunch;
+    private static boolean launchPrepared = false;
     @Nullable private static Runnable readyCallback;
 
     private MiniPodOtaRuntime() {}
@@ -43,16 +45,23 @@ final class MiniPodOtaRuntime {
 
     static VibeOtaManager.LaunchDecision prepareLaunchOnce(Context context) {
         synchronized (LOCK) {
-            if (latchedLaunch == null) {
-                // Ensure Capacitor's own persisted server path cannot override our managed root.
-                SharedPreferences prefs = context.getApplicationContext()
-                    .getSharedPreferences(WebView.WEBVIEW_PREFS_NAME, Activity.MODE_PRIVATE);
-                if (prefs.contains(WebView.CAP_SERVER_PATH)) {
-                    prefs.edit().remove(WebView.CAP_SERVER_PATH).apply();
-                }
-                latchedLaunch = getManager(context).prepareLaunch();
+            VibeOtaManager mgr = getManager(context);
+            if (!launchPrepared) {
+                clearCapacitorPersistedServerPath(context);
+                VibeOtaManager.LaunchDecision decision = mgr.prepareLaunch();
+                launchPrepared = true;
+                return decision;
             }
-            return latchedLaunch;
+            return mgr.currentLaunchDecision();
+        }
+    }
+
+    private static void clearCapacitorPersistedServerPath(Context context) {
+        // Ensure Capacitor's own persisted server path cannot override our managed root.
+        SharedPreferences prefs = context.getApplicationContext()
+            .getSharedPreferences(WebView.WEBVIEW_PREFS_NAME, Activity.MODE_PRIVATE);
+        if (prefs.contains(WebView.CAP_SERVER_PATH)) {
+            prefs.edit().remove(WebView.CAP_SERVER_PATH).apply();
         }
     }
 
@@ -82,5 +91,28 @@ final class MiniPodOtaRuntime {
             cb.run();
         }
         return status;
+    }
+
+    static VibeOtaManager.RollbackResult rollbackUnconfirmedLaunch(Context context, String reason) {
+        synchronized (LOCK) {
+            VibeOtaManager.RollbackResult result =
+                getManager(context).rollbackUnconfirmedLaunch(reason);
+            if (!result.needsConfirmation) {
+                readyCallback = null;
+            }
+            return result;
+        }
+    }
+
+    static void resetToBundled(Context context) {
+        Runnable cb;
+        synchronized (LOCK) {
+            getManager(context).resetToBundled();
+            cb = readyCallback;
+            readyCallback = null;
+        }
+        if (cb != null) {
+            cb.run();
+        }
     }
 }

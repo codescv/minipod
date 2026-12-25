@@ -82,7 +82,7 @@ public class MiniPodOtaPlugin extends Plugin {
     @PluginMethod
     public void resetToBundled(PluginCall call) {
         try {
-            MiniPodOtaRuntime.getManager(getContext()).resetToBundled();
+            MiniPodOtaRuntime.resetToBundled(getContext());
             JSObject ret = new JSObject();
             ret.put("ok", true);
             call.resolve(ret);

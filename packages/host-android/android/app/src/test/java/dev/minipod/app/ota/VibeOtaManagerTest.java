@@ -222,7 +222,16 @@ public class VibeOtaManagerTest {
             assertTrue(expected.getMessage().toLowerCase().contains("symlink"));
         }
 
-        // 3. native-bridge.js forbidden
+        // 2b. Encrypted ZIP entry (GP bit 0)
+        File encryptedZip = writeTempFile("encrypted.zip", makeEncryptedEntryZip("index.html", "<html>secret</html>"));
+        try {
+            VibeOtaZip.extractSafe(encryptedZip, new File(tempDir, "out-encrypted"), cfg);
+            fail("Expected SecurityException for encrypted ZIP entry");
+        } catch (SecurityException expected) {
+            assertTrue(expected.getMessage().toLowerCase().contains("encrypted"));
+        }
+
+        // 3. native-bridge.js forbidden (both root and nested)
         Map<String, String> withBridge = new LinkedHashMap<>();
         withBridge.put("index.html", "<html>hi</html>");
         withBridge.put("native-bridge.js", "evil()");
@@ -230,6 +239,17 @@ public class VibeOtaManagerTest {
         try {
             VibeOtaZip.extractSafe(bridgeZip, new File(tempDir, "out-bridge"), cfg);
             fail("Expected SecurityException for native-bridge.js");
+        } catch (SecurityException expected) {
+            assertTrue(expected.getMessage().contains("native-bridge.js"));
+        }
+
+        Map<String, String> withNestedBridge = new LinkedHashMap<>();
+        withNestedBridge.put("index.html", "<html>hi</html>");
+        withNestedBridge.put("assets/native-bridge.js", "evil()");
+        File nestedBridgeZip = writeTempFile("nested-bridge.zip", makeZip(withNestedBridge));
+        try {
+            VibeOtaZip.extractSafe(nestedBridgeZip, new File(tempDir, "out-nested-bridge"), cfg);
+            fail("Expected SecurityException for nested assets/native-bridge.js");
         } catch (SecurityException expected) {
             assertTrue(expected.getMessage().contains("native-bridge.js"));
         }
@@ -619,6 +639,288 @@ public class VibeOtaManagerTest {
         assertNull(res.pendingVersion);
     }
 
+    @Test
+    public void currentLaunchDecisionDoesNotBumpCountersOrPromotePending() throws Exception {
+        byte[] v57Zip = makeZip(Collections.singletonMap("index.html", "<html>0.1.57</html>"));
+        byte[] v58Zip = makeZip(Collections.singletonMap("index.html", "<html>0.1.58</html>"));
+        final String[] manifestHolder = new String[1];
+        final byte[][] zipHolder = new byte[1][];
+        VibeOtaHttp mockHttp = makeMockHttp(manifestHolder, zipHolder);
+
+        VibeOtaConfig cfg = makeConfig(
+            "0.1.56",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/ota-manifest.json",
+            false
+        );
+
+        // Stage 0.1.57 on initial bundled launch.
+        manifestHolder[0] = signManifestJson(
+            "dev.minipod.app",
+            "0.1.57",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/minipod-web-0.1.57.zip",
+            VibeOtaCrypto.sha256Hex(v57Zip),
+            v57Zip.length
+        );
+        zipHolder[0] = v57Zip;
+        VibeOtaManager m1 = new VibeOtaManager(cfg, mockHttp, null);
+        m1.prepareLaunch();
+        assertEquals("staged", m1.sync().status);
+
+        // Cold launch promotes 0.1.57 as unconfirmed (bootAttempts == 1).
+        VibeOtaManager m2 = new VibeOtaManager(cfg, mockHttp, null);
+        VibeOtaManager.LaunchDecision initial = m2.prepareLaunch();
+        assertTrue(initial.isOtaActive());
+        assertEquals("0.1.57", initial.activeVersion);
+        assertTrue(initial.needsConfirmation);
+
+        // Stage newer 0.1.58 while 0.1.57 is running unconfirmed.
+        manifestHolder[0] = signManifestJson(
+            "dev.minipod.app",
+            "0.1.58",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/minipod-web-0.1.58.zip",
+            VibeOtaCrypto.sha256Hex(v58Zip),
+            v58Zip.length
+        );
+        zipHolder[0] = v58Zip;
+        assertEquals("staged", m2.sync().status);
+
+        // Repeated same-process currentLaunchDecision() calls (e.g. Activity recreations) must keep
+        // returning 0.1.57 without incrementing unconfirmedBootAttempts or promoting 0.1.58.
+        for (int i = 0; i < 3; i++) {
+            VibeOtaManager.LaunchDecision live = m2.currentLaunchDecision();
+            assertTrue(live.isOtaActive());
+            assertEquals("0.1.56", live.bundledVersion);
+            assertEquals("0.1.57", live.activeVersion);
+            assertEquals(initial.otaDirectory, live.otaDirectory);
+            assertTrue(live.needsConfirmation);
+            assertNull(live.rolledBackFromVersion);
+        }
+        assertEquals("0.1.58", m2.getStatus().pendingVersion);
+        VibeOtaState persisted = VibeOtaState.load(new File(cfg.otaRootDir, "ota-state.json"));
+        assertEquals(1, persisted.unconfirmedBootAttempts);
+        assertEquals("0.1.58", persisted.pendingVersion);
+
+        // Next cold launch sees attempt 2 (still boots 0.1.57, proving counters were not bumped).
+        VibeOtaManager m3 = new VibeOtaManager(cfg, mockHttp, null);
+        VibeOtaManager.LaunchDecision nextCold = m3.prepareLaunch();
+        assertEquals("0.1.57", nextCold.activeVersion);
+        assertTrue(nextCold.needsConfirmation);
+        assertNull(nextCold.rolledBackFromVersion);
+    }
+
+    @Test
+    public void currentLaunchDecisionAfterRollbackToBundledNeverReturnsDeletedDir() throws Exception {
+        byte[] v57Zip = makeZip(Collections.singletonMap("index.html", "<html>0.1.57-bad</html>"));
+        final String[] manifestHolder = new String[1];
+        final byte[][] zipHolder = new byte[1][];
+        VibeOtaHttp mockHttp = makeMockHttp(manifestHolder, zipHolder);
+
+        VibeOtaConfig cfg = makeConfig(
+            "0.1.56",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/ota-manifest.json",
+            false
+        );
+
+        manifestHolder[0] = signManifestJson(
+            "dev.minipod.app",
+            "0.1.57",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/minipod-web-0.1.57.zip",
+            VibeOtaCrypto.sha256Hex(v57Zip),
+            v57Zip.length
+        );
+        zipHolder[0] = v57Zip;
+
+        VibeOtaManager m1 = new VibeOtaManager(cfg, mockHttp, null);
+        m1.prepareLaunch();
+        assertEquals("staged", m1.sync().status);
+
+        VibeOtaManager m2 = new VibeOtaManager(cfg, mockHttp, null);
+        VibeOtaManager.LaunchDecision launched = m2.prepareLaunch();
+        assertEquals("0.1.57", launched.activeVersion);
+        assertNotNull(launched.otaDirectory);
+        assertTrue(launched.otaDirectory.isDirectory());
+        assertTrue(launched.needsConfirmation);
+
+        // Watchdog rolls back to bundled and GC deletes bundles/0.1.57.
+        VibeOtaManager.RollbackResult rb = m2.rollbackUnconfirmedLaunch("watchdog-timeout");
+        assertTrue(rb.rolledBack);
+        assertEquals("0.1.57", rb.failedVersion);
+        assertEquals("0.1.56", rb.targetVersion);
+        assertNull(rb.targetDirectory);
+        assertFalse(rb.needsConfirmation);
+        assertFalse(launched.otaDirectory.exists());
+
+        // Same-process Activity recreate must receive bundled assets, never deleted bundles/0.1.57.
+        VibeOtaManager.LaunchDecision afterRollback = m2.currentLaunchDecision();
+        assertNull(afterRollback.otaDirectory);
+        assertFalse(afterRollback.isOtaActive());
+        assertEquals("0.1.56", afterRollback.bundledVersion);
+        assertEquals("0.1.56", afterRollback.activeVersion);
+        assertFalse(afterRollback.needsConfirmation);
+        assertEquals("0.1.57", afterRollback.rolledBackFromVersion);
+    }
+
+    @Test
+    public void currentLaunchDecisionTracksFallbackOtaConfirmationAndResetToBundled() throws Exception {
+        byte[] v57Zip = makeZip(Collections.singletonMap("index.html", "<html>0.1.57-good</html>"));
+        byte[] v58Zip = makeZip(Collections.singletonMap("index.html", "<html>0.1.58-bad</html>"));
+        final String[] manifestHolder = new String[1];
+        final byte[][] zipHolder = new byte[1][];
+        VibeOtaHttp mockHttp = makeMockHttp(manifestHolder, zipHolder);
+
+        VibeOtaConfig cfg = makeConfig(
+            "0.1.56",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/ota-manifest.json",
+            false
+        );
+
+        // Stage and confirm 0.1.57 first.
+        manifestHolder[0] = signManifestJson(
+            "dev.minipod.app",
+            "0.1.57",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/minipod-web-0.1.57.zip",
+            VibeOtaCrypto.sha256Hex(v57Zip),
+            v57Zip.length
+        );
+        zipHolder[0] = v57Zip;
+        VibeOtaManager m1 = new VibeOtaManager(cfg, mockHttp, null);
+        m1.prepareLaunch();
+        assertEquals("staged", m1.sync().status);
+
+        VibeOtaManager m2 = new VibeOtaManager(cfg, mockHttp, null);
+        assertEquals("0.1.57", m2.prepareLaunch().activeVersion);
+        m2.notifyAppReady();
+
+        // Stage broken 0.1.58 and launch it unconfirmed.
+        manifestHolder[0] = signManifestJson(
+            "dev.minipod.app",
+            "0.1.58",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/minipod-web-0.1.58.zip",
+            VibeOtaCrypto.sha256Hex(v58Zip),
+            v58Zip.length
+        );
+        zipHolder[0] = v58Zip;
+        assertEquals("staged", m2.sync().status);
+
+        VibeOtaManager m3 = new VibeOtaManager(cfg, mockHttp, null);
+        VibeOtaManager.LaunchDecision badLaunch = m3.prepareLaunch();
+        assertEquals("0.1.58", badLaunch.activeVersion);
+        assertTrue(badLaunch.needsConfirmation);
+
+        // Rollback from bad 0.1.58 to previous OTA 0.1.57 (unconfirmed).
+        VibeOtaManager.RollbackResult rb = m3.rollbackUnconfirmedLaunch("watchdog-timeout");
+        assertTrue(rb.rolledBack);
+        assertEquals("0.1.57", rb.targetVersion);
+        assertTrue(rb.needsConfirmation);
+        assertFalse(badLaunch.otaDirectory.exists());
+
+        File dir57 = new File(cfg.otaRootDir, "bundles/0.1.57");
+        VibeOtaManager.LaunchDecision onFallback = m3.currentLaunchDecision();
+        assertTrue(onFallback.isOtaActive());
+        assertEquals("0.1.57", onFallback.activeVersion);
+        assertEquals(dir57, onFallback.otaDirectory);
+        assertTrue(onFallback.otaDirectory.isDirectory());
+        assertTrue(onFallback.needsConfirmation);
+        assertEquals("0.1.58", onFallback.rolledBackFromVersion);
+
+        // After notifyAppReady(), needsConfirmation flips to false so recreate will not re-arm watchdog.
+        m3.notifyAppReady();
+        VibeOtaManager.LaunchDecision confirmed = m3.currentLaunchDecision();
+        assertTrue(confirmed.isOtaActive());
+        assertEquals("0.1.57", confirmed.activeVersion);
+        assertEquals(dir57, confirmed.otaDirectory);
+        assertFalse(confirmed.needsConfirmation);
+
+        // resetToBundled() keeps runningOtaDir on disk for this session while next launch uses bundled.
+        m3.resetToBundled();
+        assertTrue(dir57.isDirectory());
+        VibeOtaManager.LaunchDecision afterReset = m3.currentLaunchDecision();
+        assertTrue(afterReset.isOtaActive());
+        assertEquals("0.1.57", afterReset.activeVersion);
+        assertEquals(dir57, afterReset.otaDirectory);
+        assertFalse(afterReset.needsConfirmation);
+
+        VibeOtaManager m4 = new VibeOtaManager(cfg, mockHttp, null);
+        VibeOtaManager.LaunchDecision nextLaunch = m4.prepareLaunch();
+        assertFalse(nextLaunch.isOtaActive());
+        assertEquals("0.1.56", nextLaunch.activeVersion);
+        assertNull(nextLaunch.otaDirectory);
+    }
+
+    @Test
+    public void currentLaunchDecisionFallsBackToBundledWhenRunningDirMissingOnDisk() throws Exception {
+        byte[] v57Zip = makeZip(Collections.singletonMap("index.html", "<html>0.1.57</html>"));
+        final String[] manifestHolder = new String[1];
+        final byte[][] zipHolder = new byte[1][];
+        VibeOtaHttp mockHttp = makeMockHttp(manifestHolder, zipHolder);
+
+        VibeOtaConfig cfg = makeConfig(
+            "0.1.56",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/ota-manifest.json",
+            false
+        );
+
+        manifestHolder[0] = signManifestJson(
+            "dev.minipod.app",
+            "0.1.57",
+            1,
+            "https://github.com/codescv/minipod/releases/download/ota-latest/minipod-web-0.1.57.zip",
+            VibeOtaCrypto.sha256Hex(v57Zip),
+            v57Zip.length
+        );
+        zipHolder[0] = v57Zip;
+
+        VibeOtaManager m1 = new VibeOtaManager(cfg, mockHttp, null);
+        m1.prepareLaunch();
+        assertEquals("staged", m1.sync().status);
+
+        VibeOtaManager m2 = new VibeOtaManager(cfg, mockHttp, null);
+        VibeOtaManager.LaunchDecision launched = m2.prepareLaunch();
+        assertEquals("0.1.57", launched.activeVersion);
+        assertNotNull(launched.otaDirectory);
+        assertTrue(launched.otaDirectory.isDirectory());
+
+        // Simulate external deletion of the running OTA bundle directory.
+        VibeOtaManager.deleteRecursively(launched.otaDirectory);
+        assertFalse(launched.otaDirectory.exists());
+
+        VibeOtaManager.LaunchDecision fallback = m2.currentLaunchDecision();
+        assertNull(fallback.otaDirectory);
+        assertFalse(fallback.isOtaActive());
+        assertEquals("0.1.56", fallback.bundledVersion);
+        assertEquals("0.1.56", fallback.activeVersion);
+        assertFalse(fallback.needsConfirmation);
+        assertFalse(m2.getStatus().isOtaActive);
+        assertEquals("0.1.56", m2.getStatus().activeVersion);
+    }
+
+    private static VibeOtaHttp makeMockHttp(String[] manifestHolder, byte[][] zipHolder) {
+        return new VibeOtaHttp() {
+            @Override
+            public String fetchText(String url, VibeOtaConfig config, int maxBytes) {
+                return manifestHolder[0];
+            }
+
+            @Override
+            public long downloadToFile(String url, File targetFile, VibeOtaConfig config, long maxBytes)
+                throws IOException {
+                try (FileOutputStream out = new FileOutputStream(targetFile)) {
+                    out.write(zipHolder[0]);
+                }
+                return zipHolder[0].length;
+            }
+        };
+    }
+
     private VibeOtaConfig makeConfig(String bundledVersion, int bridgeVersion, String manifestUrl, boolean loopback) {
         return new VibeOtaConfig(
             "dev.minipod.app",
@@ -681,8 +983,23 @@ public class VibeOtaManagerTest {
 
     /** Builds a minimal stored ZIP with Unix S_IFLNK (0120777) external attributes in the Central Directory. */
     private static byte[] makeUnixSymlinkZip(String name, String linkTarget) throws IOException {
+        return makeCustomCentralDirZip(name, linkTarget, 0x0800, (3 << 8) | 20, 0xA1FF0000L);
+    }
+
+    /** Builds a minimal stored ZIP with the encrypted general-purpose bit (0x0001) set. */
+    private static byte[] makeEncryptedEntryZip(String name, String content) throws IOException {
+        return makeCustomCentralDirZip(name, content, 0x0801, 20, 0L);
+    }
+
+    private static byte[] makeCustomCentralDirZip(
+        String name,
+        String content,
+        int gpFlags,
+        int versionMadeBy,
+        long externalAttrs
+    ) throws IOException {
         byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
-        byte[] targetBytes = linkTarget.getBytes(StandardCharsets.UTF_8);
+        byte[] targetBytes = content.getBytes(StandardCharsets.UTF_8);
         CRC32 crc = new CRC32();
         crc.update(targetBytes);
         long crcVal = crc.getValue();
@@ -691,7 +1008,7 @@ public class VibeOtaManagerTest {
         // Local file header
         writeLe32(out, 0x04034B50L);
         writeLe16(out, 20);
-        writeLe16(out, 0x0800);
+        writeLe16(out, gpFlags);
         writeLe16(out, 0); // stored
         writeLe16(out, 0);
         writeLe16(out, 0x21);
@@ -704,11 +1021,11 @@ public class VibeOtaManagerTest {
         out.write(targetBytes);
 
         int cdOffset = out.size();
-        // Central directory header with Unix (3) + S_IFLNK (0120777 << 16)
+        // Central directory header
         writeLe32(out, 0x02014B50L);
-        writeLe16(out, (3 << 8) | 20);
+        writeLe16(out, versionMadeBy);
         writeLe16(out, 20);
-        writeLe16(out, 0x0800);
+        writeLe16(out, gpFlags);
         writeLe16(out, 0);
         writeLe16(out, 0);
         writeLe16(out, 0x21);
@@ -720,7 +1037,7 @@ public class VibeOtaManagerTest {
         writeLe16(out, 0);
         writeLe16(out, 0);
         writeLe16(out, 0);
-        writeLe32(out, 0xA1FF0000L);
+        writeLe32(out, externalAttrs);
         writeLe32(out, 0);
         out.write(nameBytes);
 
