@@ -160,4 +160,49 @@ public class AndroidManifestTest {
         }
         assertTrue("Missing com.google.android.gm in <queries>", pkgs.contains("com.google.android.gm"));
     }
+
+    @Test
+    public void application_excludesVibeOtaFromAutoBackupAndDeviceTransfer() throws Exception {
+        NodeList appNodes = manifest.getElementsByTagName("application");
+        assertTrue("<application> must exist", appNodes.getLength() > 0);
+        Element app = (Element) appNodes.item(0);
+        assertEquals("true", attr(app, "allowBackup"));
+        assertEquals("@xml/backup_rules", attr(app, "fullBackupContent"));
+        assertEquals("@xml/data_extraction_rules", attr(app, "dataExtractionRules"));
+
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        File resXmlDir = new File("src/main/res/xml");
+        if (!resXmlDir.isDirectory()) resXmlDir = new File("app/src/main/res/xml");
+
+        Document backupRules = dbf.newDocumentBuilder().parse(new File(resXmlDir, "backup_rules.xml"));
+        assertTrue(
+            "backup_rules.xml must exclude domain='file' path='vibe_ota'",
+            hasExcludeRule(backupRules.getDocumentElement(), "file", "vibe_ota")
+        );
+
+        Document extractionRules =
+            dbf.newDocumentBuilder().parse(new File(resXmlDir, "data_extraction_rules.xml"));
+        Element cloudBackup = (Element) extractionRules.getElementsByTagName("cloud-backup").item(0);
+        Element deviceTransfer =
+            (Element) extractionRules.getElementsByTagName("device-transfer").item(0);
+        assertTrue(
+            "data_extraction_rules.xml <cloud-backup> must exclude vibe_ota",
+            cloudBackup != null && hasExcludeRule(cloudBackup, "file", "vibe_ota")
+        );
+        assertTrue(
+            "data_extraction_rules.xml <device-transfer> must exclude vibe_ota",
+            deviceTransfer != null && hasExcludeRule(deviceTransfer, "file", "vibe_ota")
+        );
+    }
+
+    private static boolean hasExcludeRule(Element parent, String domain, String path) {
+        NodeList excludes = parent.getElementsByTagName("exclude");
+        for (int i = 0; i < excludes.getLength(); i++) {
+            Element el = (Element) excludes.item(i);
+            if (domain.equals(el.getAttribute("domain")) && path.equals(el.getAttribute("path"))) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

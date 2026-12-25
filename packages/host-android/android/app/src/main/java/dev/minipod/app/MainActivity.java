@@ -32,6 +32,7 @@ import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.ServerPath;
 import com.getcapacitor.WebViewListener;
 import dev.minipod.app.ota.VibeOtaManager;
+import dev.minipod.app.ota.VibeOtaWatchdog;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -78,9 +79,21 @@ public class MainActivity extends BridgeActivity {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean otaReadyConfirmed = new AtomicBoolean(false);
     @Nullable private Runnable otaReadyCallback;
-    @Nullable private Runnable otaWatchdogRunnable;
-    private long otaWatchdogRemainingMs = 0L;
-    private long otaWatchdogArmedAtMs = 0L;
+    private final VibeOtaWatchdog otaWatchdog = new VibeOtaWatchdog(
+        SystemClock::elapsedRealtime,
+        new VibeOtaWatchdog.Scheduler() {
+            @Override
+            public void postDelayed(Runnable runnable, long delayMs) {
+                mainHandler.postDelayed(runnable, delayMs);
+            }
+
+            @Override
+            public void removeCallbacks(Runnable runnable) {
+                mainHandler.removeCallbacks(runnable);
+            }
+        },
+        this::handleOtaWatchdogTimeout
+    );
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -89,7 +102,8 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(MiniPodPlugin.class);
         registerPlugin(MiniPodOtaPlugin.class);
 
-        // Evaluate silent next-launch OTA state once per process before Capacitor mounts web root.
+        // Evaluate silent next-launch OTA state once per process (and read live state on Activity
+        // recreate) before Capacitor mounts web root.
         VibeOtaManager.LaunchDecision otaLaunch =
             MiniPodOtaRuntime.prepareLaunchOnce(getApplicationContext());
         if (otaLaunch.otaDirectory != null) {
@@ -103,20 +117,22 @@ public class MainActivity extends BridgeActivity {
         }
         otaReadyConfirmed.set(!otaLaunch.needsConfirmation);
         if (otaLaunch.needsConfirmation) {
-            otaWatchdogRemainingMs =
-                MiniPodOtaRuntime.getManager(getApplicationContext()).getConfig().watchdogTimeoutMs;
             otaReadyCallback = () -> {
                 otaReadyConfirmed.set(true);
-                mainHandler.post(this::cancelOtaWatchdog);
+                mainHandler.post(otaWatchdog::disarm);
             };
             MiniPodOtaRuntime.setOnAppReadyCallback(otaReadyCallback);
+        } else {
+            MiniPodOtaRuntime.setOnAppReadyCallback(null);
         }
 
         super.onCreate(savedInstanceState);
         this.keepRunning = true;
 
         if (otaLaunch.needsConfirmation && !otaReadyConfirmed.get()) {
-            armOtaWatchdog();
+            otaWatchdog.arm(
+                MiniPodOtaRuntime.getManager(getApplicationContext()).getConfig().watchdogTimeoutMs
+            );
         }
 
         MiniPodPlugin.recordLaunchIntent(getIntent());
@@ -249,8 +265,8 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStart() {
         super.onStart();
-        if (!otaReadyConfirmed.get() && otaWatchdogRemainingMs > 0L && otaWatchdogRunnable == null) {
-            armOtaWatchdog();
+        if (!otaReadyConfirmed.get()) {
+            otaWatchdog.resume();
         }
     }
 
@@ -274,70 +290,46 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onStop() {
         this.keepRunning = true;
-        pauseOtaWatchdog();
+        otaWatchdog.pause();
         super.onStop();
         // PlaybackService continues running independently as a mediaPlayback foreground service.
     }
 
     @Override
     public void onDestroy() {
-        cancelOtaWatchdog();
+        otaWatchdog.disarm();
         MiniPodOtaRuntime.clearOnAppReadyCallback(otaReadyCallback);
         otaReadyCallback = null;
         super.onDestroy();
     }
 
-    private void armOtaWatchdog() {
-        if (otaReadyConfirmed.get() || otaWatchdogRemainingMs <= 0L) return;
-        cancelOtaWatchdog();
-        otaWatchdogArmedAtMs = SystemClock.elapsedRealtime();
-        otaWatchdogRunnable = () -> {
-            otaWatchdogRunnable = null;
-            otaWatchdogArmedAtMs = 0L;
-            if (otaReadyConfirmed.get() || isFinishing() || isDestroyed()) return;
-            VibeOtaManager mgr = MiniPodOtaRuntime.getManager(getApplicationContext());
-            VibeOtaManager.RollbackResult rb = mgr.rollbackUnconfirmedLaunch("watchdog-timeout");
-            if (rb.rolledBack && getBridge() != null) {
-                WebView wv = getBridge().getWebView();
-                if (wv != null) {
-                    wv.clearCache(true);
-                }
-                if (rb.targetDirectory != null) {
-                    getBridge().setServerBasePath(rb.targetDirectory.getAbsolutePath());
-                } else {
-                    getBridge().setServerAssetPath(Bridge.DEFAULT_WEB_ASSET_DIR);
-                }
-                if (rb.needsConfirmation) {
-                    otaWatchdogRemainingMs = mgr.getConfig().watchdogTimeoutMs;
-                    armOtaWatchdog();
-                } else {
-                    otaReadyConfirmed.set(true);
-                    otaWatchdogRemainingMs = 0L;
-                }
+    private void handleOtaWatchdogTimeout() {
+        if (otaReadyConfirmed.get() || isFinishing() || isDestroyed()) return;
+        VibeOtaManager mgr = MiniPodOtaRuntime.getManager(getApplicationContext());
+        VibeOtaManager.RollbackResult rb =
+            MiniPodOtaRuntime.rollbackUnconfirmedLaunch(getApplicationContext(), "watchdog-timeout");
+        if (rb.rolledBack && getBridge() != null) {
+            WebView wv = getBridge().getWebView();
+            if (wv != null) {
+                wv.clearCache(true);
             }
-        };
-        mainHandler.postDelayed(otaWatchdogRunnable, otaWatchdogRemainingMs);
-    }
-
-    private void pauseOtaWatchdog() {
-        if (otaWatchdogRunnable != null) {
-            mainHandler.removeCallbacks(otaWatchdogRunnable);
-            otaWatchdogRunnable = null;
-            if (otaWatchdogArmedAtMs > 0L) {
-                long elapsed = Math.max(0L, SystemClock.elapsedRealtime() - otaWatchdogArmedAtMs);
-                otaWatchdogRemainingMs = Math.max(1_000L, otaWatchdogRemainingMs - elapsed);
-                otaWatchdogArmedAtMs = 0L;
+            if (rb.targetDirectory != null) {
+                getBridge().setServerBasePath(rb.targetDirectory.getAbsolutePath());
+            } else {
+                getBridge().setServerAssetPath(Bridge.DEFAULT_WEB_ASSET_DIR);
             }
+            if (rb.needsConfirmation) {
+                otaWatchdog.arm(mgr.getConfig().watchdogTimeoutMs);
+            } else {
+                otaReadyConfirmed.set(true);
+                otaWatchdog.disarm();
+                otaReadyCallback = null;
+            }
+        } else if (!rb.needsConfirmation) {
+            otaReadyConfirmed.set(true);
+            otaWatchdog.disarm();
+            otaReadyCallback = null;
         }
-    }
-
-    private void cancelOtaWatchdog() {
-        if (otaWatchdogRunnable != null) {
-            mainHandler.removeCallbacks(otaWatchdogRunnable);
-            otaWatchdogRunnable = null;
-        }
-        otaWatchdogArmedAtMs = 0L;
-        otaWatchdogRemainingMs = 0L;
     }
 
     private void syncSafeAreaCssVars() {
