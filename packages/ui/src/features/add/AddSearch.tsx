@@ -83,14 +83,16 @@ function isUnreachableSearchError(err: unknown): boolean {
   );
 }
 
+type SourceLabelKey =
+  | 'add.sourceAll'
+  | 'add.sourceApple'
+  | 'add.sourcePodcastIndex'
+  | 'add.sourceFyyd'
+  | 'add.sourceGpodder';
+
 const SOURCE_CHIPS: readonly {
   readonly id: SourceId;
-  readonly labelKey:
-    | 'add.sourceAll'
-    | 'add.sourceApple'
-    | 'add.sourcePodcastIndex'
-    | 'add.sourceFyyd'
-    | 'add.sourceGpodder';
+  readonly labelKey: SourceLabelKey;
 }[] = [
   { id: 'combined', labelKey: 'add.sourceAll' },
   { id: 'apple', labelKey: 'add.sourceApple' },
@@ -98,6 +100,14 @@ const SOURCE_CHIPS: readonly {
   { id: 'fyyd', labelKey: 'add.sourceFyyd' },
   { id: 'gpodder', labelKey: 'add.sourceGpodder' },
 ];
+
+const SOURCE_LABEL_KEY_BY_ID: Readonly<Record<SourceId, SourceLabelKey>> = {
+  combined: 'add.sourceAll',
+  apple: 'add.sourceApple',
+  podcastindex: 'add.sourcePodcastIndex',
+  fyyd: 'add.sourceFyyd',
+  gpodder: 'add.sourceGpodder',
+};
 
 export function AddSearch({ initialInput }: { readonly initialInput?: string | undefined }) {
   const host = useHost();
@@ -197,7 +207,9 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
           );
           const alt = clickedItem ? findAlternativeSearchResult(clickedItem, remaining) : undefined;
           if (alt) {
-            const altHost = extractFeedDisplayHost(alt.feedUrl) ?? alt.source;
+            const altHost =
+              extractFeedDisplayHost(alt.feedUrl) ??
+              (SOURCE_LABEL_KEY_BY_ID[alt.source] ? t(SOURCE_LABEL_KEY_BY_ID[alt.source]) : alt.source);
             showSnackbar(msg, {
               tone: 'error',
               durationMs: ACTION_ERROR_SNACKBAR_MS,
@@ -436,7 +448,7 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && isUrlLike) {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229 && isUrlLike) {
               e.preventDefault();
               void handleResolveUrl(trimmed);
             }
@@ -557,7 +569,8 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
               }}
             >
               <Button
-                variant="tonal"
+                variant="outlined"
+                className="m-btn--compact"
                 icon="openExternal"
                 data-testid="add-web-search-xiaoyuzhou"
                 onClick={() => handleOpenWebSearch('xiaoyuzhou')}
@@ -565,7 +578,8 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
                 {t('add.webSearchXiaoyuzhou')}
               </Button>
               <Button
-                variant="tonal"
+                variant="outlined"
+                className="m-btn--compact"
                 icon="openExternal"
                 data-testid="add-web-search-ximalaya"
                 onClick={() => handleOpenWebSearch('ximalaya')}
@@ -636,7 +650,14 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
                         </div>
                       )}
                     </div>
-                    <span className="m-pill-badge">{item.source}</span>
+                    <span
+                      className="m-pill-badge m-pill-badge--neutral"
+                      data-testid={`search-result-source-${idx}`}
+                    >
+                      {SOURCE_LABEL_KEY_BY_ID[item.source]
+                        ? t(SOURCE_LABEL_KEY_BY_ID[item.source])
+                        : item.source}
+                    </span>
                   </button>
                 );
               })}

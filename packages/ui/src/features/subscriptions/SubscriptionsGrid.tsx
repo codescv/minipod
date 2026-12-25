@@ -35,6 +35,7 @@ import { useHost } from '../../host/HostContext';
 import { useHostEvents } from '../../host/useHostEvents';
 import { useT } from '../../i18n';
 import { preloadArtworkUrls } from '../../lib/artwork-cache';
+import { copyTextToClipboard } from '../../lib/clipboard';
 import { clearTextSelection } from '../../lib/text-selection';
 import { usePlayerState } from '../../player/usePlayer';
 import { useListReloadFilter } from '../../hooks/useListReloadFilter';
@@ -79,7 +80,7 @@ export function computeSubscriptionsGridCols(
 
   if (isDesktopViewport) {
     const availWidth =
-      measuredWidth ?? Math.min(1120, Math.max(600, safeViewport - 84)) - 56;
+      measuredWidth ?? Math.min(1120, Math.max(600, safeViewport - 108)) - 56;
     return Math.max(4, Math.min(10, Math.floor((availWidth + 14) / (120 + 14))));
   }
 
@@ -91,16 +92,6 @@ interface ActiveFeedContextMenu {
   readonly feed: Feed;
   readonly x: number;
   readonly y: number;
-}
-
-async function copyTextSafe(text: string): Promise<void> {
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-    }
-  } catch {
-    // ignore clipboard permission errors in headless environments
-  }
 }
 
 function useLongPressHandlers({
@@ -566,8 +557,12 @@ export function SubscriptionsGrid() {
 
   const handleCopyUrl = useCallback(
     async (feed: Feed) => {
-      await copyTextSafe(feed.url);
-      showSnackbar(t('common.copied'));
+      const copied = await copyTextToClipboard(feed.url);
+      if (copied) {
+        showSnackbar(t('common.copied'));
+      } else {
+        showSnackbar(t('common.copyFailed'), { tone: 'error', durationMs: 4000 });
+      }
     },
     [t],
   );

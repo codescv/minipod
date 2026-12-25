@@ -197,6 +197,42 @@ export function Switch({
   );
 }
 
+function isImeComposingKeyEvent(e: KeyboardEvent, composing: boolean): boolean {
+  return composing || e.isComposing || e.keyCode === 229;
+}
+
+function useEscapeDismiss(open: boolean, onDismiss: () => void): void {
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+
+  useEffect(() => {
+    if (!open) return;
+    let composing = false;
+    const onCompositionStart = () => {
+      composing = true;
+    };
+    const onCompositionEnd = () => {
+      composing = false;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (isImeComposingKeyEvent(e, composing)) return;
+      e.stopPropagation();
+      onDismissRef.current();
+    };
+    window.addEventListener('compositionstart', onCompositionStart, true);
+    window.addEventListener('compositionend', onCompositionEnd, true);
+    window.addEventListener('blur', onCompositionEnd, true);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('compositionstart', onCompositionStart, true);
+      window.removeEventListener('compositionend', onCompositionEnd, true);
+      window.removeEventListener('blur', onCompositionEnd, true);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  }, [open]);
+}
+
 export function Dialog({
   open,
   onClose,
@@ -220,17 +256,7 @@ export function Dialog({
     });
   }, [open, onClose]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
+  useEscapeDismiss(open, onClose);
 
   if (!open) return null;
   const node = (
@@ -276,17 +302,7 @@ export function BottomSheet({
     });
   }, [open, onClose, registerBack]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [open, onClose]);
+  useEscapeDismiss(open, onClose);
 
   if (!open) return null;
   const node = (
@@ -432,6 +448,8 @@ export function Menu({
     setCoords((prev) => (prev.left === left && prev.top === top ? prev : { left, top }));
   }, [open, items.length]);
 
+  useEscapeDismiss(open, () => setOpen(false));
+
   useEffect(() => {
     if (!open) return;
     const onOutsideDown = (e: Event) => {
@@ -441,12 +459,6 @@ export function Menu({
         !anchorRef.current?.contains(target) &&
         !menuRef.current?.contains(target)
       ) {
-        setOpen(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
         setOpen(false);
       }
     };
@@ -460,13 +472,11 @@ export function Menu({
 
     document.addEventListener('pointerdown', onOutsideDown);
     document.addEventListener('mousedown', onOutsideDown);
-    window.addEventListener('keydown', onKey, true);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onResize);
     return () => {
       document.removeEventListener('pointerdown', onOutsideDown);
       document.removeEventListener('mousedown', onOutsideDown);
-      window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onResize);
     };
@@ -605,6 +615,13 @@ export function ContextMenu({ open, x, y, onClose, items, testId }: ContextMenuP
     const hasPointerEvents = typeof window !== 'undefined' && 'PointerEvent' in window;
     let hasSeenNewPress = false;
     let suppressGhostMouseUntil = 0;
+    let composing = false;
+    const onCompositionStart = () => {
+      composing = true;
+    };
+    const onCompositionEnd = () => {
+      composing = false;
+    };
 
     // Snapshot scroll offsets at open time so tiny iOS WKWebView thumb-roll micro-scrolls
     // (< 12 px) on finger lift do not immediately dismiss the just-opened menu.
@@ -679,6 +696,7 @@ export function ContextMenu({ open, x, y, onClose, items, testId }: ContextMenuP
     const onKey = (e: KeyboardEvent) => {
       suppressGhostMouseUntil = 0;
       if (e.key === 'Escape') {
+        if (isImeComposingKeyEvent(e, composing)) return;
         e.stopPropagation();
         onCloseRef.current();
       }
@@ -719,6 +737,9 @@ export function ContextMenu({ open, x, y, onClose, items, testId }: ContextMenuP
     if (!hasPointerEvents) {
       document.addEventListener('mousedown', onOutsideDown);
     }
+    window.addEventListener('compositionstart', onCompositionStart, true);
+    window.addEventListener('compositionend', onCompositionEnd, true);
+    window.addEventListener('blur', onCompositionEnd, true);
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onResize);
@@ -735,6 +756,9 @@ export function ContextMenu({ open, x, y, onClose, items, testId }: ContextMenuP
       if (!hasPointerEvents) {
         document.removeEventListener('mousedown', onOutsideDown);
       }
+      window.removeEventListener('compositionstart', onCompositionStart, true);
+      window.removeEventListener('compositionend', onCompositionEnd, true);
+      window.removeEventListener('blur', onCompositionEnd, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onResize);
@@ -927,7 +951,13 @@ export function SnackbarHost() {
 
   if (!head) return null;
   return (
-    <div className="m-snackbar" role="status" aria-live="polite" data-testid="snackbar">
+    <div
+      className="m-snackbar"
+      role="status"
+      aria-live="polite"
+      data-testid="snackbar"
+      data-tone={head.tone}
+    >
       <span className="m-snackbar__text">{head.text}</span>
       {head.action && (
         <button

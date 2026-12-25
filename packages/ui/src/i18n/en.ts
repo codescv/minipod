@@ -23,6 +23,7 @@ export const en: Messages = {
   'common.clear': 'Clear',
   'common.confirm': 'Confirm',
   'common.copied': 'Copied to clipboard',
+  'common.copyFailed': 'Could not copy to clipboard',
   'common.dismiss': 'Dismiss',
 
   'subs.title': 'Subscriptions',

@@ -48,7 +48,6 @@ export function ChaptersList() {
                 {formatClock(ch.startMs)}
               </span>
               <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{title}</span>
-              <span className="m-pill-badge">{ch.source}</span>
             </button>
             {ch.link && (
               <IconButton

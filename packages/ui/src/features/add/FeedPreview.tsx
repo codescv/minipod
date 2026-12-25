@@ -249,7 +249,7 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
                   void handleAuthRetry();
                 }

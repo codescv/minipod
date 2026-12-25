@@ -15,16 +15,18 @@ watches:
 
 ## Selectors (`data-testid`)
 - Entry & header: `data-testid="nav-rail-add-fab"`, `data-testid="add-search-screen"`, `data-testid="add-back-btn"`, `data-testid="add-search-input"`, `data-testid="add-clear-btn"`, `data-testid="add-overflow-btn"`, `data-testid="add-open-url-btn"`.
-- Federated search & Top Charts: `data-testid="source-chip-<id>"`, `data-testid="add-results-list"`, `data-testid="search-result-<idx>"`, `data-testid="top-charts-section"`, `data-testid="top-charts-country-select"`, `data-testid="top-charts-list"`, `data-testid="top-chart-item-<idx>"`.
+- Federated search & Top Charts: `data-testid="source-chip-<id>"`, `data-testid="add-web-search-xiaoyuzhou"`, `data-testid="add-web-search-ximalaya"`, `data-testid="add-results-list"`, `data-testid="search-result-<idx>"`, `data-testid="search-result-source-<idx>"`, `data-testid="top-charts-section"`, `data-testid="top-charts-country-select"`, `data-testid="top-charts-list"`, `data-testid="top-chart-item-<idx>"`.
 - Feed Preview: `data-testid="feed-preview-screen"`, `data-testid="preview-back-btn"`, `data-testid="preview-subscribe-btn"`, `data-testid="preview-episode-list"`, `data-testid="preview-ep-row-<idx>"`, `data-testid="preview-auth-form"`, `data-testid="preview-choices-card"`.
 - Dialogs: `data-testid="opml-import-dialog"`, `data-testid="opml-xml-textarea"`, `data-testid="opml-parse-btn"`, `data-testid="opml-confirm-import-btn"`, `data-testid="local-folder-dialog"`, `data-testid="rsshub-dialog"`.
 
 ## Shortcuts & Gestures
-- Pressing `/` anywhere outside editable fields opens `AddSearch`; `Escape` unwinds dialogs and navigates back.
+- Pressing `/` anywhere outside editable fields opens `AddSearch`; `Escape` unwinds dialogs and navigates back, but is ignored while an IME composition session is active.
 
 ## Observable Invariants
 - Empty input displays `top-charts-list` backed strictly by `MockPlatformHost` (zero live Apple/RSS network calls).
 - Typing a query filters `add-results-list` across source chips; selecting a result opens `feed-preview-screen` with episodes and a working `preview-subscribe-btn`.
+- Selected source filter chips use tonal secondary-container fills, external web search buttons (`add-web-search-*`) use outlined buttons, and read-only result source badges (`search-result-source-*`) use neutral surface styling with canonical source labels matching the filter bar.
+- Pressing `Escape` during IME composition inside `local-folder-dialog` or `rsshub-dialog` keeps the dialog open and preserves form input.
 - Zero `console.error`, zero `pageerror`, and zero horizontal overflow across `AddSearch`, `TopCharts`, and `FeedPreview`.
 
 ## Gotchas

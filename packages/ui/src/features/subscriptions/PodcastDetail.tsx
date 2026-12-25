@@ -33,6 +33,7 @@ import { useProgressiveLimit } from '../../hooks/useProgressiveLimit';
 import { useHost } from '../../host/HostContext';
 import { useHostEvents } from '../../host/useHostEvents';
 import { useT } from '../../i18n';
+import { copyTextToClipboard } from '../../lib/clipboard';
 import { stripHtmlToText } from '../../lib/format';
 import { usePlayerState } from '../../player/usePlayer';
 import { useListReloadFilter } from '../../hooks/useListReloadFilter';
@@ -429,10 +430,14 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
       icon: 'link',
       testId: 'detail-menu-copy-url',
       onSelect: () => {
-        if (feed) {
-          void navigator.clipboard?.writeText?.(feed.url).catch(() => undefined);
-          showSnackbar(t('common.copied'));
-        }
+        if (!feed) return;
+        void copyTextToClipboard(feed.url).then((copied) => {
+          if (copied) {
+            showSnackbar(t('common.copied'));
+          } else {
+            showSnackbar(t('common.copyFailed'), { tone: 'error', durationMs: 4000 });
+          }
+        });
       },
     },
     {

@@ -238,13 +238,13 @@ textarea,
 
 /* ---- Navigation Rail (>= 840px) & Bar (< 840px) -------------------------- */
 .m-nav-rail {
-  width: calc(84px + var(--m-safe-left));
+  width: calc(108px + var(--m-safe-left));
   flex: none;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding: calc(16px + var(--m-safe-top)) 8px 16px calc(8px + var(--m-safe-left));
+  padding: calc(16px + var(--m-safe-top)) 10px 16px calc(10px + var(--m-safe-left));
   background: var(--md-sys-color-surface-container-low);
   border-right: 1px solid var(--md-sys-color-outline-variant);
 }
@@ -307,8 +307,19 @@ textarea,
   color: var(--md-sys-color-on-secondary-container);
 }
 
+.m-nav-rail .m-nav-item {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 2px;
+}
+
 .m-nav-item__label {
   font: var(--md-sys-typescale-label-medium);
+  max-width: 100%;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ---- Page Chrome --------------------------------------------------------- */
@@ -379,6 +390,17 @@ textarea,
   background: transparent;
   color: var(--md-sys-color-primary);
   border: 1px solid var(--md-sys-color-outline);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .m-btn--outlined:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--md-sys-color-primary) 8%, transparent);
+  }
+}
+
+.m-btn--compact {
+  min-height: 36px;
+  padding: 0 14px;
 }
 
 .m-btn--text {
@@ -861,6 +883,11 @@ textarea,
   background: var(--md-sys-color-secondary-container);
   color: var(--md-sys-color-on-secondary-container);
   font: var(--md-sys-typescale-label-small);
+}
+
+.m-pill-badge--neutral {
+  background: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
 }
 
 /* ---- Add / Search / Top Charts / Feed Preview ---------------------------- */

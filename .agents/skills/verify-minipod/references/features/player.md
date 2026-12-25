@@ -23,7 +23,7 @@ watches:
 - `Space` toggles Play/Pause; `J`/`ArrowLeft` skips back; `L`/`ArrowRight` skips forward; `Shift+ArrowLeft/Right` jumps chapters; `[` / `]` cycles speed presets; `M` toggles mute.
 
 ## Observable Invariants
-- Playing a seeded episode updates `desktop-now-playing-title` (desktop) or shows `mini-player` (mobile), cycles playback speed cleanly via `desktop-speed-btn` / `]`, opens `desktop-side-sheet` with chapters & sanitized shownotes, and activates/clears `sleep-timer-sheet`.
+- Playing a seeded episode updates `desktop-now-playing-title` (desktop) or shows `mini-player` (mobile), cycles playback speed cleanly via `desktop-speed-btn` / `]`, opens `desktop-side-sheet` with clean chapter rows (timestamp + title, no internal source tags like `PSC`/`PI_JSON`) & sanitized shownotes, and activates/clears `sleep-timer-sheet`.
 - Zero `console.error`, zero `pageerror`, and zero horizontal overflow on desktop and mobile players.
 
 ## Gotchas

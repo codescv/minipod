@@ -58,7 +58,7 @@ export function Shell() {
     const onKeyDown = (e: KeyboardEvent) => {
       // Read the latest player via a ref so the listener is bound once, not on every update.
       const player = playerRef.current;
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.isComposing || e.keyCode === 229) return;
       if (isEditableElement(e.target)) return;
 
       if (e.key === ' ' || e.code === 'Space') {

@@ -23,6 +23,7 @@ export const ja: Messages = {
   'common.clear': 'クリア',
   'common.confirm': '確認',
   'common.copied': 'クリップボードにコピーしました',
+  'common.copyFailed': 'クリップボードにコピーできませんでした',
   'common.dismiss': '閉じる',
 
   'subs.title': '登録番組',

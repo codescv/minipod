@@ -21,6 +21,7 @@ export const zhCN = {
   'common.clear': '清除',
   'common.confirm': '确认',
   'common.copied': '已复制到剪贴板',
+  'common.copyFailed': '无法复制到剪贴板',
   'common.dismiss': '关闭提示',
 
   'subs.title': '订阅',

@@ -36,13 +36,24 @@ test.describe('@player @queue Player Transport, Chapters SideSheet, Sleep Timer 
       await speedBtn.click();
       await expect(speedBtn).not.toHaveText(initialSpeed);
 
-      // Open Chapters & Shownotes SideSheet
+      // Open Chapters & Shownotes SideSheet (clean titles without raw PSC / PI_JSON technical badges)
       await page.getByTestId('desktop-chapters-btn').click();
       await expect(page.getByTestId('desktop-side-sheet')).toBeVisible();
-      await expect(page.getByTestId('chapters-list')).toBeVisible();
+      const chaptersList = page.getByTestId('chapters-list');
+      await expect(chaptersList).toBeVisible();
       await expect(page.getByTestId('chapter-item-0')).toBeVisible();
+      await expect(chaptersList.locator('.m-pill-badge')).toHaveCount(0);
+      await expect(chaptersList).not.toContainText(/\b(PSC|PI_JSON|ID3|VORBIS|MP4)\b/);
       await assertNoHorizontalOverflow(page, 'queue + player + chapters desktop');
       await captureVibeScoutScreenshot(page, '03-player-queue-desktop');
+
+      // Verify clean chapters & zero overflow in Dark M3 theme too
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await expect(chaptersList.locator('.m-pill-badge')).toHaveCount(0);
+      await assertNoHorizontalOverflow(page, 'queue + player + chapters desktop dark');
+      await page.emulateMedia({ colorScheme: 'light' });
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 
       // Switch SideSheet to Shownotes tab
       await page.getByTestId('sidesheet-tab-shownotes').click();

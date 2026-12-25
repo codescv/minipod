@@ -18,8 +18,8 @@ watches:
 
 ## Selectors (`data-testid`)
 - Shell nav: `data-testid="app-shell"`, `data-testid="desktop-nav-rail"`, `data-testid="mobile-nav-bar"`, `data-testid="nav-rail-subscriptions"`, `data-testid="nav-bar-subscriptions"`.
-- Subscriptions & timeline: `data-testid="subscriptions-screen"`, `data-testid="subs-grid"`, `data-testid="feed-tile-<feedKey>"`, `data-testid="subs-expand-toggle"`, `data-testid="subs-refresh-btn"`, `data-testid="subs-manage-downloads"`, `data-testid="subs-settings-btn"`, `data-testid="subs-add-fab"`, `data-testid="subs-timeline-section"`, `data-testid="subs-timeline-count"`, `data-testid="subs-mark-all-played-btn"`, `data-testid="subs-timeline-list"`, `data-testid="episode-row-<episodeKey>"`, `data-testid="subs-context-menu"`.
-- Podcast Detail: `data-testid="podcast-detail-screen"`, `data-testid="detail-back-btn"`, `data-testid="detail-overflow-btn"`, `data-testid="filter-chip-all"`, `data-testid="filter-chip-unplayed"`, `data-testid="filter-chip-downloaded"`, `data-testid="detail-sort-order-btn"`, `data-testid="detail-episode-list"`, `data-testid="detail-load-older-btn"`.
+- Subscriptions & timeline: `data-testid="subscriptions-screen"`, `data-testid="subs-grid"`, `data-testid="feed-tile-<feedKey>"`, `data-testid="subs-copy-url-<feedKey>"`, `data-testid="subs-expand-toggle"`, `data-testid="subs-refresh-btn"`, `data-testid="subs-manage-downloads"`, `data-testid="subs-settings-btn"`, `data-testid="subs-add-fab"`, `data-testid="subs-timeline-section"`, `data-testid="subs-timeline-count"`, `data-testid="subs-mark-all-played-btn"`, `data-testid="subs-timeline-list"`, `data-testid="episode-row-<episodeKey>"`, `data-testid="subs-context-menu"`.
+- Podcast Detail: `data-testid="podcast-detail-screen"`, `data-testid="detail-back-btn"`, `data-testid="detail-overflow-btn"`, `data-testid="detail-menu-copy-url"`, `data-testid="filter-chip-all"`, `data-testid="filter-chip-unplayed"`, `data-testid="filter-chip-downloaded"`, `data-testid="detail-sort-order-btn"`, `data-testid="detail-episode-list"`, `data-testid="detail-load-older-btn"`.
 - Downloads: `data-testid="downloads-screen"`, `data-testid="downloads-back-btn"`, `data-testid="downloads-count"`, `data-testid="downloads-delete-all-btn"`, `data-testid="downloads-list"`.
 
 ## Shortcuts & Gestures
@@ -27,7 +27,8 @@ watches:
 - Swipe-right on a feed/timeline row dismisses/marks played with inline Undo (`data-testid="inline-undo-<episodeKey>"`).
 
 ## Observable Invariants
-- Home screen renders all seeded subscribed podcasts and timeline items on desktop (`1280×800`) and mobile (`390×844`) with zero `console.error`, zero `pageerror`, and zero horizontal overflow.
+- Home screen renders all seeded subscribed podcasts and timeline items on desktop (`1280×800`) and mobile (`390×844`) with zero `console.error`, zero `pageerror`, zero horizontal overflow, and comfortable horizontal breathing room inside `desktop-nav-rail` labels.
+- Copying a feed URL (`detail-menu-copy-url` / `subs-copy-url-<feedKey>`) falls back to `document.execCommand('copy')` when the Async Clipboard API is unavailable or rejected, and displays an error snackbar rather than a false success toast if both paths fail.
 - Filtering `PodcastDetail` across `All`, `Unplayed`, and `Downloaded` updates `detail-episode-list` deterministically without dropping the active feed header.
 - Opening `DownloadsPage` shows downloaded episodes and returns cleanly via `detail-back-btn` / `downloads-back-btn`.
 
