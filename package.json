@@ -13,6 +13,9 @@
     "typecheck": "pnpm -r exec tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "verify:select": "node scripts/select-features.mjs",
+    "test:e2e": "playwright test",
+    "test:e2e:feature": "node scripts/run-feature-e2e.mjs",
     "build": "pnpm -r --if-present run build",
     "lint": "pnpm -r --if-present run lint",
     "check:native": "node scripts/check-native-deps.mjs",
@@ -28,6 +31,7 @@
     "release:ota": "node scripts/release-ota.mjs"
   },
   "devDependencies": {
+    "@playwright/test": "^1.52.0",
     "@types/node": "~22.20.5",
     "typescript": "~5.9.3",
     "vitest": "^4.1.0"

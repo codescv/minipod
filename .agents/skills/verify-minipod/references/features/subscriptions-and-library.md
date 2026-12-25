@@ -1,0 +1,43 @@
+---
+feature: subscriptions-and-library
+watches:
+  - packages/ui/src/features/subscriptions/**
+  - packages/ui/src/components/DownloadControls.tsx
+  - packages/ui/src/hooks/useDownloadedCount.ts
+  - packages/ui/src/hooks/useEpisodeDownloadStatus.ts
+  - packages/ui/src/hooks/useProgressiveLimit.ts
+  - e2e/subscriptions-and-discovery.spec.ts
+---
+
+# Subscriptions, Podcast Detail & Downloads (`@subscriptions-and-library`)
+
+## User-Facing Cues
+- Home screen (`SubscriptionsGrid`) shows a responsive multi-column cover grid (`subs-grid`, zero unread badges, collapsible after 2 rows) above the `Latest Episodes` timeline (`subs-timeline-section`) across all subscribed feeds.
+- Selecting any podcast cover opens `PodcastDetail` (`podcast-detail-screen`) with cover hero, expandable description, 3 filter chips (`All` / `Unplayed` / `Downloaded`), sort toggle, and optional RFC 5005 *Load older episodes*.
+- When `>= 1` episode is downloaded, the header action (`subs-manage-downloads`) opens `DownloadsPage` (`downloads-screen`) with single-episode delete and `Delete all`.
+
+## Selectors (`data-testid`)
+- Shell nav: `data-testid="app-shell"`, `data-testid="desktop-nav-rail"`, `data-testid="mobile-nav-bar"`, `data-testid="nav-rail-subscriptions"`, `data-testid="nav-bar-subscriptions"`.
+- Subscriptions & timeline: `data-testid="subscriptions-screen"`, `data-testid="subs-grid"`, `data-testid="feed-tile-<feedKey>"`, `data-testid="subs-expand-toggle"`, `data-testid="subs-refresh-btn"`, `data-testid="subs-manage-downloads"`, `data-testid="subs-settings-btn"`, `data-testid="subs-add-fab"`, `data-testid="subs-timeline-section"`, `data-testid="subs-timeline-count"`, `data-testid="subs-mark-all-played-btn"`, `data-testid="subs-timeline-list"`, `data-testid="episode-row-<episodeKey>"`, `data-testid="subs-context-menu"`.
+- Podcast Detail: `data-testid="podcast-detail-screen"`, `data-testid="detail-back-btn"`, `data-testid="detail-overflow-btn"`, `data-testid="filter-chip-all"`, `data-testid="filter-chip-unplayed"`, `data-testid="filter-chip-downloaded"`, `data-testid="detail-sort-order-btn"`, `data-testid="detail-episode-list"`, `data-testid="detail-load-older-btn"`.
+- Downloads: `data-testid="downloads-screen"`, `data-testid="downloads-back-btn"`, `data-testid="downloads-count"`, `data-testid="downloads-delete-all-btn"`, `data-testid="downloads-list"`.
+
+## Shortcuts & Gestures
+- Clicking an `EpisodeRow` starts playback immediately; right-click or long-press (450ms) opens `data-testid="ep-context-menu"` and `data-testid="episode-detail-sheet"`.
+- Swipe-right on a feed/timeline row dismisses/marks played with inline Undo (`data-testid="inline-undo-<episodeKey>"`).
+
+## Observable Invariants
+- Home screen renders all seeded subscribed podcasts and timeline items on desktop (`1280×800`) and mobile (`390×844`) with zero `console.error`, zero `pageerror`, and zero horizontal overflow.
+- Filtering `PodcastDetail` across `All`, `Unplayed`, and `Downloaded` updates `detail-episode-list` deterministically without dropping the active feed header.
+- Opening `DownloadsPage` shows downloaded episodes and returns cleanly via `detail-back-btn` / `downloads-back-btn`.
+
+## Gotchas
+- `Latest Episodes` excludes played, in-progress/playing, and already-queued episodes by design.
+- `MockPlatformHost` seeds 3 subscribed podcasts (`Syntax & Signal`, `内核茶话会`, `Minimalist Design Radio`) and 2 pre-downloaded episodes.
+
+## Source Anchors
+- `packages/ui/src/features/subscriptions/SubscriptionsGrid.tsx`
+- `packages/ui/src/features/subscriptions/PodcastDetail.tsx`
+- `packages/ui/src/features/subscriptions/EpisodeRow.tsx`
+- `packages/ui/src/features/subscriptions/DownloadsPage.tsx`
+- `e2e/subscriptions-and-discovery.spec.ts`
