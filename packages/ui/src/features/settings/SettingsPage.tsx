@@ -25,6 +25,7 @@ import { useHostEvents } from '../../host/useHostEvents';
 import { useLocale, useT } from '../../i18n';
 import { formatBytes, formatRelativeMinutes } from '../../lib/format';
 import { isIosCapacitorRuntime, isNativeCapacitorRuntime } from '../../lib/platform-runtime';
+import { getOtaStatus, type OtaStatus } from '../../lib/web-ota';
 import { useSettingsStore } from '../../stores/settings';
 import { showSnackbar } from '../../stores/snackbar';
 import { getHostViewCache } from '../../stores/view-cache';
@@ -72,9 +73,11 @@ export function SettingsPage() {
   const [feedbackImage, setFeedbackImage] = useState<AgentFeedbackImage | null>(null);
   const [feedbackIncludeLogs, setFeedbackIncludeLogs] = useState(true);
   const [feedbackSending, setFeedbackSending] = useState(false);
+  const [otaStatus, setOtaStatus] = useState<OtaStatus | null>(null);
   const feedbackImageInputRef = useRef<HTMLInputElement | null>(null);
 
   const updateStatus = useUpdateStore((s) => s.status);
+  const updateCurrentVersion = useUpdateStore((s) => s.currentVersion);
   const updateRelease = useUpdateStore((s) => s.release);
   const updateProgress = useUpdateStore((s) => s.progressPercent);
   const updateDownloadedBytes = useUpdateStore((s) => s.downloadedBytes);
@@ -100,6 +103,17 @@ export function SettingsPage() {
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
+
+  useEffect(() => {
+    if (!isNativeCapacitorRuntime()) return;
+    let alive = true;
+    void getOtaStatus().then((st) => {
+      if (alive && st) setOtaStatus(st);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   useHostEvents((ev) => {
     if (ev.type === 'sync-status') {
@@ -240,9 +254,10 @@ export function SettingsPage() {
     }
     const savedEmail = saveAgentFeedbackEmail(trimmedEmail);
     setFeedbackEmail(savedEmail);
+    const displayVersion = otaStatus?.activeVersion || host.info.appVersion;
     const email = buildAgentFeedbackEmail({
       email: savedEmail,
-      appVersion: host.info.appVersion,
+      appVersion: displayVersion,
       summary: feedbackTitle,
       feedbackText,
       platform: host.info.platform,
@@ -294,6 +309,9 @@ export function SettingsPage() {
     resetFeedbackDraft();
     setFeedbackOpen(false);
   };
+
+  const displayVersion = otaStatus?.activeVersion || host.info.appVersion;
+  const apkUpToDateVersion = updateCurrentVersion || otaStatus?.bundledVersion || host.info.appVersion;
 
   return (
     <div className="m-page" data-testid="settings-screen">
@@ -478,18 +496,23 @@ export function SettingsPage() {
             >
               <span>{t('settings.aboutRow')}</span>
               <span className="m-pill-badge" data-testid="settings-version-badge">
-                v{host.info.appVersion}
+                v{displayVersion}
               </span>
             </span>
             <span className="m-settings-row__subtitle">
-              {t('settings.aboutSummary', { version: host.info.appVersion })}
+              {t('settings.aboutSummary', { version: displayVersion })}
             </span>
+            {otaStatus?.pendingVersion && (
+              <span className="m-settings-row__subtitle" data-testid="ota-pending-note">
+                {t('settings.otaPendingNextLaunch', { version: otaStatus.pendingVersion })}
+              </span>
+            )}
             {!hideInAppUpdater && updateStatus !== 'idle' && (
               <span className="m-settings-row__subtitle" data-testid="settings-update-status">
                 {updateStatus === 'checking'
                   ? t('update.checking')
                   : updateStatus === 'up-to-date'
-                    ? t('update.upToDate', { version: host.info.appVersion })
+                    ? t('update.upToDate', { version: apkUpToDateVersion })
                     : updateStatus === 'available' && updateRelease
                       ? t('update.availableStatus', { version: updateRelease.version })
                       : updateStatus === 'downloading'
@@ -622,7 +645,7 @@ export function SettingsPage() {
       <Dialog
         open={aboutOpen}
         onClose={() => setAboutOpen(false)}
-        title={`${t('app.name')} ${host.info.appVersion}`}
+        title={`${t('app.name')} ${displayVersion}`}
         testId="settings-about-dialog"
         actions={
           <>
@@ -735,7 +758,7 @@ export function SettingsPage() {
             onChange={(e) => setFeedbackText(e.target.value)}
           />
           <span className="m-field__hint" data-testid="settings-feedback-subject-preview">
-            {t('feedback.subjectPreview', { version: host.info.appVersion.replace(/^v/i, '') })}
+            {t('feedback.subjectPreview', { version: displayVersion.replace(/^v/i, '') })}
           </span>
         </div>
 

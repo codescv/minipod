@@ -7,6 +7,7 @@
 import { App } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import type { PodcastIndexKeys, SyncSchedulerHost, Unsubscribe } from '@minipod/core';
+import { getOtaStatus } from '@minipod/ui/web-ota';
 import { createDefaultMiniPodPlugin, type DeepLinkPayload, type MiniPodPlugin } from './plugin-types';
 import { androidOsLabel, iosOsLabel, isIosRuntime } from './platform';
 import {
@@ -17,7 +18,7 @@ import {
 } from './storage/idb';
 
 /** Bumped automatically by `scripts/bump-version.mjs` when packaging APKs. */
-export const version = '0.1.51';
+export const version = '0.1.56';
 
 export interface CapacitorHostDeps {
   readonly plugin: MiniPodPlugin;
@@ -96,10 +97,15 @@ export async function resolveCapacitorHostDeps(
   let appVersion = overrides?.appVersion;
   if (!appVersion) {
     if (isNative) {
-      try {
-        appVersion = (await App.getInfo()).version || version;
-      } catch {
-        appVersion = version;
+      const otaStatus = await getOtaStatus().catch(() => null);
+      if (otaStatus?.activeVersion) {
+        appVersion = otaStatus.activeVersion;
+      } else {
+        try {
+          appVersion = (await App.getInfo()).version || version;
+        } catch {
+          appVersion = version;
+        }
       }
     } else {
       appVersion = version;

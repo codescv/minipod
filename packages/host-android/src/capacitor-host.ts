@@ -87,6 +87,7 @@ import {
   type Unsubscribe,
 } from '@minipod/core';
 import { resolveCapacitorHostDeps, type CapacitorHostDeps } from './default-deps';
+import { getOtaStatus } from './ota';
 import { isDocumentUri } from './platform';
 import { scanSafLocalFolder, type ExistingSafEpisodeHint } from './feeds/local-folder';
 import { createPluginHttpClient } from './net/plugin-http';
@@ -107,7 +108,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.51';
+export const CAPACITOR_HOST_VERSION = '0.1.56';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -2847,7 +2848,14 @@ export async function createCapacitorPlatformHost(
 
     updater: {
       async check(opts) {
-        const currentVersion = opts?.currentVersion ?? deps.appVersion;
+        let defaultVersion = deps.appVersion;
+        if (!opts?.currentVersion && deps.runtime !== 'ios') {
+          const otaStatus = await getOtaStatus().catch(() => null);
+          if (otaStatus?.bundledVersion) {
+            defaultVersion = otaStatus.bundledVersion;
+          }
+        }
+        const currentVersion = opts?.currentVersion ?? defaultVersion;
         const release = await fetchLatestRelease(async (url, init) => {
           const res = await http({
             url,
@@ -2874,13 +2882,14 @@ export async function createCapacitorPlatformHost(
       async apply(opts) {
         const checkRes = await this.check();
         const release = checkRes.release;
+        const installedVersion = checkRes.currentVersion;
         if (!release || (!checkRes.updateAvailable && !opts?.force)) {
           return {
             ok: true,
             method: 'up-to-date',
-            previousVersion: deps.appVersion,
-            targetVersion: deps.appVersion,
-            message: `MiniPod v${deps.appVersion} is already up to date.`,
+            previousVersion: installedVersion,
+            targetVersion: installedVersion,
+            message: `MiniPod v${installedVersion} is already up to date.`,
           };
         }
         // iOS cannot sideload APKs: the iOS host opens the release page instead.
@@ -2892,7 +2901,7 @@ export async function createCapacitorPlatformHost(
           return {
             ok: true,
             method: 'android-apk',
-            previousVersion: deps.appVersion,
+            previousVersion: installedVersion,
             targetVersion: release.version,
             bundlePath: res.filePath,
             ...(res.needsPermission !== undefined ? { needsPermission: res.needsPermission } : {}),
@@ -2907,7 +2916,7 @@ export async function createCapacitorPlatformHost(
         return {
           ok: true,
           method: 'external',
-          previousVersion: deps.appVersion,
+          previousVersion: installedVersion,
           targetVersion: release.version,
           message: `Opened v${release.version} release page.`,
         };

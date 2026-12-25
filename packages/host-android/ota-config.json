@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "appId": "dev.minipod.app",
+  "nativeBridgeVersion": 1,
+  "manifestUrl": "https://github.com/codescv/minipod/releases/download/ota-latest/ota-manifest.json",
+  "allowedBundleHosts": [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com"
+  ],
+  "publicKeySpkiBase64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAERrRouFhUCu8epMh0aD57Db0TV44QLdzqkxj8ne35SczlvSFr2wzcnPQ/BTFRhCDyXiwY98vd+VppzJykyhP+HQ=="
+}

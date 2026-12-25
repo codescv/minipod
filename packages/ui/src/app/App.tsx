@@ -13,6 +13,7 @@ import { useHostEvents } from '../host/useHostEvents';
 import { STARTUP_UPDATE_THROTTLE_MS, useUpdateStore } from '../features/updater/updater';
 import { useDocumentLanguage } from '../i18n';
 import { isIosCapacitorRuntime } from '../lib/platform-runtime';
+import { initWebOta } from '../lib/web-ota';
 import { PlayerProvider } from '../player/usePlayer';
 import { useSettingsStore } from '../stores/settings';
 import { showSnackbar } from '../stores/snackbar';
@@ -32,6 +33,9 @@ function AppRuntime({ autoCheckUpdates }: { readonly autoCheckUpdates?: boolean 
   useEffect(() => {
     void useSettingsStore.getState().load(host).catch(() => undefined);
   }, [host]);
+
+  // Silent next-launch Web OTA: confirm mount to native watchdog and check quietly in background.
+  useEffect(() => initWebOta(), []);
 
   // Automatic, throttled, non-blocking startup update check against GitHub Releases
   useEffect(() => {

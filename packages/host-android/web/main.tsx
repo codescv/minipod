@@ -1,6 +1,7 @@
 import type { MountMiniPodApp } from '@minipod/ui';
 import { installWebDiagLog } from '@minipod/ui/web-diag-log';
 import { createCapacitorPlatformHost } from '../src/capacitor-host';
+import '../src/ota';
 
 interface UiModuleRuntime {
   readonly mountMiniPodApp?: MountMiniPodApp;
