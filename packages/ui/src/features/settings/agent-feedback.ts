@@ -48,7 +48,7 @@ export function saveAgentFeedbackEmail(
 
 export function normalizeFeedbackVersion(appVersion: string): string {
   const cleaned = appVersion.trim().replace(/^v/i, '');
-  return `v${cleaned || '0.1.59'}`;
+  return `v${cleaned || '0.1.60'}`;
 }
 
 export function extractFeedbackSummary(feedbackText: string, maxLength = 72): string {
