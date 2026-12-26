@@ -1106,7 +1106,7 @@ public class MiniPodPlugin extends Plugin {
         }
         ioPool.execute(() -> {
             File target = resolveAllowedLocalFile(path);
-            if (target != null && target.exists()) {
+            if (target != null && target.exists() && !MiniPodFileAccessGuard.isSymbolicLink(target)) {
                 //noinspection ResultOfMethodCallIgnored
                 target.delete();
             }
@@ -1253,7 +1253,11 @@ public class MiniPodPlugin extends Plugin {
                 call.reject("uri is required", "invalid-argument");
                 return;
             }
-            Uri uri = Uri.parse(rawUri);
+            Uri uri = parseAllowedSafUri(rawUri);
+            if (uri == null) {
+                call.reject("Unsupported or disallowed SAF URI", "invalid-argument");
+                return;
+            }
             try {
                 String[] projection = new String[] {
                     DocumentsContract.Document.COLUMN_SIZE,
@@ -1298,7 +1302,11 @@ public class MiniPodPlugin extends Plugin {
                 call.reject("uri is required", "invalid-argument");
                 return;
             }
-            Uri uri = Uri.parse(rawUri);
+            Uri uri = parseAllowedSafUri(rawUri);
+            if (uri == null) {
+                call.reject("Unsupported or disallowed SAF URI", "invalid-argument");
+                return;
+            }
             try (InputStream in = getContext().getContentResolver().openInputStream(uri)) {
                 if (in == null) {
                     call.reject("FileNotFoundException: stream null for " + rawUri, "not-found");
@@ -1331,7 +1339,11 @@ public class MiniPodPlugin extends Plugin {
                 call.reject("Invalid SAF readRange arguments", "invalid-argument");
                 return;
             }
-            Uri uri = Uri.parse(rawUri);
+            Uri uri = parseAllowedSafUri(rawUri);
+            if (uri == null) {
+                call.reject("Unsupported or disallowed SAF URI", "invalid-argument");
+                return;
+            }
             ContentResolver resolver = getContext().getContentResolver();
 
             try {
@@ -1411,8 +1423,12 @@ public class MiniPodPlugin extends Plugin {
                 call.reject("uri is required", "invalid-argument");
                 return;
             }
+            Uri uri = parseAllowedSafUri(rawUri);
+            if (uri == null) {
+                call.reject("Unsupported or disallowed SAF URI", "invalid-argument");
+                return;
+            }
             byte[] bytes = Base64.decode(base64 != null ? base64 : "", Base64.DEFAULT);
-            Uri uri = Uri.parse(rawUri);
 
             try {
                 writeSafBytes(getContext().getContentResolver(), uri, bytes);
@@ -1513,8 +1529,12 @@ public class MiniPodPlugin extends Plugin {
                 call.reject("treeUri is required", "invalid-argument");
                 return;
             }
+            Uri treeUri = parseAllowedSafUri(rawTreeUri);
+            if (treeUri == null) {
+                call.reject("Unsupported or disallowed SAF URI", "invalid-argument");
+                return;
+            }
             try {
-                Uri treeUri = Uri.parse(rawTreeUri);
                 DocumentFile root = DocumentFile.fromTreeUri(getContext(), treeUri);
                 if (root == null || !root.exists()) {
                     call.reject("SAF folder does not exist or permission was revoked", "not-found");
@@ -2686,35 +2706,37 @@ public class MiniPodPlugin extends Plugin {
     }
 
     @Nullable
-    private File resolveSafeChild(File baseDir, String relativePath) {
-        try {
-            File baseCanonical = baseDir.getCanonicalFile();
-            File candidate = new File(baseCanonical, relativePath).getCanonicalFile();
-            String basePrefix = baseCanonical.getPath() + File.separator;
-            if (!candidate.getPath().startsWith(basePrefix)) {
-                return null;
-            }
-            return candidate;
-        } catch (IOException e) {
+    private Uri parseAllowedSafUri(@Nullable String rawUri) {
+        if (rawUri == null || rawUri.trim().isEmpty()) {
             return null;
         }
+        String trimmed = rawUri.trim();
+        String pkg = getContext().getPackageName();
+        if (!MiniPodFileAccessGuard.isAllowedSafUriString(trimmed, pkg)) {
+            return null;
+        }
+        Uri uri = Uri.parse(trimmed);
+        if (uri == null || !ContentResolver.SCHEME_CONTENT.equalsIgnoreCase(uri.getScheme())) {
+            return null;
+        }
+        if (!MiniPodFileAccessGuard.isAllowedSafUri(uri.getScheme(), uri.getAuthority(), pkg)) {
+            return null;
+        }
+        if (uri.getHost() != null
+            && !MiniPodFileAccessGuard.isAllowedSafUri(uri.getScheme(), uri.getHost(), pkg)) {
+            return null;
+        }
+        return uri;
+    }
+
+    @Nullable
+    private File resolveSafeChild(File baseDir, String relativePath) {
+        return MiniPodFileAccessGuard.resolveSafeChild(baseDir, relativePath);
     }
 
     @Nullable
     private File resolveAllowedLocalFile(String pathOrRel) {
-        try {
-            File filesCanonical = getContext().getFilesDir().getCanonicalFile();
-            File candidate = pathOrRel.startsWith("/")
-                ? new File(pathOrRel).getCanonicalFile()
-                : new File(filesCanonical, pathOrRel).getCanonicalFile();
-            String prefix = filesCanonical.getPath() + File.separator;
-            if (!candidate.getPath().startsWith(prefix)) {
-                return null;
-            }
-            return candidate;
-        } catch (IOException e) {
-            return null;
-        }
+        return MiniPodFileAccessGuard.resolveAllowedLocalFile(getContext().getFilesDir(), pathOrRel);
     }
 
     private static Map<String, String> jsonObjectToMap(@Nullable JSONObject obj) {
