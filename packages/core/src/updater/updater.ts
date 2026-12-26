@@ -14,6 +14,28 @@ export const GITHUB_RELEASES_LIST_URL = `https://api.github.com/repos/${GITHUB_R
 export const GITHUB_RELEASES_ATOM_URL = `https://github.com/${GITHUB_REPO}/releases.atom`;
 export const GITHUB_RELEASES_HTML_URL = `https://github.com/${GITHUB_REPO}/releases`;
 
+export const ALLOWED_RELEASE_DOWNLOAD_HOSTS: readonly string[] = [
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'github-releases.githubusercontent.com',
+];
+
+/** Validates that a GitHub release/asset URL uses HTTPS on port 443 with no credentials on an allowlisted host. */
+export function isAllowedGithubReleaseUrl(rawUrl: string): boolean {
+  if (/[\r\n]/.test(rawUrl)) return false;
+  try {
+    const u = new URL(rawUrl.trim());
+    if (u.protocol !== 'https:') return false;
+    if (u.username || u.password) return false;
+    if (u.port && u.port !== '443') return false;
+    return ALLOWED_RELEASE_DOWNLOAD_HOSTS.includes(u.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 export interface ReleaseFetchResponseLike {
   readonly ok: boolean;
   readonly status?: number;
@@ -102,14 +124,18 @@ export function parseGithubReleaseJson(data: unknown): ReleaseInfo | undefined {
   const title = typeof rel.name === 'string' && rel.name.trim() !== '' ? rel.name.trim() : tagName;
   const notes = typeof rel.body === 'string' ? rel.body.trim() : '';
   const publishedAt = typeof rel.published_at === 'string' ? rel.published_at : '';
-  const htmlUrl =
+  const rawHtmlUrl =
     typeof rel.html_url === 'string' && rel.html_url.trim() !== ''
       ? rel.html_url.trim()
       : `${GITHUB_RELEASES_HTML_URL}/tag/${tagName}`;
+  const htmlUrl = isAllowedGithubReleaseUrl(rawHtmlUrl)
+    ? rawHtmlUrl
+    : `${GITHUB_RELEASES_HTML_URL}/tag/${encodeURIComponent(tagName)}`;
 
   let apkUrl: string | undefined;
   let apkName: string | undefined;
   let apkSizeBytes: number | undefined;
+  let sha256SumsUrl: string | undefined;
 
   let tarballUrl: string | undefined;
   let tarballName: string | undefined;
@@ -121,7 +147,8 @@ export function parseGithubReleaseJson(data: unknown): ReleaseInfo | undefined {
       (a) =>
         typeof a?.name === 'string' &&
         a.name.toLowerCase().endsWith('.apk') &&
-        typeof a?.browser_download_url === 'string',
+        typeof a?.browser_download_url === 'string' &&
+        isAllowedGithubReleaseUrl(a.browser_download_url),
     );
     const preferredApk =
       apkAssets.find((a) => /^minipod-.*\.apk$/i.test(String(a.name))) ??
@@ -136,11 +163,23 @@ export function parseGithubReleaseJson(data: unknown): ReleaseInfo | undefined {
           : undefined;
     }
 
+    const sumsAsset = assets.find(
+      (a) =>
+        typeof a?.name === 'string' &&
+        /^sha256sums(\.txt)?$/i.test(a.name.trim()) &&
+        typeof a?.browser_download_url === 'string' &&
+        isAllowedGithubReleaseUrl(a.browser_download_url),
+    );
+    if (sumsAsset && typeof sumsAsset.browser_download_url === 'string') {
+      sha256SumsUrl = sumsAsset.browser_download_url;
+    }
+
     const archiveAssets = assets.filter(
       (a) =>
         typeof a?.name === 'string' &&
         (/\.(tar\.gz|tgz|zip)$/i.test(a.name)) &&
-        typeof a?.browser_download_url === 'string',
+        typeof a?.browser_download_url === 'string' &&
+        isAllowedGithubReleaseUrl(a.browser_download_url),
     );
     const preferredArchive =
       archiveAssets.find((a) => /^minipod-.*\.(tar\.gz|tgz|zip)$/i.test(String(a.name))) ??
@@ -172,6 +211,7 @@ export function parseGithubReleaseJson(data: unknown): ReleaseInfo | undefined {
     ...(apkUrl ? { apkUrl } : {}),
     ...(apkName ? { apkName } : {}),
     ...(apkSizeBytes !== undefined ? { apkSizeBytes } : {}),
+    ...(sha256SumsUrl ? { sha256SumsUrl } : {}),
     ...(tarballUrl ? { tarballUrl } : {}),
     ...(tarballName ? { tarballName } : {}),
     ...(tarballSizeBytes !== undefined ? { tarballSizeBytes } : {}),
@@ -212,7 +252,10 @@ export function parseGithubReleasesAtom(xml: string): ReleaseInfo | undefined {
       .replace(/<[^>]+>/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-    const htmlUrl = linkMatch?.[1] ?? `${GITHUB_RELEASES_HTML_URL}/tag/${rawTag}`;
+    const rawHtmlUrl = linkMatch?.[1] ?? `${GITHUB_RELEASES_HTML_URL}/tag/${rawTag}`;
+    const htmlUrl = isAllowedGithubReleaseUrl(rawHtmlUrl)
+      ? rawHtmlUrl
+      : `${GITHUB_RELEASES_HTML_URL}/tag/${encodeURIComponent(rawTag)}`;
     const normalizedTag = rawTag.startsWith('v') || rawTag.startsWith('V') ? rawTag : `v${version}`;
     const apkName = `minipod-${normalizedTag}.apk`;
     const apkUrl = `${GITHUB_RELEASES_HTML_URL}/download/${rawTag}/${apkName}`;

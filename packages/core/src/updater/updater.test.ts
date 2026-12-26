@@ -194,4 +194,37 @@ describe('@minipod/core updater', () => {
       'https://github.com/codescv/minipod/releases/download/v0.1.3/minipod-v0.1.3.apk',
     );
   });
+
+  it('extracts optional SHA256SUMS.txt URL and filters untrusted asset hosts', () => {
+    const info = parseGithubReleaseJson({
+      tag_name: 'v0.1.59',
+      name: 'MiniPod v0.1.59',
+      html_url: 'https://evil.example.com/phish',
+      assets: [
+        {
+          name: 'minipod-v0.1.59-evil.apk',
+          browser_download_url: 'https://evil.example.com/minipod.apk',
+          size: 4_000_000,
+        },
+        {
+          name: 'minipod-v0.1.59.apk',
+          browser_download_url:
+            'https://github.com/codescv/minipod/releases/download/v0.1.59/minipod-v0.1.59.apk',
+          size: 4_123_456,
+        },
+        {
+          name: 'SHA256SUMS.txt',
+          browser_download_url:
+            'https://github.com/codescv/minipod/releases/download/v0.1.59/SHA256SUMS.txt',
+        },
+      ],
+    });
+    expect(info?.htmlUrl).toBe('https://github.com/codescv/minipod/releases/tag/v0.1.59');
+    expect(info?.apkUrl).toBe(
+      'https://github.com/codescv/minipod/releases/download/v0.1.59/minipod-v0.1.59.apk',
+    );
+    expect(info?.sha256SumsUrl).toBe(
+      'https://github.com/codescv/minipod/releases/download/v0.1.59/SHA256SUMS.txt',
+    );
+  });
 });

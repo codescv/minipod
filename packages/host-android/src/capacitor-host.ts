@@ -2897,6 +2897,9 @@ export async function createCapacitorPlatformHost(
           const res = await deps.plugin.downloadAndInstallApk({
             url: release.apkUrl,
             version: release.version,
+            ...(release.apkSizeBytes !== undefined ? { expectedSize: release.apkSizeBytes } : {}),
+            ...(release.apkName ? { apkName: release.apkName } : {}),
+            ...(release.sha256SumsUrl ? { sha256SumsUrl: release.sha256SumsUrl } : {}),
           });
           return {
             ok: true,
@@ -2905,9 +2908,12 @@ export async function createCapacitorPlatformHost(
             targetVersion: release.version,
             bundlePath: res.filePath,
             ...(res.needsPermission !== undefined ? { needsPermission: res.needsPermission } : {}),
+            ...(res.pendingResume !== undefined ? { pendingResume: res.pendingResume } : {}),
             message: res.needsPermission
               ? 'Allow installing unknown apps in Android Settings to finish updating.'
-              : `Launching Android package installer for v${release.version}.`,
+              : res.pendingResume && !res.installerLaunched
+                ? `Downloaded v${release.version}. Return to MiniPod to launch the installer.`
+                : `Launching Android package installer for v${release.version}.`,
           };
         }
         await deps.plugin.openExternal({

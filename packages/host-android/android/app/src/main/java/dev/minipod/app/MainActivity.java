@@ -76,6 +76,7 @@ public class MainActivity extends BridgeActivity {
     private float safeRightDp = 0f;
     private float safeBottomDp = 0f;
     private float safeLeftDp = 0f;
+    private volatile boolean activityResumed = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean otaReadyConfirmed = new AtomicBoolean(false);
     @Nullable private Runnable otaReadyCallback;
@@ -94,6 +95,10 @@ public class MainActivity extends BridgeActivity {
         },
         this::handleOtaWatchdogTimeout
     );
+
+    public boolean isActivityResumed() {
+        return activityResumed && !isFinishing() && !isDestroyed();
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -136,6 +141,7 @@ public class MainActivity extends BridgeActivity {
         }
 
         MiniPodPlugin.recordLaunchIntent(getIntent());
+        MiniPodPlugin.cleanupStaleUpdateFiles(this);
         requestNotificationPermissionIfNeeded();
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
@@ -273,6 +279,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onResume() {
         super.onResume();
+        activityResumed = true;
         if (getWindow() != null) {
             ViewCompat.requestApplyInsets(getWindow().getDecorView());
         }
@@ -282,6 +289,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onPause() {
+        activityResumed = false;
         this.keepRunning = true;
         super.onPause();
         // Never pause or stop PlaybackService when MainActivity leaves the foreground.

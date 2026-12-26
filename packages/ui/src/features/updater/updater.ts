@@ -72,15 +72,28 @@ export interface ApkDownloadProgressEvent {
 }
 
 export interface NativeUpdaterPluginLike {
-  downloadAndInstallApk?(opts: { readonly url: string; readonly version: string }): Promise<{
+  downloadAndInstallApk?(opts: {
+    readonly url: string;
+    readonly version: string;
+    readonly expectedSize?: number;
+    readonly apkName?: string;
+    readonly sha256SumsUrl?: string;
+  }): Promise<{
     readonly filePath: string;
+    readonly sizeBytes?: number;
+    readonly sha256?: string;
     readonly installerLaunched: boolean;
+    readonly installed?: boolean;
     readonly needsPermission?: boolean;
+    readonly pendingResume?: boolean;
   }>;
   installApkFile?(opts: { readonly filePath: string }): Promise<{
     readonly filePath?: string;
+    readonly sizeBytes?: number;
     readonly installerLaunched: boolean;
+    readonly installed?: boolean;
     readonly needsPermission?: boolean;
+    readonly pendingResume?: boolean;
   }>;
   addListener?(
     eventName: 'apkDownloadProgress',
@@ -301,6 +314,9 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
         error: undefined,
       });
       await clearInstallResumedListener();
+      // Attach BEFORE calling native so a fast return from unknown-apps Settings or a
+      // backgrounded BAL resume can never fire `apkInstallResumed` before JS is listening.
+      await watchInstallResumed(nativePlugin, set);
 
       let listenerHandle: { remove(): Promise<void> } | undefined;
       try {
@@ -314,31 +330,39 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
           });
         }
 
-        // Single tap: the native side streams the APK, verifies it (ZIP magic, packageName,
-        // no versionCode downgrade) and immediately launches the system package installer.
-        // Without "Install unknown apps" it opens ACTION_MANAGE_UNKNOWN_APP_SOURCES and
-        // MainActivity.onResume() auto-resumes the install once permission is granted.
+        // Single tap: the native side streams the APK, verifies integrity + signing cert and
+        // immediately launches the system package installer (or queues pending resume on missing
+        // unknown-sources permission / Android 10+ BAL backgrounding).
         const res = await nativePlugin.downloadAndInstallApk({
           url: release.apkUrl,
           version: release.version,
+          ...(release.apkSizeBytes !== undefined ? { expectedSize: release.apkSizeBytes } : {}),
+          ...(release.apkName ? { apkName: release.apkName } : {}),
+          ...(release.sha256SumsUrl ? { sha256SumsUrl: release.sha256SumsUrl } : {}),
         });
 
         const needsPermission = Boolean(res.needsPermission);
+        const pendingResume = Boolean(res.pendingResume);
+        const installerLaunched = Boolean(res.installerLaunched) && !needsPermission && !pendingResume;
         set({
           status: 'ready-to-install',
           progressPercent: 100,
           downloadedFilePath: res.filePath,
           needsPermission,
-          installerLaunched: Boolean(res.installerLaunched) && !needsPermission,
+          installerLaunched,
         });
 
-        if (needsPermission) {
-          await watchInstallResumed(nativePlugin, set);
-          showSnackbar(tNow('update.permissionSnack'));
-        } else {
+        if (installerLaunched) {
+          await clearInstallResumedListener();
           showSnackbar(tNow('update.installingSnack', { version: release.version }));
+        } else {
+          await watchInstallResumed(nativePlugin, set);
+          if (needsPermission) {
+            showSnackbar(tNow('update.permissionSnack'));
+          }
         }
       } catch (err) {
+        await clearInstallResumedListener();
         const msg = err instanceof Error ? err.message : String(err);
         set({ status: 'error', error: msg });
         showSnackbar(tNow('update.downloadErrorSnack', { error: msg }), { tone: 'error' });
@@ -391,21 +415,31 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
     const { downloadedFilePath, release } = get();
     const nativePlugin = getNativeUpdaterPlugin();
     if (downloadedFilePath && nativePlugin?.installApkFile) {
+      await clearInstallResumedListener();
+      await watchInstallResumed(nativePlugin, set);
       try {
         const res = await nativePlugin.installApkFile({ filePath: downloadedFilePath });
         const needsPermission = Boolean(res.needsPermission);
+        const pendingResume = Boolean(res.pendingResume);
+        const installerLaunched = Boolean(res.installerLaunched) && !needsPermission && !pendingResume;
         set({
           needsPermission,
-          installerLaunched: Boolean(res.installerLaunched) && !needsPermission,
+          installerLaunched,
         });
-        if (needsPermission) {
+        if (installerLaunched) {
+          await clearInstallResumedListener();
+          if (release) {
+            showSnackbar(tNow('update.installingSnack', { version: release.version }));
+          }
+        } else {
           await watchInstallResumed(nativePlugin, set);
-          showSnackbar(tNow('update.permissionSnack'));
-        } else if (release) {
-          showSnackbar(tNow('update.installingSnack', { version: release.version }));
+          if (needsPermission) {
+            showSnackbar(tNow('update.permissionSnack'));
+          }
         }
         return;
       } catch (err) {
+        await clearInstallResumedListener();
         const msg = err instanceof Error ? err.message : String(err);
         set({ status: 'error', error: msg });
         showSnackbar(tNow('update.downloadErrorSnack', { error: msg }), { tone: 'error' });

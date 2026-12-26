@@ -267,12 +267,28 @@ export interface ApkDownloadProgressPayload {
   readonly percent: number;
 }
 
+export interface ApkDownloadAndInstallOptions {
+  readonly url: string;
+  readonly version: string;
+  readonly expectedSize?: number;
+  readonly apkName?: string;
+  readonly sha256SumsUrl?: string;
+}
+
 export interface ApkInstallResult {
   readonly filePath: string;
   readonly sizeBytes?: number;
+  readonly sha256?: string;
   readonly installerLaunched: boolean;
   readonly installed?: boolean;
   readonly needsPermission?: boolean;
+  readonly pendingResume?: boolean;
+}
+
+export interface ApkInstallResumedPayload {
+  readonly filePath: string;
+  readonly installerLaunched: boolean;
+  readonly installed?: boolean;
 }
 
 export interface MiniPodEventMap {
@@ -284,6 +300,7 @@ export interface MiniPodEventMap {
   readonly 'download-state': DownloadStatePayload;
   readonly 'deep-link': DeepLinkPayload;
   readonly apkDownloadProgress: ApkDownloadProgressPayload;
+  readonly apkInstallResumed: ApkInstallResumedPayload;
 }
 
 /**
@@ -349,10 +366,7 @@ export interface MiniPodPlugin {
   setUiLanguage?(opts: { readonly language: AppSettings['uiLanguage'] }): Promise<void>;
   getLaunchIntent(): Promise<DeepLinkPayload | null>;
 
-  downloadAndInstallApk?(opts: {
-    readonly url: string;
-    readonly version: string;
-  }): Promise<ApkInstallResult>;
+  downloadAndInstallApk?(opts: ApkDownloadAndInstallOptions): Promise<ApkInstallResult>;
   installApkFile?(opts: { readonly filePath: string }): Promise<ApkInstallResult>;
 
   addListener<K extends keyof MiniPodEventMap>(
@@ -405,7 +419,7 @@ export interface MiniPodNativeBridge {
   sendFeedbackEmail(opts: NativeFeedbackEmailOptions): Promise<NativeFeedbackEmailResult | void>;
   setUiLanguage(opts: { language: AppSettings['uiLanguage'] }): Promise<void>;
   getLaunchIntent(): Promise<{ hasIntent: boolean; action?: 'view' | 'send'; uri?: string; mimeType?: string; text?: string }>;
-  downloadAndInstallApk(opts: { url: string; version: string }): Promise<ApkInstallResult>;
+  downloadAndInstallApk(opts: ApkDownloadAndInstallOptions): Promise<ApkInstallResult>;
   installApkFile(opts: { filePath: string }): Promise<ApkInstallResult>;
 
   addListener<K extends keyof MiniPodEventMap>(

@@ -125,8 +125,10 @@ describe('In-App Auto-Updater UI (Banner, Android Native APK, PC Self-Update & 9
         MiniPod: {
           downloadAndInstallApk,
           installApkFile,
-          addListener: vi.fn(async (_event: string, cb: (ev: ApkDownloadProgressEvent) => void) => {
-            progressListener = cb;
+          addListener: vi.fn(async (event: string, cb: (ev: ApkDownloadProgressEvent) => void) => {
+            if (event === 'apkDownloadProgress') {
+              progressListener = cb;
+            }
             return { remove: async () => undefined };
           }),
         },
@@ -147,6 +149,8 @@ describe('In-App Auto-Updater UI (Banner, Android Native APK, PC Self-Update & 9
       expect(downloadAndInstallApk).toHaveBeenCalledWith({
         url: 'https://github.com/codescv/minipod/releases/download/v0.1.2/minipod-v0.1.2.apk',
         version: '0.1.2',
+        expectedSize: 4 * 1024 * 1024,
+        apkName: 'minipod-v0.1.2.apk',
       });
     });
 
@@ -280,6 +284,56 @@ describe('In-App Auto-Updater UI (Banner, Android Native APK, PC Self-Update & 9
     });
     expect(screen.getByTestId('update-banner')).toHaveTextContent('Installer opened for v0.1.2');
     expect(useUpdateStore.getState().needsPermission).toBe(false);
+    await waitFor(() => {
+      expect(listeners.has('apkInstallResumed')).toBe(false);
+    });
+  });
+
+  it('keeps apkInstallResumed watcher attached on BAL pendingResume without needsPermission', async () => {
+    mockGithubLatestRelease('v0.1.2');
+    const apkPath = '/data/user/0/dev.minipod.app/cache/updates/minipod-0.1.2.apk';
+    const listeners = new Map<string, (ev: unknown) => void>();
+    const downloadAndInstallApk = vi.fn(async () => ({
+      filePath: apkPath,
+      installerLaunched: false,
+      needsPermission: false,
+      pendingResume: true,
+    }));
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        MiniPod: {
+          downloadAndInstallApk,
+          installApkFile: vi.fn(),
+          addListener: vi.fn(async (event: string, cb: (ev: unknown) => void) => {
+            listeners.set(event, cb);
+            return { remove: async () => void listeners.delete(event) };
+          }),
+        },
+      },
+    };
+
+    renderMiniPod({
+      width: 390,
+      hostOptions: { platform: 'android', appVersion: '0.1.0' },
+      autoCheckUpdates: true,
+    });
+    await screen.findByTestId('update-banner');
+    fireEvent.click(screen.getByTestId('update-banner-action-btn'));
+
+    await waitFor(() => {
+      expect(useUpdateStore.getState().status).toBe('ready-to-install');
+    });
+    expect(useUpdateStore.getState().needsPermission).toBe(false);
+    expect(useUpdateStore.getState().installerLaunched).toBe(false);
+    expect(listeners.has('apkInstallResumed')).toBe(true);
+
+    act(() => {
+      listeners.get('apkInstallResumed')?.({ filePath: apkPath, installerLaunched: true });
+    });
+    await waitFor(() => {
+      expect(useUpdateStore.getState().installerLaunched).toBe(true);
+    });
     await waitFor(() => {
       expect(listeners.has('apkInstallResumed')).toBe(false);
     });
