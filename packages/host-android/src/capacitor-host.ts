@@ -108,7 +108,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.59';
+export const CAPACITOR_HOST_VERSION = '0.1.60';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -2703,6 +2703,14 @@ export async function createCapacitorPlatformHost(
         syncScheduler.rebindProviderWatcher();
         await secretsStore.clearSyncSecrets();
         driveAuth.clearCache();
+        if (typeof plugin.auth.clearGoogleAccount === 'function') {
+          try {
+            await plugin.auth.clearGoogleAccount();
+          } catch {
+            // Ignore UNIMPLEMENTED / missing-method errors (iOS & older Android APKs)
+            // and best-effort native sign-out failures so disconnect() never fails.
+          }
+        }
 
         // Preserve `lastRemoteFingerprint`, `remoteRev`, `floors`, and `lastPullAt`/`lastPushAt` across disconnect
         // so reconnecting the SAME remote does not masquerade as a new lineage or resurrect deleted items (SYNC-P0-05).

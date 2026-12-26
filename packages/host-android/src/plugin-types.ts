@@ -250,6 +250,8 @@ export interface GoogleSignInOptions {
   readonly forceRefresh?: boolean;
   readonly interactive?: boolean;
   readonly safMode?: 'create' | 'open';
+  /** Previously rejected access token when `forceRefresh` is true (stale-token-safe native clear). */
+  readonly previousToken?: string;
 }
 
 export interface GoogleSignInResult {
@@ -357,6 +359,8 @@ export interface MiniPodPlugin {
   readonly auth: {
     isGoogleSignInAvailable(): Promise<{ readonly available: boolean }>;
     googleSignIn(opts: GoogleSignInOptions): Promise<GoogleSignInResult>;
+    /** Clears persisted native Google account state (optional: unimplemented on iOS & older APKs). */
+    clearGoogleAccount?(): Promise<void>;
   };
 
   openExternal(opts: { readonly url: string }): Promise<void>;
@@ -414,6 +418,7 @@ export interface MiniPodNativeBridge {
 
   authStatus(): Promise<{ available: boolean }>;
   authGoogleSignIn(opts: GoogleSignInOptions): Promise<GoogleSignInResult>;
+  authClearGoogleAccount?(): Promise<void>;
 
   openExternal(opts: { url: string }): Promise<void>;
   sendFeedbackEmail(opts: NativeFeedbackEmailOptions): Promise<NativeFeedbackEmailResult | void>;
@@ -515,6 +520,10 @@ export function wrapNativeBridge(bridge: MiniPodNativeBridge): MiniPodPlugin {
     auth: {
       isGoogleSignInAvailable: () => trackBridgeCall('authStatus', () => bridge.authStatus()),
       googleSignIn: (opts) => trackBridgeCall('authGoogleSignIn', () => bridge.authGoogleSignIn(opts)),
+      clearGoogleAccount: () =>
+        typeof bridge.authClearGoogleAccount === 'function'
+          ? trackBridgeCall('authClearGoogleAccount', () => bridge.authClearGoogleAccount!())
+          : Promise.resolve(),
     },
 
     openExternal: (opts) => trackBridgeCall('openExternal', () => bridge.openExternal(opts)),
