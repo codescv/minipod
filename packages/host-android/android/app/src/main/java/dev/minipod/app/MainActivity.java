@@ -63,7 +63,7 @@ import okhttp3.ResponseBody;
  */
 public class MainActivity extends BridgeActivity {
     private static final int REQ_POST_NOTIFICATIONS = 1001;
-    private static final String ARTWORK_USER_AGENT = "Podcasts/0.1.60";
+    private static final String ARTWORK_USER_AGENT = "Podcasts/0.1.61";
     private static final OkHttpClient ARTWORK_HTTP_CLIENT = new OkHttpClient.Builder()
         .followRedirects(true)
         .followSslRedirects(true)
@@ -235,6 +235,10 @@ public class MainActivity extends BridgeActivity {
                 getBridge().setWebViewClient(new BridgeWebViewClient(getBridge()) {
                     @Override
                     public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                        WebResourceResponse blocked = interceptDisallowedLocalRequest(request);
+                        if (blocked != null) {
+                            return blocked;
+                        }
                         WebResourceResponse cached = interceptArtworkRequest(request);
                         if (cached != null) {
                             return cached;
@@ -375,6 +379,44 @@ public class MainActivity extends BridgeActivity {
         } else {
             moveTaskToBack(true);
         }
+    }
+
+    @Nullable
+    private WebResourceResponse interceptDisallowedLocalRequest(WebResourceRequest request) {
+        if (request == null || request.getUrl() == null) return null;
+        Uri url = request.getUrl();
+        String host = url.getHost();
+        String bridgeHost = getBridge() != null ? getBridge().getHost() : "localhost";
+        boolean isLocalHost =
+            host != null
+                && ((bridgeHost != null && host.equalsIgnoreCase(bridgeHost))
+                    || "localhost".equalsIgnoreCase(host)
+                    || "127.0.0.1".equalsIgnoreCase(host));
+        if (!isLocalHost) {
+            return null;
+        }
+        if (!MiniPodFileAccessGuard.isAllowedWebViewLocalPath(
+            url.getEncodedPath(),
+            url.getPath(),
+            getFilesDir(),
+            getPackageName()
+        )) {
+            return buildForbiddenResponse();
+        }
+        return null;
+    }
+
+    private static WebResourceResponse buildForbiddenResponse() {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Cache-Control", "no-store");
+        return new WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            403,
+            "Forbidden",
+            headers,
+            new ByteArrayInputStream("Forbidden".getBytes(StandardCharsets.UTF_8))
+        );
     }
 
     private WebResourceResponse interceptArtworkRequest(WebResourceRequest request) {
