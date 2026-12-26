@@ -78,6 +78,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import okhttp3.Call;
 import okhttp3.Credentials;
 import okhttp3.Headers;
@@ -110,13 +111,20 @@ public class MiniPodPlugin extends Plugin {
     private static final long DOWNLOAD_PROGRESS_THROTTLE_MS = 250L;
     private static final String AUTH_PREFS_NAME = "minipod_auth";
     private static final String AUTH_PREFS_ACCOUNT_EMAIL = "google_account_email";
+    private static final String UPDATER_PREFS = "minipod_updater";
+    private static final String KEY_PENDING_APK_PATH = "pending_apk_path";
+    private static final String KEY_PENDING_APK_SAVED_AT = "pending_apk_saved_at";
+    private static final long PENDING_APK_TTL_MS = 30L * 60L * 1000L;
 
+    private static final ExecutorService STATIC_IO = Executors.newCachedThreadPool();
+    private static final DirectInstallCoordinator DIRECT_INSTALL = new DirectInstallCoordinator();
+    private static final AtomicBoolean APK_DOWNLOAD_IN_FLIGHT = new AtomicBoolean(false);
     @Nullable private static volatile JSObject pendingLaunchIntent;
     @Nullable private static volatile MiniPodPlugin activeInstance;
-    @Nullable private static volatile File pendingInstallApkFile;
     @Nullable private volatile Account pendingConsentAccount;
 
     private final ExecutorService ioPool = Executors.newCachedThreadPool();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     /** Forwards native download events (`download-state` / `download-progress`) to the WebView. */
     private final EpisodeDownloadManager.EventSink downloadSink = this::notifyListeners;
 
@@ -2072,277 +2080,387 @@ public class MiniPodPlugin extends Plugin {
     // -------------------------------------------------------------------------
 
     /**
-     * Streams a GitHub Release APK into `<cacheDir>/updates/minipod-<version>.apk` via `.tmp`
-     * atomic rename, manually following up to 5 cross-host redirects (`github.com` ->
-     * `objects.githubusercontent.com`) while rejecting `https -> http` downgrades, verifying
-     * ZIP magic (`PK\x03\x04`) and `PackageManager.getPackageArchiveInfo` (`dev.minipod.app`
-     * + `versionCode`), emitting `apkDownloadProgress` events, and launching the Android
-     * package installer via `FileProvider` (`dev.minipod.app.fileprovider`).
+     * Streams a GitHub Release APK into {@code <cacheDir>/updates/minipod-<version>.apk} via
+     * atomic unique-{@code .tmp} rename under a single-flight guard, following up to 5 HTTPS
+     * redirects on allowlisted GitHub hosts, emitting thread-safe {@code apkDownloadProgress}
+     * events, verifying ZIP/APK structure + optional {@code SHA256SUMS.txt} + packageName /
+     * versionCode + installed signing certificate match, and launching the system installer on the
+     * main thread (or persisting pending resume across backgrounding / Android 11+ permission
+     * process death).
      */
     @PluginMethod
     public void downloadAndInstallApk(PluginCall call) {
         final String rawUrl = call.getString("url", "");
         final String version = call.getString("version", "latest");
+        final long expectedSize = safeLong(call, "expectedSize", -1L);
+        final String sha256SumsUrl = call.getString("sha256SumsUrl");
+        final String apkName = call.getString("apkName");
         if (rawUrl == null || rawUrl.trim().isEmpty()) {
             call.reject("Missing APK download URL", "invalid-argument");
             return;
         }
+        if (!APK_DOWNLOAD_IN_FLIGHT.compareAndSet(false, true)) {
+            call.reject("An APK update download is already in progress", "in-progress");
+            return;
+        }
 
+        final Context appCtx = getContext().getApplicationContext();
         ioPool.execute(() -> {
-            File tmpFile = null;
             try {
-                File updatesDir = new File(getContext().getCacheDir(), "updates");
-                if (!updatesDir.exists() && !updatesDir.mkdirs() && !updatesDir.exists()) {
-                    throw new IOException("Cannot create updates cache directory");
-                }
-                String safeVer = (version != null ? version : "latest")
-                    .replaceAll("[^a-zA-Z0-9._-]", "_");
-                if (safeVer.isEmpty()) safeVer = "latest";
-
-                File apkFile = new File(updatesDir, "minipod-" + safeVer + ".apk");
-                tmpFile = new File(updatesDir, "minipod-" + safeVer + ".apk.tmp");
-
-                URL parsedCurrent = new URL(rawUrl.trim());
-                String initialScheme = parsedCurrent.getProtocol();
-                if (!"https".equalsIgnoreCase(initialScheme) && !"http".equalsIgnoreCase(initialScheme)) {
-                    throw new IllegalArgumentException("Unsupported APK URL scheme: " + initialScheme);
-                }
-
-                HttpURLConnection conn = null;
-                for (int redirect = 0; ; redirect++) {
-                    conn = (HttpURLConnection) parsedCurrent.openConnection();
-                    conn.setInstanceFollowRedirects(false);
-                    conn.setConnectTimeout(15_000);
-                    conn.setReadTimeout(60_000);
-                    conn.setRequestProperty("User-Agent", "MiniPod-Updater/1.0");
-                    conn.setRequestProperty(
-                        "Accept",
-                        "application/octet-stream, application/vnd.android.package-archive, */*"
-                    );
-                    conn.setRequestProperty("Accept-Encoding", "identity");
-
-                    int status = conn.getResponseCode();
-                    if (status == HttpURLConnection.HTTP_MOVED_PERM
-                        || status == HttpURLConnection.HTTP_MOVED_TEMP
-                        || status == HttpURLConnection.HTTP_SEE_OTHER
-                        || status == 307
-                        || status == 308) {
-                        if (redirect >= 5) {
-                            conn.disconnect();
-                            throw new IOException("Too many redirects (>5) when downloading APK");
-                        }
-                        String loc = conn.getHeaderField("Location");
-                        conn.disconnect();
-                        if (loc == null || loc.trim().isEmpty()) {
-                            throw new IOException("Redirect HTTP " + status + " missing Location header");
-                        }
-                        URL nextUrl = new URL(parsedCurrent, loc.trim());
-                        if ("https".equalsIgnoreCase(parsedCurrent.getProtocol())
-                            && !"https".equalsIgnoreCase(nextUrl.getProtocol())) {
-                            throw new SecurityException(
-                                "Refusing HTTPS -> HTTP downgrade redirect when downloading APK"
-                            );
-                        }
-                        parsedCurrent = nextUrl;
-                        continue;
+                MiniPodDiagLog.shared().record("UPDATE", "downloading APK v=" + version);
+                File updatesDir = new File(appCtx.getCacheDir(), "updates");
+                ApkUpdaterSupport support = new ApkUpdaterSupport();
+                ApkUpdaterSupport.DownloadResult res = support.downloadAndVerifyApk(
+                    updatesDir,
+                    rawUrl.trim(),
+                    version,
+                    expectedSize,
+                    null,
+                    sha256SumsUrl,
+                    apkName,
+                    tmpFile -> ApkSignatureValidator.validate(appCtx, tmpFile),
+                    (downloadedBytes, totalBytes, percent) -> {
+                        JSObject progress = new JSObject();
+                        progress.put("downloadedBytes", downloadedBytes);
+                        progress.put("totalBytes", totalBytes);
+                        progress.put("percent", percent);
+                        notifyListenersSafe("apkDownloadProgress", progress);
                     }
+                );
 
-                    if (status < 200 || status >= 300) {
-                        conn.disconnect();
-                        throw new IOException("HTTP " + status + " when downloading APK");
+                mainHandler.post(() -> {
+                    try {
+                        InstallLaunchOutcome outcome =
+                            launchApkInstallerOnMainThread(appCtx, getActivity(), res.apkFile);
+                        MiniPodDiagLog.shared().record(
+                            "UPDATE",
+                            "verified APK bytes=" + res.sizeBytes
+                                + " launched=" + outcome.installerLaunched
+                                + " needsPermission=" + outcome.needsPermission
+                                + " pendingResume=" + outcome.pendingResume
+                        );
+                        JSObject ret = new JSObject();
+                        ret.put("filePath", res.apkFile.getAbsolutePath());
+                        ret.put("sizeBytes", res.sizeBytes);
+                        ret.put("sha256", res.sha256Hex);
+                        ret.put("installerLaunched", outcome.installerLaunched);
+                        ret.put("installed", outcome.installerLaunched);
+                        ret.put("needsPermission", outcome.needsPermission);
+                        ret.put("pendingResume", outcome.pendingResume);
+                        call.resolve(ret);
+                    } catch (Exception e) {
+                        MiniPodDiagLog.shared().record("UPDATE", "installer launch failed: " + e.getMessage());
+                        call.reject("Failed to launch APK installer: " + e.getMessage(), "update-failed", e);
                     }
-                    break;
-                }
-
-                long totalBytes = conn.getContentLengthLong();
-                long downloadedBytes = 0L;
-                long lastNotifyMs = 0L;
-
-                try (InputStream in = conn.getInputStream();
-                     FileOutputStream out = new FileOutputStream(tmpFile)) {
-                    byte[] buf = new byte[32_768];
-                    int n;
-                    while ((n = in.read(buf)) >= 0) {
-                        out.write(buf, 0, n);
-                        downloadedBytes += n;
-                        long now = System.currentTimeMillis();
-                        if (now - lastNotifyMs >= DOWNLOAD_PROGRESS_THROTTLE_MS
-                            || (totalBytes > 0 && downloadedBytes >= totalBytes)) {
-                            lastNotifyMs = now;
-                            JSObject progress = new JSObject();
-                            progress.put("downloadedBytes", downloadedBytes);
-                            progress.put("totalBytes", totalBytes);
-                            progress.put(
-                                "percent",
-                                totalBytes > 0
-                                    ? Math.min(100, (int) ((downloadedBytes * 100L) / totalBytes))
-                                    : -1
-                            );
-                            notifyListeners("apkDownloadProgress", progress);
-                        }
-                    }
-                    out.flush();
-                    out.getFD().sync();
-                } finally {
-                    conn.disconnect();
-                }
-
-                verifyApkArchive(getContext(), tmpFile);
-
-                if (apkFile.exists() && !apkFile.delete()) {
-                    throw new IOException("Cannot replace existing cached APK");
-                }
-                if (!tmpFile.renameTo(apkFile)) {
-                    throw new IOException("Failed to finalize downloaded APK via atomic rename");
-                }
-
-                boolean launched = launchApkInstaller(getContext(), apkFile);
-                JSObject ret = new JSObject();
-                ret.put("filePath", apkFile.getAbsolutePath());
-                ret.put("sizeBytes", apkFile.length());
-                ret.put("installerLaunched", launched);
-                ret.put("installed", launched);
-                ret.put("needsPermission", !launched);
-                call.resolve(ret);
+                });
             } catch (Exception e) {
-                if (tmpFile != null && tmpFile.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    tmpFile.delete();
-                }
+                MiniPodDiagLog.shared().record("UPDATE", "downloadAndInstallApk failed: " + e.getMessage());
                 call.reject("APK download failed: " + e.getMessage(), "update-failed", e);
+            } finally {
+                APK_DOWNLOAD_IN_FLIGHT.set(false);
             }
         });
     }
 
     /**
-     * Launches the Android package installer for an already-downloaded cached APK
-     * (e.g. after granting "Install unknown apps").
+     * Re-triggers the Android package installer for an already-downloaded cached APK inside
+     * {@code <cacheDir>/updates/}, re-verifying canonical path confinement and signing certs.
      */
     @PluginMethod
     public void installApkFile(PluginCall call) {
-        String filePath = call.getString("filePath", "");
+        final String filePath = call.getString("filePath", "");
         if (filePath == null || filePath.trim().isEmpty()) {
             call.reject("Missing filePath", "invalid-argument");
             return;
         }
-        try {
-            File updatesCanonical = new File(getContext().getCacheDir(), "updates").getCanonicalFile();
-            File apkFile = new File(filePath).getCanonicalFile();
-            String allowedPrefix = updatesCanonical.getPath() + File.separator;
-            if (!apkFile.getPath().startsWith(allowedPrefix) || !apkFile.exists()) {
-                call.reject("APK file not found in updates cache", "not-found");
-                return;
+        final Context appCtx = getContext().getApplicationContext();
+        ioPool.execute(() -> {
+            try {
+                File updatesDir = new File(appCtx.getCacheDir(), "updates");
+                File apkFile = ApkUpdaterSupport.resolveSafeCachedApk(updatesDir, filePath);
+                if (apkFile == null) {
+                    call.reject("APK file not found in updates cache", "not-found");
+                    return;
+                }
+                ApkSignatureValidator.validate(appCtx, apkFile);
+                mainHandler.post(() -> {
+                    try {
+                        InstallLaunchOutcome outcome =
+                            launchApkInstallerOnMainThread(appCtx, getActivity(), apkFile);
+                        JSObject ret = new JSObject();
+                        ret.put("filePath", apkFile.getAbsolutePath());
+                        ret.put("sizeBytes", apkFile.length());
+                        ret.put("installerLaunched", outcome.installerLaunched);
+                        ret.put("installed", outcome.installerLaunched);
+                        ret.put("needsPermission", outcome.needsPermission);
+                        ret.put("pendingResume", outcome.pendingResume);
+                        call.resolve(ret);
+                    } catch (Exception e) {
+                        MiniPodDiagLog.shared().record("UPDATE", "installApkFile launch failed: " + e.getMessage());
+                        call.reject("Failed to launch APK installer: " + e.getMessage(), "update-failed", e);
+                    }
+                });
+            } catch (Exception e) {
+                MiniPodDiagLog.shared().record("UPDATE", "installApkFile failed: " + e.getMessage());
+                call.reject("Failed to launch APK installer: " + e.getMessage(), "update-failed", e);
             }
-            verifyApkArchive(getContext(), apkFile);
-            boolean launched = launchApkInstaller(getContext(), apkFile);
-            JSObject ret = new JSObject();
-            ret.put("filePath", apkFile.getAbsolutePath());
-            ret.put("installerLaunched", launched);
-            ret.put("installed", launched);
-            ret.put("needsPermission", !launched);
-            call.resolve(ret);
-        } catch (Exception e) {
-            call.reject("Failed to launch APK installer: " + e.getMessage(), "update-failed", e);
-        }
+        });
     }
 
     /**
-     * Called from `MainActivity.onResume()` so returning from the "Install unknown apps"
-     * settings screen automatically resumes a pending APK install.
+     * Called from {@code MainActivity.onResume()} so returning from the "Install unknown apps"
+     * settings screen (even after Android 11+ permission-change process restart) or returning to
+     * foreground after a backgrounded download automatically launches the system installer without
+     * blocking the UI thread.
      */
-    public static void resumePendingApkInstall(Context context) {
-        File pending = pendingInstallApkFile;
-        if (pending == null || !pending.exists()) {
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-            && !context.getPackageManager().canRequestPackageInstalls()) {
-            return;
-        }
-        pendingInstallApkFile = null;
-        try {
-            startPackageInstallViewIntent(context, pending);
-            // v0.1.26: tell the UI the installer was auto-launched so the banner / Settings row
-            // switch from "Grant & install" to the re-trigger "Install APK" state.
-            MiniPodPlugin plugin = activeInstance;
-            if (plugin != null) {
-                JSObject ev = new JSObject();
-                ev.put("filePath", pending.getAbsolutePath());
-                ev.put("installerLaunched", true);
-                plugin.notifyListeners("apkInstallResumed", ev);
+    public static void resumePendingApkInstall(Activity activity) {
+        final Context appCtx = activity.getApplicationContext();
+        if (!DIRECT_INSTALL.hasPending()) {
+            String persisted = readFreshPersistedPendingApk(appCtx);
+            if (persisted != null) {
+                DIRECT_INSTALL.restorePendingIfEmpty(persisted);
             }
-        } catch (Exception ignored) {
-            // User can still tap "Install APK" manually in the UI banner / Settings
+        }
+        if (!DIRECT_INSTALL.hasPending()) {
+            return;
+        }
+        boolean canInstall = canRequestPackageInstallsCompat(appCtx);
+        final String consumedPath = DIRECT_INSTALL.consumePendingIfReady(
+            canInstall,
+            path -> new File(path).isFile()
+        );
+        if (consumedPath == null) {
+            if (canInstall) {
+                clearPersistedPendingApk(appCtx);
+            }
+            return;
+        }
+        clearPersistedPendingApk(appCtx);
+
+        STATIC_IO.execute(() -> {
+            try {
+                File updatesDir = new File(appCtx.getCacheDir(), "updates");
+                File safeFile = ApkUpdaterSupport.resolveSafeCachedApk(updatesDir, consumedPath);
+                if (safeFile == null) {
+                    emitApkInstallResumed(consumedPath, false);
+                    return;
+                }
+                ApkSignatureValidator.validate(appCtx, safeFile);
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()
+                        || (activity instanceof MainActivity && !((MainActivity) activity).isActivityResumed())) {
+                        // Activity backgrounded again before validation finished: re-queue cleanly
+                        DIRECT_INSTALL.queuePending(safeFile.getAbsolutePath());
+                        persistPendingApk(appCtx, safeFile.getAbsolutePath());
+                        return;
+                    }
+                    try {
+                        startPackageInstallViewIntent(activity, safeFile);
+                        MiniPodDiagLog.shared().record("UPDATE", "auto-resumed APK installer on foreground");
+                        emitApkInstallResumed(safeFile.getAbsolutePath(), true);
+                    } catch (Exception e) {
+                        MiniPodDiagLog.shared().record(
+                            "UPDATE",
+                            "resumePendingApkInstall start failed: " + e.getMessage()
+                        );
+                        emitApkInstallResumed(safeFile.getAbsolutePath(), false);
+                    }
+                });
+            } catch (Exception e) {
+                MiniPodDiagLog.shared().record(
+                    "UPDATE",
+                    "resumePendingApkInstall verify failed: " + e.getMessage()
+                );
+                emitApkInstallResumed(consumedPath, false);
+            }
+        });
+    }
+
+    /**
+     * Background startup cleanup of orphaned {@code .apk.tmp} files and already-installed cached
+     * APKs ({@code versionCode <= installedVersionCode}) while preserving any active pending APK.
+     */
+    public static void cleanupStaleUpdateFiles(Context context) {
+        final Context appCtx = context.getApplicationContext();
+        STATIC_IO.execute(() -> {
+            if (APK_DOWNLOAD_IN_FLIGHT.get()) {
+                return;
+            }
+            File updatesDir = new File(appCtx.getCacheDir(), "updates");
+            if (!updatesDir.isDirectory()) {
+                return;
+            }
+            String pendingInMem = DIRECT_INSTALL.getPendingApkPath();
+            String pendingOnDisk = readFreshPersistedPendingApk(appCtx);
+            long installedVersionCode = -1L;
+            try {
+                PackageInfo pi = appCtx.getPackageManager().getPackageInfo(appCtx.getPackageName(), 0);
+                installedVersionCode = PackageInfoCompat.getLongVersionCode(pi);
+            } catch (Exception ignored) {}
+
+            synchronized (ApkUpdaterSupport.UPDATES_DIR_LOCK) {
+                if (APK_DOWNLOAD_IN_FLIGHT.get()) {
+                    return;
+                }
+                File[] files = updatesDir.listFiles();
+                if (files == null) return;
+                for (File f : files) {
+                    if (f == null || !f.isFile()) continue;
+                    String path = f.getAbsolutePath();
+                    if (path.equals(pendingInMem) || path.equals(pendingOnDisk)) {
+                        continue;
+                    }
+                    String name = f.getName().toLowerCase(Locale.ROOT);
+                    if (name.endsWith(".apk.tmp")) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                        continue;
+                    }
+                    if (name.endsWith(".apk") && installedVersionCode > 0) {
+                        try {
+                            PackageInfo arch = appCtx.getPackageManager().getPackageArchiveInfo(path, 0);
+                            if (arch == null
+                                || PackageInfoCompat.getLongVersionCode(arch) <= installedVersionCode) {
+                                //noinspection ResultOfMethodCallIgnored
+                                f.delete();
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+        });
+    }
+
+    private static final class InstallLaunchOutcome {
+        final boolean installerLaunched;
+        final boolean needsPermission;
+        final boolean pendingResume;
+
+        InstallLaunchOutcome(boolean installerLaunched, boolean needsPermission, boolean pendingResume) {
+            this.installerLaunched = installerLaunched;
+            this.needsPermission = needsPermission;
+            this.pendingResume = pendingResume;
         }
     }
 
-    @SuppressWarnings("deprecation")
-    private static void verifyApkArchive(Context context, File file) throws Exception {
-        if (file.length() < 1024L) {
-            throw new IOException("Downloaded file is too small (" + file.length() + " bytes)");
-        }
-        try (FileInputStream checkIn = new FileInputStream(file)) {
-            byte[] magic = new byte[4];
-            if (checkIn.read(magic) != 4
-                || magic[0] != 0x50
-                || magic[1] != 0x4B
-                || magic[2] != 0x03
-                || magic[3] != 0x04) {
-                throw new SecurityException("Downloaded file does not have ZIP/APK magic (PK\\x03\\x04)");
-            }
+    private static InstallLaunchOutcome launchApkInstallerOnMainThread(
+        Context appCtx,
+        @Nullable Activity activity,
+        File apkFile
+    ) {
+        boolean foregrounded = activity != null
+            && !activity.isFinishing()
+            && !activity.isDestroyed()
+            && (!(activity instanceof MainActivity) || ((MainActivity) activity).isActivityResumed());
+
+        boolean canInstall = canRequestPackageInstallsCompat(appCtx);
+        if (!foregrounded) {
+            // Avoid silent Android 10+ Background Activity Launch (BAL) drops: queue for onResume.
+            DIRECT_INSTALL.queuePending(apkFile.getAbsolutePath());
+            persistPendingApk(appCtx, apkFile.getAbsolutePath());
+            return new InstallLaunchOutcome(false, !canInstall, true);
         }
 
-        PackageManager pm = context.getPackageManager();
-        PackageInfo archiveInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-            ? pm.getPackageArchiveInfo(file.getAbsolutePath(), PackageManager.PackageInfoFlags.of(0))
-            : pm.getPackageArchiveInfo(file.getAbsolutePath(), 0);
-        if (archiveInfo == null || !"dev.minipod.app".equals(archiveInfo.packageName)) {
-            String foundPkg = archiveInfo != null ? archiveInfo.packageName : "null";
-            throw new SecurityException(
-                "APK packageName mismatch (expected dev.minipod.app, got " + foundPkg + ")"
-            );
-        }
-
-        PackageInfo installedInfo = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-            ? pm.getPackageInfo(context.getPackageName(), PackageManager.PackageInfoFlags.of(0))
-            : pm.getPackageInfo(context.getPackageName(), 0);
-        long archiveVersionCode = PackageInfoCompat.getLongVersionCode(archiveInfo);
-        long installedVersionCode = PackageInfoCompat.getLongVersionCode(installedInfo);
-        if (archiveVersionCode < installedVersionCode) {
-            throw new SecurityException(
-                "Refusing APK versionCode downgrade (" + archiveVersionCode + " < " + installedVersionCode + ")"
-            );
-        }
-    }
-
-    private static boolean launchApkInstaller(Context context, File apkFile) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            if (!context.getPackageManager().canRequestPackageInstalls()) {
-                pendingInstallApkFile = apkFile;
+        DirectInstallCoordinator.Action action =
+            DIRECT_INSTALL.onApkReady(apkFile.getAbsolutePath(), canInstall);
+        if (action == DirectInstallCoordinator.Action.REQUEST_PERMISSION) {
+            persistPendingApk(appCtx, apkFile.getAbsolutePath());
+            try {
                 Intent permIntent = new Intent(
                     Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + context.getPackageName())
+                    Uri.parse("package:" + appCtx.getPackageName())
                 );
-                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                context.startActivity(permIntent);
-                return false;
+                try {
+                    activity.startActivity(permIntent);
+                } catch (ActivityNotFoundException fallbackErr) {
+                    Intent fallback = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                    activity.startActivity(fallback);
+                }
+            } catch (RuntimeException e) {
+                DIRECT_INSTALL.clearPending();
+                clearPersistedPendingApk(appCtx);
+                throw e;
             }
+            return new InstallLaunchOutcome(false, true, false);
         }
-        pendingInstallApkFile = null;
-        startPackageInstallViewIntent(context, apkFile);
-        return true;
+        clearPersistedPendingApk(appCtx);
+        startPackageInstallViewIntent(activity, apkFile);
+        return new InstallLaunchOutcome(true, false, false);
     }
 
-    private static void startPackageInstallViewIntent(Context context, File apkFile) {
+    private static boolean canRequestPackageInstallsCompat(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return true;
+        }
+        return context.getPackageManager().canRequestPackageInstalls();
+    }
+
+    private static void startPackageInstallViewIntent(Context launchContext, File apkFile) {
         Uri apkUri = FileProvider.getUriForFile(
-            context,
-            "dev.minipod.app.fileprovider",
+            launchContext,
+            launchContext.getPackageName() + ".fileprovider",
             apkFile
         );
         Intent installIntent = new Intent(Intent.ACTION_VIEW);
         installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-        installIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        context.startActivity(installIntent);
+        int flags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        if (!(launchContext instanceof Activity)) {
+            flags |= Intent.FLAG_ACTIVITY_NEW_TASK;
+        }
+        installIntent.addFlags(flags);
+        launchContext.startActivity(installIntent);
+    }
+
+    private void notifyListenersSafe(String eventName, JSObject payload) {
+        if (getBridge() != null) {
+            getBridge().execute(() -> {
+                try {
+                    notifyListeners(eventName, payload);
+                } catch (Throwable ignored) {}
+            });
+        }
+    }
+
+    private static void emitApkInstallResumed(String filePath, boolean installerLaunched) {
+        MiniPodPlugin plugin = activeInstance;
+        if (plugin == null) return;
+        JSObject ev = new JSObject();
+        ev.put("filePath", filePath);
+        ev.put("installerLaunched", installerLaunched);
+        ev.put("installed", installerLaunched);
+        plugin.notifyListenersSafe("apkInstallResumed", ev);
+    }
+
+    private static void persistPendingApk(Context appCtx, String apkPath) {
+        appCtx.getSharedPreferences(UPDATER_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_PENDING_APK_PATH, apkPath)
+            .putLong(KEY_PENDING_APK_SAVED_AT, System.currentTimeMillis())
+            .apply();
+    }
+
+    @Nullable
+    private static String readFreshPersistedPendingApk(Context appCtx) {
+        SharedPreferences prefs = appCtx.getSharedPreferences(UPDATER_PREFS, Context.MODE_PRIVATE);
+        String path = prefs.getString(KEY_PENDING_APK_PATH, null);
+        long savedAt = prefs.getLong(KEY_PENDING_APK_SAVED_AT, 0L);
+        if (path == null || path.trim().isEmpty()) {
+            return null;
+        }
+        long age = System.currentTimeMillis() - savedAt;
+        if (age < 0L || age > PENDING_APK_TTL_MS) {
+            clearPersistedPendingApk(appCtx);
+            return null;
+        }
+        return path;
+    }
+
+    private static void clearPersistedPendingApk(Context appCtx) {
+        appCtx.getSharedPreferences(UPDATER_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_PENDING_APK_PATH)
+            .remove(KEY_PENDING_APK_SAVED_AT)
+            .apply();
     }
 
     // -------------------------------------------------------------------------

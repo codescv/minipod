@@ -1061,6 +1061,7 @@ export interface ReleaseInfo {
   readonly apkUrl?: string;
   readonly apkName?: string;
   readonly apkSizeBytes?: number;
+  readonly sha256SumsUrl?: string;
   readonly tarballUrl?: string;
   readonly tarballName?: string;
   readonly tarballSizeBytes?: number;
@@ -1081,6 +1082,7 @@ export interface HostUpdateApplyResult {
   readonly restartRequired?: boolean;
   readonly bundlePath?: string;
   readonly needsPermission?: boolean;
+  readonly pendingResume?: boolean;
   readonly message: string;
 }
 

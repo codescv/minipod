@@ -537,6 +537,8 @@ describe('CapacitorPlatformHost', () => {
     expect(downloadSpy).toHaveBeenCalledWith({
       url: 'https://github.com/codescv/minipod/releases/download/v0.1.2/minipod-v0.1.2.apk',
       version: '0.1.2',
+      expectedSize: 4_123_456,
+      apkName: 'minipod-v0.1.2.apk',
     });
 
     await host.dispose();

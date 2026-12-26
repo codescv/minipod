@@ -108,7 +108,7 @@ import { idbRecordToProgress, IdbSyncStore } from './storage/IdbSyncStore';
 import { AndroidDriveAuthManager } from './sync/drive-auth';
 import { createSafFileProvider } from './sync/SafFileProvider';
 
-export const CAPACITOR_HOST_VERSION = '0.1.58';
+export const CAPACITOR_HOST_VERSION = '0.1.59';
 
 const PREVIEW_TTL_MS = 15 * 60_000;
 const MAX_CACHED_PREVIEWS = 64;
@@ -2897,6 +2897,9 @@ export async function createCapacitorPlatformHost(
           const res = await deps.plugin.downloadAndInstallApk({
             url: release.apkUrl,
             version: release.version,
+            ...(release.apkSizeBytes !== undefined ? { expectedSize: release.apkSizeBytes } : {}),
+            ...(release.apkName ? { apkName: release.apkName } : {}),
+            ...(release.sha256SumsUrl ? { sha256SumsUrl: release.sha256SumsUrl } : {}),
           });
           return {
             ok: true,
@@ -2905,9 +2908,12 @@ export async function createCapacitorPlatformHost(
             targetVersion: release.version,
             bundlePath: res.filePath,
             ...(res.needsPermission !== undefined ? { needsPermission: res.needsPermission } : {}),
+            ...(res.pendingResume !== undefined ? { pendingResume: res.pendingResume } : {}),
             message: res.needsPermission
               ? 'Allow installing unknown apps in Android Settings to finish updating.'
-              : `Launching Android package installer for v${release.version}.`,
+              : res.pendingResume && !res.installerLaunched
+                ? `Downloaded v${release.version}. Return to MiniPod to launch the installer.`
+                : `Launching Android package installer for v${release.version}.`,
           };
         }
         await deps.plugin.openExternal({
