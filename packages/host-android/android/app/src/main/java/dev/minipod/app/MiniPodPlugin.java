@@ -47,6 +47,7 @@ import com.google.android.gms.auth.api.signin.GoogleSignInOptions;
 import com.google.android.gms.common.ConnectionResult;
 import com.google.android.gms.common.GoogleApiAvailability;
 import com.google.android.gms.common.api.ApiException;
+import com.google.android.gms.common.api.CommonStatusCodes;
 import com.google.android.gms.common.api.Scope;
 import com.google.android.gms.tasks.Tasks;
 import java.io.ByteArrayOutputStream;
@@ -102,7 +103,7 @@ import org.json.JSONObject;
  *     3-slot FIFO queue + auto-retry + `EpisodeDownloadService`, see {@link EpisodeDownloadManager}).
  *   - `safPick` / `safStat` / `safRead` / `safReadRange` / `safWrite` (`rw` + `truncate` + `fsync`) / `safListTree`.
  *   - `media*`: Media3 `PlaybackService` control, marathon queue, sleep timer, and native journal reconciliation.
- *   - `authStatus` / `authGoogleSignIn`: Google Drive OAuth2 token acquisition.
+ *   - `authStatus` / `authGoogleSignIn` / `authClearGoogleAccount`: Google Drive OAuth2 token acquisition.
  */
 @CapacitorPlugin(name = "MiniPod")
 public class MiniPodPlugin extends Plugin {
@@ -121,8 +122,8 @@ public class MiniPodPlugin extends Plugin {
     private static final AtomicBoolean APK_DOWNLOAD_IN_FLIGHT = new AtomicBoolean(false);
     @Nullable private static volatile JSObject pendingLaunchIntent;
     @Nullable private static volatile MiniPodPlugin activeInstance;
-    @Nullable private volatile Account pendingConsentAccount;
 
+    private final DriveAuthCoordinator driveAuthCoordinator = new DriveAuthCoordinator();
     private final ExecutorService ioPool = Executors.newCachedThreadPool();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     /** Forwards native download events (`download-state` / `download-progress`) to the WebView. */
@@ -1750,6 +1751,41 @@ public class MiniPodPlugin extends Plugin {
         }
     }
 
+    private void clearSavedGoogleAccountEmail() {
+        try {
+            getContext()
+                .getSharedPreferences(AUTH_PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .clear()
+                .apply();
+        } catch (Exception ignored) {
+            // ignore
+        }
+    }
+
+    private GoogleSignInClient buildGoogleSignInClient(List<String> scopes) {
+        GoogleSignInOptions.Builder gsoBuilder =
+            new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                .requestEmail();
+        for (String s : scopes) {
+            gsoBuilder.requestScopes(new Scope(s));
+        }
+        return GoogleSignIn.getClient(getContext(), gsoBuilder.build());
+    }
+
+    private static void rejectAuthError(PluginCall call, @Nullable DriveAuthCoordinator.AuthError err) {
+        if (err == null) {
+            call.reject("Google Drive authorization failed", "sync-auth");
+            return;
+        }
+        Exception causeEx = err.cause instanceof Exception ? (Exception) err.cause : null;
+        if (causeEx != null) {
+            call.reject(err.message, err.code, causeEx);
+        } else {
+            call.reject(err.message, err.code);
+        }
+    }
+
     private static List<String> extractOAuthScopes(PluginCall call) {
         JSArray scopesArr = call.getArray("scopes");
         List<String> scopes = new ArrayList<>();
@@ -1802,6 +1838,33 @@ public class MiniPodPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void authClearGoogleAccount(PluginCall call) {
+        clearSavedGoogleAccountEmail();
+        driveAuthCoordinator.clearAll();
+
+        int gmsStatus = GoogleApiAvailability.getInstance()
+            .isGooglePlayServicesAvailable(getContext());
+        if (gmsStatus != ConnectionResult.SUCCESS) {
+            call.resolve();
+            return;
+        }
+
+        ioPool.execute(() -> {
+            try {
+                GoogleSignInOptions gso =
+                    new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
+                        .requestEmail()
+                        .build();
+                GoogleSignInClient signInClient = GoogleSignIn.getClient(getContext(), gso);
+                Tasks.await(signInClient.signOut(), 5, TimeUnit.SECONDS);
+            } catch (Exception ignored) {
+                // Best-effort signOut; saved account preferences and coordinator state are already cleared.
+            }
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
     public void authGoogleSignIn(PluginCall call) {
         int gmsStatus = GoogleApiAvailability.getInstance()
             .isGooglePlayServicesAvailable(getContext());
@@ -1813,51 +1876,69 @@ public class MiniPodPlugin extends Plugin {
         }
 
         List<String> scopes = extractOAuthScopes(call);
+        Boolean interactiveObj = call.getBoolean("interactive");
+        DriveAuthCoordinator.InteractiveMode mode =
+            DriveAuthCoordinator.InteractiveMode.fromNullable(interactiveObj);
         String rawHint = call.getString("accountHint");
-        boolean interactive = Boolean.TRUE.equals(call.getBoolean("interactive", false));
-        String effectiveHint = (rawHint != null && !rawHint.trim().isEmpty())
-            ? rawHint.trim()
-            : (!interactive ? getSavedGoogleAccountEmail() : null);
+        String savedEmail = getSavedGoogleAccountEmail();
+        DriveAuthCoordinator.AccountResolutionPlan plan =
+            DriveAuthCoordinator.planAccountResolution(mode, rawHint, savedEmail);
 
-        if (effectiveHint != null && !effectiveHint.isEmpty()) {
-            Account hintedAccount = new Account(effectiveHint, "com.google");
-            pendingConsentAccount = hintedAccount;
-            ioPool.execute(() -> resolveAccessTokenForAccount(call, hintedAccount, scopes));
+        if (plan.action == DriveAuthCoordinator.AccountResolutionAction.USE_ACCOUNT
+            && plan.accountEmail != null) {
+            Account hintedAccount = new Account(plan.accountEmail, "com.google");
+            ioPool.execute(() -> resolveAccessTokenForAccount(call, hintedAccount, scopes, mode));
             return;
         }
 
-        GoogleSignInOptions.Builder gsoBuilder =
-            new GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
-                .requestEmail();
-        for (String s : scopes) {
-            gsoBuilder.requestScopes(new Scope(s));
+        GoogleSignInClient signInClient = buildGoogleSignInClient(scopes);
+        if (plan.action == DriveAuthCoordinator.AccountResolutionAction.LAUNCH_ACCOUNT_CHOOSER) {
+            Activity activity = getActivity();
+            if (activity == null) {
+                call.reject("Sign-in required in foreground", "sync-auth");
+                return;
+            }
+            activity.runOnUiThread(() -> launchGoogleAccountChooser(call, signInClient));
+            return;
         }
 
-        GoogleSignInClient signInClient = GoogleSignIn.getClient(getContext(), gsoBuilder.build());
         ioPool.execute(() -> {
             try {
                 GoogleSignInAccount account = Tasks.await(signInClient.silentSignIn());
                 if (account != null && account.getAccount() != null) {
-                    saveGoogleAccountEmail(account.getAccount().name);
-                    pendingConsentAccount = account.getAccount();
-                    resolveAccessTokenForAccount(call, account.getAccount(), scopes);
+                    resolveAccessTokenForAccount(call, account.getAccount(), scopes, mode);
                     return;
                 }
-                resolveAccessTokenForAccount(call, account, scopes);
+                resolveAccessTokenForAccount(call, account, scopes, mode);
             } catch (Exception silentErr) {
-                String savedEmail = getSavedGoogleAccountEmail();
-                if (!interactive && savedEmail != null && !savedEmail.isEmpty()) {
-                    Account savedAccount = new Account(savedEmail, "com.google");
-                    pendingConsentAccount = savedAccount;
-                    resolveAccessTokenForAccount(call, savedAccount, scopes);
-                    return;
+                Throwable cause = DriveAuthCoordinator.unwrapCause(silentErr);
+                if (cause instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
                 }
+                Integer apiStatusCode = (cause instanceof ApiException)
+                    ? ((ApiException) cause).getStatusCode()
+                    : null;
                 Activity activity = getActivity();
-                if (activity == null) {
-                    call.reject("Sign-in required in foreground", "sync-auth", silentErr);
+                DriveAuthCoordinator.SilentSignInFallbackPlan fallback =
+                    DriveAuthCoordinator.onSilentSignInFailed(
+                        mode,
+                        getSavedGoogleAccountEmail(),
+                        activity != null,
+                        cause,
+                        apiStatusCode
+                    );
+                if (fallback.action == DriveAuthCoordinator.SilentSignInFallbackAction.USE_SAVED_ACCOUNT
+                    && fallback.savedEmail != null) {
+                    Account savedAccount = new Account(fallback.savedEmail, "com.google");
+                    resolveAccessTokenForAccount(call, savedAccount, scopes, mode);
                     return;
                 }
-                activity.runOnUiThread(() -> launchGoogleAccountChooser(call, signInClient));
+                if (fallback.action == DriveAuthCoordinator.SilentSignInFallbackAction.LAUNCH_ACCOUNT_CHOOSER
+                    && activity != null) {
+                    activity.runOnUiThread(() -> launchGoogleAccountChooser(call, signInClient));
+                    return;
+                }
+                rejectAuthError(call, fallback.error);
             }
         });
     }
@@ -1882,25 +1963,30 @@ public class MiniPodPlugin extends Plugin {
             : "com.google";
         saveGoogleAccountEmail(cleanEmail);
         Account account = new Account(cleanEmail, cleanType);
-        pendingConsentAccount = account;
         List<String> scopes = extractOAuthScopes(call);
-        ioPool.execute(() -> resolveAccessTokenForAccount(call, account, scopes));
+        DriveAuthCoordinator.InteractiveMode mode =
+            DriveAuthCoordinator.InteractiveMode.fromNullable(call.getBoolean("interactive"));
+        ioPool.execute(() -> resolveAccessTokenForAccount(call, account, scopes, mode));
     }
 
     @ActivityCallback
     private void onGoogleSignInResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
+        DriveAuthCoordinator.InteractiveMode mode =
+            DriveAuthCoordinator.InteractiveMode.fromNullable(call.getBoolean("interactive"));
         Intent data = result.getData();
         if (data == null) {
             if (result.getResultCode() == Activity.RESULT_CANCELED) {
                 call.reject("Google Sign-In cancelled", "cancelled");
-            } else {
+            } else if (mode.allowsSafFallback()) {
                 Activity activity = getActivity();
                 if (activity != null) {
                     activity.runOnUiThread(() -> launchGoogleDriveSafFallback(call));
                 } else {
                     call.reject("Google Sign-In failed", "sync-auth");
                 }
+            } else {
+                call.reject("Google Sign-In failed", "sync-auth");
             }
             return;
         }
@@ -1911,27 +1997,38 @@ public class MiniPodPlugin extends Plugin {
             try {
                 GoogleSignInAccount account =
                     GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
-                resolveAccessTokenForAccount(call, account, scopes);
+                resolveAccessTokenForAccount(call, account, scopes, mode);
             } catch (ApiException e) {
                 int statusCode = e.getStatusCode();
-                if (statusCode == 12501 || statusCode == 16) {
+                if (DriveAuthCoordinator.isTransientNetworkStatusCode(statusCode)) {
+                    rejectAuthError(
+                        call,
+                        DriveAuthCoordinator.classifyApiException(statusCode, e.getMessage(), e)
+                    );
+                    return;
+                }
+                if (DriveAuthCoordinator.isCancelledStatusCode(statusCode)) {
                     call.reject("Google Sign-In cancelled", "cancelled", e);
                     return;
                 }
-                if (statusCode == 10 || statusCode == 12500) {
+                if ((statusCode == CommonStatusCodes.DEVELOPER_ERROR || statusCode == 12500)
+                    && mode.allowsUi()) {
                     Activity activity = getActivity();
                     if (activity != null) {
                         activity.runOnUiThread(() -> launchGoogleAccountChooser(call, null));
                         return;
                     }
                 }
-                call.reject("Google Sign-In failed (code " + statusCode + "): " + e.getMessage(), "sync-auth", e);
+                rejectAuthError(
+                    call,
+                    DriveAuthCoordinator.classifyApiException(statusCode, e.getMessage(), e)
+                );
             } catch (Exception e) {
                 if (result.getResultCode() == Activity.RESULT_CANCELED) {
                     call.reject("Google Sign-In cancelled", "cancelled", e);
                     return;
                 }
-                call.reject("Google Sign-In failed: " + e.getMessage(), "sync-auth", e);
+                rejectAuthError(call, DriveAuthCoordinator.classifyTokenFailure(e));
             }
         });
     }
@@ -1991,7 +2088,8 @@ public class MiniPodPlugin extends Plugin {
     private void resolveAccessTokenForAccount(
         PluginCall call,
         @Nullable GoogleSignInAccount account,
-        List<String> scopes
+        List<String> scopes,
+        DriveAuthCoordinator.InteractiveMode mode
     ) {
         Account androidAccount = account != null ? account.getAccount() : null;
         if (androidAccount == null
@@ -2004,75 +2102,120 @@ public class MiniPodPlugin extends Plugin {
             call.reject("Signed-in Google account has no Android Account handle", "sync-auth");
             return;
         }
-        resolveAccessTokenForAccount(call, androidAccount, scopes);
+        resolveAccessTokenForAccount(call, androidAccount, scopes, mode);
     }
 
     private void resolveAccessTokenForAccount(
         PluginCall call,
         Account androidAccount,
-        List<String> scopes
+        List<String> scopes,
+        DriveAuthCoordinator.InteractiveMode mode
     ) {
-        pendingConsentAccount = androidAccount;
         boolean forceRefresh = Boolean.TRUE.equals(call.getBoolean("forceRefresh", false));
+        String failedToken = call.getString("previousToken");
         String oauthScope = "oauth2:" + String.join(" ", scopes);
         try {
-            if (forceRefresh) {
-                String prevToken = GoogleAuthUtil.getToken(getContext(), androidAccount, oauthScope);
-                GoogleAuthUtil.clearToken(getContext(), prevToken);
+            DriveAuthCoordinator.TokenResult result = driveAuthCoordinator.acquireToken(
+                androidAccount.name,
+                oauthScope,
+                forceRefresh,
+                failedToken,
+                new DriveAuthCoordinator.TokenOps() {
+                    @Override
+                    public String getToken(String email, String scope) throws Exception {
+                        return GoogleAuthUtil.getToken(getContext(), androidAccount, scope);
+                    }
+
+                    @Override
+                    public void clearToken(String token) throws Exception {
+                        GoogleAuthUtil.clearToken(getContext(), token);
+                    }
+                }
+            );
+            if (result.stateCurrent) {
+                saveGoogleAccountEmail(androidAccount.name);
             }
-            String token = GoogleAuthUtil.getToken(getContext(), androidAccount, oauthScope);
-            saveGoogleAccountEmail(androidAccount.name);
             JSObject out = new JSObject();
             out.put("supported", true);
-            out.put("accessToken", token);
-            out.put("expiresAt", System.currentTimeMillis() + 50L * 60_000L);
+            out.put("accessToken", result.accessToken);
+            out.put("expiresAt", result.expiresAtMs);
             if (androidAccount.name != null && !androidAccount.name.isEmpty()) {
                 out.put("accountEmail", androidAccount.name);
             }
             call.resolve(out);
         } catch (UserRecoverableAuthException recoverable) {
+            if (!mode.allowsUi()) {
+                call.reject("User consent required for Google Drive", "sync-auth", recoverable);
+                return;
+            }
             Activity activity = getActivity();
             Intent recoverIntent = recoverable.getIntent();
-            if (activity != null && recoverIntent != null) {
-                activity.runOnUiThread(() ->
-                    startActivityForResult(call, recoverIntent, "onGoogleConsentResult")
-                );
-            } else {
+            if (activity == null || recoverIntent == null) {
                 call.reject("User consent required for Google Drive", "sync-auth", recoverable);
-            }
-        } catch (GoogleAuthException | SecurityException authErr) {
-            Activity activity = getActivity();
-            if (activity != null) {
-                activity.runOnUiThread(() -> launchGoogleDriveSafFallback(call));
                 return;
+            }
+            String callId = call.getCallbackId();
+            if (!driveAuthCoordinator.tryBeginConsent(callId, androidAccount.name, androidAccount.type, scopes)) {
+                call.reject("Google Drive consent is already in progress", "busy", recoverable);
+                return;
+            }
+            activity.runOnUiThread(() -> {
+                try {
+                    startActivityForResult(call, recoverIntent, "onGoogleConsentResult");
+                } catch (Exception launchErr) {
+                    driveAuthCoordinator.cancelConsent(callId);
+                    call.reject("User consent required for Google Drive", "sync-auth", launchErr);
+                }
+            });
+        } catch (IOException ioErr) {
+            rejectAuthError(call, DriveAuthCoordinator.classifyIoException(ioErr));
+        } catch (GoogleAuthException | SecurityException authErr) {
+            if (mode.allowsSafFallback()) {
+                Activity activity = getActivity();
+                if (activity != null) {
+                    activity.runOnUiThread(() -> launchGoogleDriveSafFallback(call));
+                    return;
+                }
             }
             call.reject("Failed to obtain Google OAuth token: " + authErr.getMessage(), "sync-auth", authErr);
         } catch (Exception e) {
-            call.reject("Failed to obtain Google OAuth token: " + e.getMessage(), "sync-auth", e);
+            rejectAuthError(call, DriveAuthCoordinator.classifyTokenFailure(e));
         }
     }
 
     @ActivityCallback
     private void onGoogleConsentResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
+        DriveAuthCoordinator.PendingConsent pending =
+            driveAuthCoordinator.completeConsent(call.getCallbackId());
         if (result.getResultCode() != Activity.RESULT_OK) {
             call.reject("Google Drive consent denied", "sync-auth");
             return;
         }
-        Account account = pendingConsentAccount;
-        if (account == null) {
-            String savedEmail = getSavedGoogleAccountEmail();
-            if (savedEmail != null) {
-                account = new Account(savedEmail, "com.google");
+        Account account = null;
+        List<String> scopes;
+        if (pending != null) {
+            account = new Account(pending.accountEmail, pending.accountType);
+            scopes = pending.scopes;
+        } else {
+            scopes = extractOAuthScopes(call);
+            String rawHint = call.getString("accountHint");
+            String fallbackEmail = (rawHint != null && !rawHint.trim().isEmpty())
+                ? rawHint.trim()
+                : getSavedGoogleAccountEmail();
+            if (fallbackEmail != null) {
+                account = new Account(fallbackEmail, "com.google");
             }
         }
         if (account != null) {
             final Account targetAccount = account;
-            final List<String> scopes = extractOAuthScopes(call);
-            ioPool.execute(() -> resolveAccessTokenForAccount(call, targetAccount, scopes));
+            final List<String> targetScopes = scopes;
+            final DriveAuthCoordinator.InteractiveMode mode =
+                DriveAuthCoordinator.InteractiveMode.fromNullable(call.getBoolean("interactive"));
+            ioPool.execute(() -> resolveAccessTokenForAccount(call, targetAccount, targetScopes, mode));
             return;
         }
-        authGoogleSignIn(call);
+        call.reject("Google Drive sign-in account state lost during consent", "sync-auth");
     }
 
     // -------------------------------------------------------------------------

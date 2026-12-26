@@ -2710,4 +2710,247 @@ describe('CapacitorPlatformHost', () => {
       }
     });
   });
+
+  describe('Google Drive OAuth hardening & iOS/Web-OTA disconnect compatibility', () => {
+    it('disconnect() calls clearGoogleAccount when present, ignores UNIMPLEMENTED (iOS/older APK) and missing method, and Disconnect -> Reconnect switches account with interactive: true', async () => {
+      const signInCalls: Array<Record<string, unknown>> = [];
+      let activeEmail = 'alice@example.com';
+
+      const harness = createTestPluginHarness();
+      harness.plugin.auth.isGoogleSignInAvailable = vi.fn(async () => ({ available: true }));
+      harness.plugin.auth.googleSignIn = vi.fn(async (opts) => {
+        signInCalls.push({ ...opts });
+        return {
+          supported: true,
+          accessToken: `tok-${activeEmail}`,
+          expiresAt: Date.now() + 3_600_000,
+          accountEmail: activeEmail,
+        };
+      });
+      const clearSpy = vi.fn(async () => undefined);
+      harness.plugin.auth.clearGoogleAccount = clearSpy;
+
+      const origHttp = harness.plugin.http;
+      harness.plugin.http = vi.fn(async (req) => {
+        if (req.url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            finalUrl: req.url,
+            chain: [],
+            bodyBase64: encodeBase64(new TextEncoder().encode(JSON.stringify({ files: [] }))),
+          };
+        }
+        if (req.url.startsWith('https://www.googleapis.com/upload/drive/v3/files')) {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            finalUrl: req.url,
+            chain: [],
+            bodyBase64: encodeBase64(
+              new TextEncoder().encode(
+                JSON.stringify({ id: `file-${activeEmail}`, md5Checksum: 'm1', version: '1' }),
+              ),
+            ),
+          };
+        }
+        return origHttp(req);
+      });
+
+      const { host } = await createCapacitorPlatformHost({
+        plugin: harness.plugin,
+        idbFactory: new IDBFactory(),
+        dbName: 'host-drive-disconnect-switch-test',
+        preferences: createMemoryPreferences(),
+      });
+
+      try {
+        // 1. Connect as alice@example.com
+        await host.sync.authorize('drive-appdata');
+        expect(signInCalls[0]).toEqual({
+          scopes: ['https://www.googleapis.com/auth/drive.appdata'],
+          forceRefresh: false,
+          interactive: true,
+        });
+        await host.sync.configure({
+          provider: { id: 'drive-appdata' },
+          wifiOnly: false,
+          deviceName: 'Pixel 9',
+        });
+        expect((await host.settings.get()).sync.provider).toEqual({
+          id: 'drive-appdata',
+          accountHint: 'alice@example.com',
+        });
+
+        // 2. Disconnect invokes clearGoogleAccount()
+        await host.sync.disconnect();
+        expect(clearSpy).toHaveBeenCalledTimes(1);
+        expect((await host.settings.get()).sync.provider).toBeNull();
+
+        // 3. Reconnect as bob@example.com: authorize() passes interactive: true with NO accountHint
+        activeEmail = 'bob@example.com';
+        await host.sync.authorize('drive-appdata');
+        expect(signInCalls[signInCalls.length - 1]).toEqual({
+          scopes: ['https://www.googleapis.com/auth/drive.appdata'],
+          forceRefresh: false,
+          interactive: true,
+        });
+        await host.sync.configure({
+          provider: { id: 'drive-appdata' },
+          wifiOnly: false,
+          deviceName: 'Pixel 9',
+        });
+        expect((await host.settings.get()).sync.provider).toEqual({
+          id: 'drive-appdata',
+          accountHint: 'bob@example.com',
+        });
+
+        // 4. iOS / older Android APK: clearGoogleAccount rejects UNIMPLEMENTED -> disconnect() still succeeds!
+        harness.plugin.auth.clearGoogleAccount = vi.fn(async () => {
+          throw Object.assign(new Error('not implemented'), { code: 'UNIMPLEMENTED' });
+        });
+        await expect(host.sync.disconnect()).resolves.toBeUndefined();
+        expect((await host.settings.get()).sync.provider).toBeNull();
+
+        // 5. Missing clearGoogleAccount method on plugin.auth -> disconnect() still succeeds!
+        delete (harness.plugin.auth as { clearGoogleAccount?: () => Promise<void> }).clearGoogleAccount;
+        await expect(host.sync.disconnect()).resolves.toBeUndefined();
+      } finally {
+        await host.dispose();
+      }
+    });
+
+    it('wrapNativeBridge resolves clearGoogleAccount when bridge omits authClearGoogleAccount and forwards when present', async () => {
+      const minimalBridge = {
+        authStatus: vi.fn(async () => ({ available: true })),
+        authGoogleSignIn: vi.fn(async () => ({ supported: true })),
+      } as unknown as MiniPodNativeBridge;
+      const wrappedWithout = wrapNativeBridge(minimalBridge);
+      await expect(wrappedWithout.auth.clearGoogleAccount?.()).resolves.toBeUndefined();
+
+      const clearBridgeSpy = vi.fn(async () => undefined);
+      const wrappedWith = wrapNativeBridge({
+        ...minimalBridge,
+        authClearGoogleAccount: clearBridgeSpy,
+      } as unknown as MiniPodNativeBridge);
+      await expect(wrappedWith.auth.clearGoogleAccount?.()).resolves.toBeUndefined();
+      expect(clearBridgeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('silent Drive sync passes interactive: false, retries 401 with previousToken, enters backoff on network/busy, and skips on cancelled', async () => {
+      const signInCalls: Array<Record<string, unknown>> = [];
+      let mode: 'ok' | 'network' | 'cancelled' = 'ok';
+      let driveListHits = 0;
+
+      const harness = createTestPluginHarness();
+      harness.plugin.auth.isGoogleSignInAvailable = vi.fn(async () => ({ available: true }));
+      harness.plugin.auth.googleSignIn = vi.fn(async (opts) => {
+        signInCalls.push({ ...opts });
+        if (opts.interactive) {
+          return {
+            supported: true,
+            accessToken: 'tok-old-1',
+            expiresAt: Date.now() + 3_600_000,
+            accountEmail: 'alice@example.com',
+          };
+        }
+        if (mode === 'network') {
+          throw Object.assign(new Error('Google Drive OAuth network error: offline'), { code: 'network' });
+        }
+        if (mode === 'cancelled') {
+          throw Object.assign(new Error('Google Sign-In cancelled'), { code: 'cancelled' });
+        }
+        return {
+          supported: true,
+          accessToken: 'tok-new-2',
+          expiresAt: Date.now() + 3_600_000,
+          accountEmail: 'alice@example.com',
+        };
+      });
+
+      const origHttp = harness.plugin.http;
+      harness.plugin.http = vi.fn(async (req) => {
+        if (req.url.startsWith('https://www.googleapis.com/drive/v3/files')) {
+          driveListHits += 1;
+          // Trigger HTTP 401 on the 2nd drive list (during syncNow) when using tok-old-1
+          if (driveListHits === 3 && req.headers?.Authorization === 'Bearer tok-old-1') {
+            return {
+              status: 401,
+              headers: { 'content-type': 'application/json' },
+              finalUrl: req.url,
+              chain: [],
+              bodyBase64: encodeBase64(new TextEncoder().encode('{"error":{"code":401}}')),
+            };
+          }
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            finalUrl: req.url,
+            chain: [],
+            bodyBase64: encodeBase64(new TextEncoder().encode(JSON.stringify({ files: [] }))),
+          };
+        }
+        if (req.url.startsWith('https://www.googleapis.com/upload/drive/v3/files')) {
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            finalUrl: req.url,
+            chain: [],
+            bodyBase64: encodeBase64(
+              new TextEncoder().encode(JSON.stringify({ id: 'file-1', md5Checksum: 'm1', version: '1' })),
+            ),
+          };
+        }
+        return origHttp(req);
+      });
+
+      const { host } = await createCapacitorPlatformHost({
+        plugin: harness.plugin,
+        idbFactory: new IDBFactory(),
+        dbName: 'host-drive-silent-sync-test',
+        preferences: createMemoryPreferences(),
+      });
+
+      try {
+        await host.sync.authorize('drive-appdata');
+        await host.sync.configure({
+          provider: { id: 'drive-appdata' },
+          wifiOnly: false,
+          deviceName: 'Pixel 9',
+        });
+
+        // 1. Silent 401 recovery passes interactive: false + forceRefresh: true + previousToken: 'tok-old-1'
+        const okStatus = await host.sync.syncNow();
+        expect(okStatus.phase).toBe('idle');
+        const refreshCall = signInCalls.find((c) => c.forceRefresh === true);
+        expect(refreshCall).toEqual({
+          scopes: ['https://www.googleapis.com/auth/drive.appdata'],
+          accountHint: 'alice@example.com',
+          forceRefresh: true,
+          interactive: false,
+          previousToken: 'tok-old-1',
+        });
+
+        // 2. Force 401 again while native returns code='network' -> backoff (NOT needs-attention!)
+        harness.plugin.http = vi.fn(async (req) => ({
+          status: 401,
+          headers: {},
+          finalUrl: req.url,
+          chain: [],
+          bodyBase64: encodeBase64(new TextEncoder().encode('{}')),
+        }));
+        mode = 'network';
+        const netStatus = await host.sync.syncNow();
+        expect(netStatus.phase).toBe('backoff');
+        expect(netStatus.lastError?.code).toBe('network');
+
+        // 3. Native returns code='cancelled' -> skipped (NOT needs-attention!)
+        mode = 'cancelled';
+        const cancelStatus = await host.sync.syncNow();
+        expect(cancelStatus.phase).not.toBe('needs-attention');
+      } finally {
+        await host.dispose();
+      }
+    });
+  });
 });

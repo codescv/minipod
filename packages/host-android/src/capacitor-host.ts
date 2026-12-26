@@ -2703,6 +2703,14 @@ export async function createCapacitorPlatformHost(
         syncScheduler.rebindProviderWatcher();
         await secretsStore.clearSyncSecrets();
         driveAuth.clearCache();
+        if (typeof plugin.auth.clearGoogleAccount === 'function') {
+          try {
+            await plugin.auth.clearGoogleAccount();
+          } catch {
+            // Ignore UNIMPLEMENTED / missing-method errors (iOS & older Android APKs)
+            // and best-effort native sign-out failures so disconnect() never fails.
+          }
+        }
 
         // Preserve `lastRemoteFingerprint`, `remoteRev`, `floors`, and `lastPullAt`/`lastPushAt` across disconnect
         // so reconnecting the SAME remote does not masquerade as a new lineage or resurrect deleted items (SYNC-P0-05).
