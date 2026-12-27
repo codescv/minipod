@@ -131,6 +131,7 @@ export {
 export {
   getMiniPodOtaPlugin,
   getOtaStatus,
+  getOtaSyncDisplay,
   initWebOta,
   notifyOtaAppReady,
   OTA_BOOT_SYNC_DELAY_MS,
@@ -138,10 +139,14 @@ export {
   OTA_FOREGROUND_SYNC_COOLDOWN_MS,
   resetOtaClientState,
   resetOtaToBundled,
+  subscribeOtaStatus,
   syncOtaInBackground,
   type MiniPodOtaPluginLike,
+  type OtaListenerHandle,
   type OtaReadyResult,
   type OtaStatus,
+  type OtaSyncDisplay,
+  type OtaSyncPhase,
   type OtaSyncResult,
   type OtaSyncState,
 } from './lib/web-ota';

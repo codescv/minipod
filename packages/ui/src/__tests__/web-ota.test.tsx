@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GITHUB_RELEASE_API_URL, useUpdateStore } from '../features/updater/updater';
 import {
@@ -16,6 +16,7 @@ import {
   resetOtaClientState,
   resetOtaToBundled,
   syncOtaInBackground,
+  type OtaSyncResult,
 } from '../lib/web-ota';
 import { renderMiniPod } from './test-helpers';
 // @ts-expect-error -- untyped ESM release script
@@ -169,8 +170,111 @@ describe('MiniPodOta silent next-launch Web OTA bridge', () => {
     await vi.advanceTimersByTimeAsync(OTA_BOOT_SYNC_DELAY_MS + 10);
     expect(sync).toHaveBeenCalledTimes(1);
 
+    await vi.advanceTimersByTimeAsync(OTA_FOREGROUND_SYNC_COOLDOWN_MS + 1_000);
+    window.dispatchEvent(new Event('online'));
+    expect(sync).toHaveBeenCalledTimes(2);
+
     cleanup();
     expect(removeListener).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows live OTA updating status and progress in About row and dialog on iOS while keeping 9 rows', async () => {
+    const listeners = new Set<(status: unknown) => void>();
+    const removeOtaListener = vi.fn();
+    let resolveSync!: (res: OtaSyncResult) => void;
+    (globalThis as { Capacitor?: unknown }).Capacitor = {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      Plugins: {
+        MiniPodOta: {
+          notifyAppReady: vi.fn().mockResolvedValue({ confirmed: true }),
+          sync: vi.fn(
+            () =>
+              new Promise<OtaSyncResult>((resolve) => {
+                resolveSync = resolve;
+              }),
+          ),
+          getStatus: vi.fn().mockResolvedValue({
+            bundledVersion: '0.1.56',
+            activeVersion: '0.1.62',
+            isOtaActive: true,
+            pendingVersion: null,
+            nativeBridgeVersion: 2,
+          }),
+          addListener: vi.fn(async (_event: string, cb: (status: unknown) => void) => {
+            listeners.add(cb);
+            return {
+              remove: () => {
+                listeners.delete(cb);
+                removeOtaListener();
+              },
+            };
+          }),
+        },
+      },
+    };
+
+    const view = renderMiniPod({
+      width: 390,
+      hostOptions: {
+        platform: 'android',
+        appVersion: '0.1.56',
+        initialSettings: { uiLanguage: 'zh-CN' },
+      },
+    });
+
+    await screen.findByText('Syntax & Signal');
+    fireEvent.click(screen.getByTestId('subs-settings-btn'));
+    const settingsScreen = await screen.findByTestId('settings-screen');
+    await waitFor(() => {
+      expect(listeners.size).toBe(1);
+    });
+
+    const syncPromise = syncOtaInBackground({ force: true, now: 5_000 });
+    await waitFor(() => {
+      expect(screen.getByTestId('ota-updating-note')).toHaveTextContent('正在更新…');
+    });
+
+    act(() => {
+      for (const cb of listeners) {
+        cb({
+          bundledVersion: '0.1.56',
+          activeVersion: '0.1.62',
+          isOtaActive: true,
+          pendingVersion: null,
+          nativeBridgeVersion: 2,
+          isSyncing: true,
+          syncPhase: 'downloading',
+          syncTargetVersion: '0.1.63',
+          syncDownloadedBytes: 750,
+          syncTotalBytes: 1000,
+        });
+      }
+    });
+    expect(screen.getByTestId('ota-updating-note')).toHaveTextContent('正在更新 v0.1.63… 75%');
+    expect(settingsScreen.querySelectorAll('[data-settings-row]')).toHaveLength(9);
+
+    fireEvent.click(screen.getByTestId('settings-row-about'));
+    expect(await screen.findByTestId('about-dialog-ota-note')).toHaveTextContent('正在更新 v0.1.63… 75%');
+
+    await act(async () => {
+      resolveSync({
+        status: 'staged',
+        bundledVersion: '0.1.56',
+        activeVersion: '0.1.62',
+        pendingVersion: '0.1.63',
+        nativeBridgeVersion: 2,
+      });
+      await syncPromise;
+    });
+    expect(screen.queryByTestId('ota-updating-note')).not.toBeInTheDocument();
+    expect(screen.getByTestId('ota-pending-note')).toHaveTextContent('v0.1.63 已就绪，下次启动生效');
+    expect(screen.getByTestId('about-dialog-ota-note')).toHaveTextContent('v0.1.63 已就绪，下次启动生效');
+
+    view.unmount();
+    await waitFor(() => {
+      expect(removeOtaListener).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

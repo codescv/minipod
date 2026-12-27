@@ -25,7 +25,12 @@ import { useHostEvents } from '../../host/useHostEvents';
 import { useLocale, useT } from '../../i18n';
 import { formatBytes, formatRelativeMinutes } from '../../lib/format';
 import { isIosCapacitorRuntime, isNativeCapacitorRuntime } from '../../lib/platform-runtime';
-import { getOtaStatus, type OtaStatus } from '../../lib/web-ota';
+import {
+  getOtaStatus,
+  getOtaSyncDisplay,
+  subscribeOtaStatus,
+  type OtaStatus,
+} from '../../lib/web-ota';
 import { useSettingsStore } from '../../stores/settings';
 import { showSnackbar } from '../../stores/snackbar';
 import { getHostViewCache } from '../../stores/view-cache';
@@ -107,11 +112,15 @@ export function SettingsPage() {
   useEffect(() => {
     if (!isNativeCapacitorRuntime()) return;
     let alive = true;
+    const unsubscribe = subscribeOtaStatus((st) => {
+      if (alive) setOtaStatus(st);
+    });
     void getOtaStatus().then((st) => {
       if (alive && st) setOtaStatus(st);
     });
     return () => {
       alive = false;
+      unsubscribe();
     };
   }, []);
 
@@ -502,11 +511,38 @@ export function SettingsPage() {
             <span className="m-settings-row__subtitle">
               {t('settings.aboutSummary', { version: displayVersion })}
             </span>
-            {otaStatus?.pendingVersion && (
-              <span className="m-settings-row__subtitle" data-testid="ota-pending-note">
-                {t('settings.otaPendingNextLaunch', { version: otaStatus.pendingVersion })}
-              </span>
-            )}
+            {(() => {
+              const display = getOtaSyncDisplay(otaStatus);
+              if (!display) return null;
+              if (display.kind === 'pending') {
+                return (
+                  <span className="m-settings-row__subtitle" data-testid="ota-pending-note">
+                    {t('settings.otaPendingNextLaunch', { version: display.version })}
+                  </span>
+                );
+              }
+              const label =
+                display.kind === 'checking'
+                  ? t('settings.otaChecking')
+                  : display.version && display.percent != null
+                    ? t('settings.otaUpdatingVersionProgress', {
+                        version: display.version,
+                        percent: display.percent,
+                      })
+                    : display.version
+                      ? t('settings.otaUpdatingVersion', { version: display.version })
+                      : t('settings.otaUpdating');
+              return (
+                <span
+                  className="m-settings-row__subtitle"
+                  data-testid="ota-updating-note"
+                  role="status"
+                  aria-live="polite"
+                >
+                  {label}
+                </span>
+              );
+            })()}
             {!hideInAppUpdater && updateStatus !== 'idle' && (
               <span className="m-settings-row__subtitle" data-testid="settings-update-status">
                 {updateStatus === 'checking'
@@ -667,6 +703,28 @@ export function SettingsPage() {
           <div>{t('settings.aboutPlatform', { platform: host.info.platform, os: host.info.os })}</div>
           <div>{t('settings.aboutDeviceId', { id: host.info.deviceId })}</div>
           {host.info.dataDir && <div>{t('settings.aboutDataDir', { dir: host.info.dataDir })}</div>}
+          {(() => {
+            const display = getOtaSyncDisplay(otaStatus);
+            if (!display) return null;
+            const label =
+              display.kind === 'pending'
+                ? t('settings.otaPendingNextLaunch', { version: display.version })
+                : display.kind === 'checking'
+                  ? t('settings.otaChecking')
+                  : display.version && display.percent != null
+                    ? t('settings.otaUpdatingVersionProgress', {
+                        version: display.version,
+                        percent: display.percent,
+                      })
+                    : display.version
+                      ? t('settings.otaUpdatingVersion', { version: display.version })
+                      : t('settings.otaUpdating');
+            return (
+              <div data-testid="about-dialog-ota-note" role="status" aria-live="polite">
+                {label}
+              </div>
+            );
+          })()}
         </div>
       </Dialog>
 
