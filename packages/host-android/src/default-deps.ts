@@ -11,8 +11,8 @@ import { getOtaStatus } from '@minipod/ui/web-ota';
 import { createDefaultMiniPodPlugin, type DeepLinkPayload, type MiniPodPlugin } from './plugin-types';
 import { androidOsLabel, iosOsLabel, isIosRuntime } from './platform';
 import {
-  createCapacitorPreferences,
   createMemoryPreferences,
+  createNativeSecretPreferences,
   MINIPOD_IDB_NAME,
   type PreferencesLike,
 } from './storage/idb';
@@ -92,7 +92,8 @@ export async function resolveCapacitorHostDeps(
   const idbFactory = overrides?.idbFactory ?? globalThis.indexedDB;
   const dbName = overrides?.dbName ?? MINIPOD_IDB_NAME;
   const preferences =
-    overrides?.preferences ?? (isNative ? createCapacitorPreferences() : createMemoryPreferences());
+    overrides?.preferences ??
+    (isNative ? createNativeSecretPreferences(plugin) : createMemoryPreferences());
 
   let appVersion = overrides?.appVersion;
   if (!appVersion) {

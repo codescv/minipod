@@ -126,6 +126,7 @@ public class MiniPodPlugin extends Plugin {
     private final DriveAuthCoordinator driveAuthCoordinator = new DriveAuthCoordinator();
     private final ExecutorService ioPool = Executors.newCachedThreadPool();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    @Nullable private volatile MiniPodSecretStore secretStore;
     /** Forwards native download events (`download-state` / `download-progress`) to the WebView. */
     private final EpisodeDownloadManager.EventSink downloadSink = this::notifyListeners;
 
@@ -760,6 +761,7 @@ public class MiniPodPlugin extends Plugin {
 
             try {
                 JSArray fullChain = new JSArray();
+                List<HttpUrl> hopLocations = new ArrayList<>();
                 ExecutedHttp first = executeRedirectChain(
                     client,
                     cleanInitialUrl,
@@ -768,62 +770,93 @@ public class MiniPodPlugin extends Plugin {
                     reqBodyBytes,
                     maxRedirects,
                     maxBodyBytes,
-                    fullChain
+                    fullChain,
+                    hopLocations
                 );
 
                 ExecutedHttp result = first;
 
-                // Basic Auth retry on 401: ISO-8859-1 first, then UTF-8 (`BasicAuthorizationInterceptor` port)
+                // Basic Auth retry on 401: ISO-8859-1 first, then UTF-8 (`BasicAuthorizationInterceptor` port).
+                // Caller-supplied explicit Authorization headers (e.g. Bearer/PAT/WebDAV) are NEVER
+                // re-attached across origins or after an HTTPS -> HTTP downgrade.
                 if (first.status == 401) {
                     String explicitAuth = findHeaderIgnoreCase(reqHeaders, "Authorization");
                     HttpUrl retryTarget = HttpUrl.parse(first.finalUrl);
                     if (retryTarget == null) retryTarget = cleanInitialUrl;
 
-                    if (explicitAuth != null && !first.finalUrl.equals(cleanInitialUrl.toString())) {
-                        Map<String, String> reattached = new HashMap<>(reqHeaders);
-                        reattached.put("Authorization", explicitAuth);
-                        result = executeRedirectChain(
-                            client,
-                            retryTarget,
-                            method,
-                            reattached,
-                            reqBodyBytes,
-                            maxRedirects,
-                            maxBodyBytes,
-                            fullChain
-                        );
-                    } else if (authUser != null) {
-                        String isoHeader = Credentials.basic(authUser, authPass, StandardCharsets.ISO_8859_1);
-                        String utf8Header = Credentials.basic(authUser, authPass, StandardCharsets.UTF_8);
-
-                        Map<String, String> isoHeaders = new HashMap<>(reqHeaders);
-                        isoHeaders.put("Authorization", isoHeader);
-                        result = executeRedirectChain(
-                            client,
-                            retryTarget,
-                            method,
-                            isoHeaders,
-                            reqBodyBytes,
-                            maxRedirects,
-                            maxBodyBytes,
-                            fullChain
-                        );
-
-                        if (result.status == 401 && !utf8Header.equals(isoHeader)) {
-                            HttpUrl utf8Target = HttpUrl.parse(result.finalUrl);
-                            if (utf8Target == null) utf8Target = retryTarget;
-                            Map<String, String> utf8Headers = new HashMap<>(reqHeaders);
-                            utf8Headers.put("Authorization", utf8Header);
+                    if (explicitAuth != null) {
+                        if (MiniPodHttpAuthGuard.canRetryExplicitAuth401(
+                            cleanInitialUrl, retryTarget, hopLocations
+                        )) {
+                            Map<String, String> reattached = new HashMap<>(reqHeaders);
+                            removeHeaderIgnoreCase(reattached, "Authorization");
+                            reattached.put("Authorization", explicitAuth);
                             result = executeRedirectChain(
                                 client,
-                                utf8Target,
+                                retryTarget,
                                 method,
-                                utf8Headers,
+                                reattached,
                                 reqBodyBytes,
                                 maxRedirects,
                                 maxBodyBytes,
-                                fullChain
+                                fullChain,
+                                hopLocations
                             );
+                        }
+                    } else if (authUser != null) {
+                        String wwwAuth = String.join(", ", first.headers.values("WWW-Authenticate"));
+                        if (MiniPodHttpAuthGuard.canRetryBasicAuth401(
+                            cleanInitialUrl, retryTarget, hopLocations, wwwAuth
+                        )) {
+                            String isoHeader = Credentials.basic(authUser, authPass, StandardCharsets.ISO_8859_1);
+                            String utf8Header = Credentials.basic(authUser, authPass, StandardCharsets.UTF_8);
+
+                            Map<String, String> isoHeaders = new HashMap<>(reqHeaders);
+                            removeHeaderIgnoreCase(isoHeaders, "Authorization");
+                            isoHeaders.put("Authorization", isoHeader);
+                            int hopsBeforeIso = hopLocations.size();
+                            result = executeRedirectChain(
+                                client,
+                                retryTarget,
+                                method,
+                                isoHeaders,
+                                reqBodyBytes,
+                                maxRedirects,
+                                maxBodyBytes,
+                                fullChain,
+                                hopLocations
+                            );
+
+                            if (result.status == 401 && !utf8Header.equals(isoHeader)) {
+                                HttpUrl utf8Target = HttpUrl.parse(result.finalUrl);
+                                if (utf8Target == null) utf8Target = retryTarget;
+                                boolean isoRedirected =
+                                    hopLocations.size() > hopsBeforeIso
+                                        || !utf8Target.toString().equals(retryTarget.toString());
+                                boolean canRetryUtf8 = !isoRedirected
+                                    || MiniPodHttpAuthGuard.canRetryBasicAuth401(
+                                        cleanInitialUrl,
+                                        utf8Target,
+                                        hopLocations,
+                                        String.join(", ", result.headers.values("WWW-Authenticate"))
+                                    );
+                                if (canRetryUtf8) {
+                                    Map<String, String> utf8Headers = new HashMap<>(reqHeaders);
+                                    removeHeaderIgnoreCase(utf8Headers, "Authorization");
+                                    utf8Headers.put("Authorization", utf8Header);
+                                    result = executeRedirectChain(
+                                        client,
+                                        utf8Target,
+                                        method,
+                                        utf8Headers,
+                                        reqBodyBytes,
+                                        maxRedirects,
+                                        maxBodyBytes,
+                                        fullChain,
+                                        hopLocations
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -880,7 +913,8 @@ public class MiniPodPlugin extends Plugin {
         @Nullable byte[] initialBody,
         int maxRedirects,
         int maxBodyBytes,
-        JSArray chainSink
+        JSArray chainSink,
+        List<HttpUrl> hopLocationsSink
     ) throws IOException {
         HttpUrl currentUrl = startUrl;
         String currentMethod = initialMethod;
@@ -920,8 +954,9 @@ public class MiniPodPlugin extends Plugin {
                     hopObj.put("url", currentUrl.toString());
                     hopObj.put("location", nextUrl.toString());
                     chainSink.put(hopObj);
+                    hopLocationsSink.add(nextUrl);
 
-                    // Strip Authorization on cross-host redirects; 401 retry re-attaches when authorized
+                    // Strip Authorization on cross-host or HTTPS -> HTTP downgrade redirects
                     if (!sameOriginHostPort(currentUrl, nextUrl)) {
                         removeHeaderIgnoreCase(currentHeaders, "Authorization");
                     }
@@ -2810,15 +2845,74 @@ public class MiniPodPlugin extends Plugin {
     }
 
     private static boolean sameOriginHostPort(HttpUrl a, HttpUrl b) {
-        if (!a.host().equalsIgnoreCase(b.host())) return false;
-        if (a.port() != b.port()) {
-            boolean httpToHttpsDefault =
-                "http".equals(a.scheme()) && a.port() == 80
-                    && "https".equals(b.scheme()) && b.port() == 443;
-            return httpToHttpsDefault;
+        return MiniPodHttpAuthGuard.sameOriginHostPort(a, b);
+    }
+
+    private MiniPodSecretStore getSecretStore() {
+        MiniPodSecretStore existing = secretStore;
+        if (existing != null) {
+            return existing;
         }
-        return a.scheme().equals(b.scheme())
-            || ("http".equals(a.scheme()) && "https".equals(b.scheme()));
+        synchronized (this) {
+            if (secretStore == null) {
+                secretStore = MiniPodSecretStore.createDefault(getContext());
+            }
+            return secretStore;
+        }
+    }
+
+    @PluginMethod
+    public void secretGet(PluginCall call) {
+        String key = call.getString("key");
+        if (!MiniPodSecretStore.isSecretKey(key)) {
+            call.reject("Secret key must start with " + MiniPodSecretStore.KEY_PREFIX, "invalid-argument");
+            return;
+        }
+        ioPool.execute(() -> {
+            try {
+                String value = getSecretStore().get(key);
+                JSObject ret = new JSObject();
+                ret.put("value", value == null ? JSObject.NULL : value);
+                call.resolve(ret);
+            } catch (Exception e) {
+                call.reject("Encrypted secret read failed: " + e.getMessage(), "secret-store", e);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void secretSet(PluginCall call) {
+        String key = call.getString("key");
+        if (!MiniPodSecretStore.isSecretKey(key)) {
+            call.reject("Secret key must start with " + MiniPodSecretStore.KEY_PREFIX, "invalid-argument");
+            return;
+        }
+        String value = call.getString("value", "");
+        ioPool.execute(() -> {
+            try {
+                getSecretStore().set(key, value);
+                call.resolve();
+            } catch (Exception e) {
+                call.reject("Encrypted secret write failed: " + e.getMessage(), "secret-store", e);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void secretRemove(PluginCall call) {
+        String key = call.getString("key");
+        if (!MiniPodSecretStore.isSecretKey(key)) {
+            call.reject("Secret key must start with " + MiniPodSecretStore.KEY_PREFIX, "invalid-argument");
+            return;
+        }
+        ioPool.execute(() -> {
+            try {
+                getSecretStore().remove(key);
+                call.resolve();
+            } catch (Exception e) {
+                call.reject("Encrypted secret remove failed: " + e.getMessage(), "secret-store", e);
+            }
+        });
     }
 
     @PluginMethod

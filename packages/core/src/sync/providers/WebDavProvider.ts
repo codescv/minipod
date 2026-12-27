@@ -1,5 +1,10 @@
 import { MiniPodError } from '../../errors';
-import { encodeBasicAuthHeaders } from '../../http/basicAuth';
+import {
+  encodeBasicAuthHeaders,
+  hasHttpsDowngradeInChain,
+  isSameOriginOrHttpsUpgrade,
+  staysSameOriginOrHttpsUpgrade,
+} from '../../http/basicAuth';
 import { DEFAULT_USER_AGENT } from '../../http/userAgent';
 import type {
   CloudFileProvider,
@@ -233,6 +238,25 @@ export class WebDavProvider implements CloudFileProvider {
       return first;
     }
 
+    // Never send Digest or UTF-8 Basic credentials to an off-origin or HTTPS -> HTTP downgraded
+    // redirect destination (while still allowing legitimate same-origin /dav -> /dav/ redirects
+    // and same-host http -> https upgrades).
+    let retryUrl: string;
+    if (first.chain.length > 0) {
+      const candidateUrl = first.finalUrl || this.fileUrl;
+      if (
+        hasHttpsDowngradeInChain(this.fileUrl, candidateUrl, first.chain) ||
+        !staysSameOriginOrHttpsUpgrade(this.fileUrl, candidateUrl, first.chain)
+      ) {
+        return first;
+      }
+      retryUrl = candidateUrl;
+    } else if (first.finalUrl && isSameOriginOrHttpsUpgrade(this.fileUrl, first.finalUrl)) {
+      retryUrl = first.finalUrl;
+    } else {
+      retryUrl = this.fileUrl;
+    }
+
     // Check Digest Auth challenge first if advertised (supports multi-challenge headers, SYNC-P2-08)
     const wwwAuth = first.headers['www-authenticate'];
     if (wwwAuth && /(?:^|,\s*)Digest\s+/i.test(wwwAuth)) {
@@ -240,14 +264,14 @@ export class WebDavProvider implements CloudFileProvider {
       const digestHeader = buildDigestAuthorization(
         wwwAuth,
         method,
-        first.finalUrl || this.fileUrl,
+        retryUrl,
         this.credentials,
         this.digestNonceCount,
       );
       if (digestHeader) {
         return this.http({
           ...baseReq,
-          url: first.finalUrl || this.fileUrl,
+          url: retryUrl,
           headers: {
             ...extraHeaders,
             Authorization: digestHeader,
@@ -261,7 +285,7 @@ export class WebDavProvider implements CloudFileProvider {
     if (basicCandidates.length > 1) {
       return this.http({
         ...baseReq,
-        url: first.finalUrl || this.fileUrl,
+        url: retryUrl,
         headers: {
           ...extraHeaders,
           Authorization: basicCandidates[1]!,

@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
     <exclude domain="file" path="vibe_ota" />
+    <exclude domain="sharedpref" path="minipod_secrets.xml" />
+    <exclude domain="sharedpref" path="CapacitorStorage.xml" />
 </full-backup-content>

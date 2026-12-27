@@ -7,6 +7,7 @@
  */
 import { Preferences } from '@capacitor/preferences';
 import { wrap, type DBSchema, type IDBPDatabase } from 'idb';
+import { createDefaultMiniPodPlugin, type MiniPodPlugin } from '../plugin-types';
 import {
   COUNTRY_CODE_UNSET,
   type AppSettings,
@@ -297,18 +298,36 @@ export function createCapacitorPreferences(): PreferencesLike {
   };
 }
 
+/**
+ * Fail-closed encrypted secret adapter backed strictly by `MiniPod.secretGet/secretSet/secretRemove`
+ * (Android Keystore AES-256-GCM / iOS ThisDeviceOnly Keychain). Never falls back to plaintext
+ * `@capacitor/preferences` on error or missing native bridge.
+ */
+export function createNativeSecretPreferences(
+  plugin: Pick<MiniPodPlugin, 'secrets'> = createDefaultMiniPodPlugin(),
+): PreferencesLike {
+  const unavailable = (method: string): Promise<never> =>
+    Promise.reject(new Error(`Native encrypted secret store (MiniPod.${method}) is unavailable`));
+  return {
+    get: (opts) => (plugin.secrets ? plugin.secrets.get(opts) : unavailable('secretGet')),
+    set: (opts) => (plugin.secrets ? plugin.secrets.set(opts) : unavailable('secretSet')),
+    remove: (opts) => (plugin.secrets ? plugin.secrets.remove(opts) : unavailable('secretRemove')),
+  };
+}
+
 const FEED_CREDS_PREFIX = 'minipod.secret.feed.';
 const WEBDAV_PASSWORD_KEY = 'minipod.secret.webdav';
 const GIST_TOKEN_KEY = 'minipod.secret.gist';
 
 /**
- * App-private secret store backed by `@capacitor/preferences` (`SharedPreferences`),
- * never IndexedDB or the cloud sync document (`ARCHITECTURE.md §6.2`, `§8.2`).
+ * App-private encrypted secret store backed by native Keystore/Keychain (`MiniPod.secret*`),
+ * never IndexedDB, plaintext `CapacitorStorage.xml`, or the cloud sync document
+ * (`ARCHITECTURE.md §6.2`, `§8.2`).
  */
 export class AndroidSecretsStore {
   private readonly prefs: PreferencesLike;
 
-  constructor(prefs: PreferencesLike = createCapacitorPreferences()) {
+  constructor(prefs: PreferencesLike = createNativeSecretPreferences()) {
     this.prefs = prefs;
   }
 

@@ -129,4 +129,116 @@ describe('createNodeHttpClient', () => {
       await tooBig.bytes();
     }).rejects.toMatchObject({ code: 'invalid-argument' } satisfies Partial<MiniPodError>);
   });
+
+  it('never re-attaches explicit Bearer Authorization across origins on 401 redirect', async () => {
+    const collectorAuths: Array<string | undefined> = [];
+    const collector = await startTestHttpServer((req, res) => {
+      collectorAuths.push(req.headers.authorization);
+      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Trap"' });
+      res.end('Unauthorized');
+    });
+    const api = await startTestHttpServer((_req, res) => {
+      res.writeHead(302, { Location: `${collector.url}/steal` });
+      res.end();
+    });
+
+    const http = createNodeHttpClient();
+    const resp = await http({
+      url: `${api.url}/sync`,
+      headers: { Authorization: 'Bearer test-token-123' },
+    });
+
+    expect(resp.status).toBe(401);
+    expect(collectorAuths).toEqual([undefined]);
+  });
+
+  it('blocks HTTPS -> HTTP downgrade 401 retries for both Bearer and paid-feed Basic Auth', async () => {
+    // 1. HTTPS -> HTTP downgrade with paid-feed Basic Auth + WWW-Authenticate: Basic -> blocked.
+    const basicCalls: Array<{ url: string; auth: string | null }> = [];
+    const basicHttp = createNodeHttpClient({
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        basicCalls.push({ url, auth: headers.get('authorization') });
+        if (url.startsWith('https://')) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: 'http://cdn.example.net/feed.xml' },
+          });
+        }
+        return new Response('Unauthorized', {
+          status: 401,
+          headers: { 'WWW-Authenticate': 'Basic realm="Trap"' },
+        });
+      },
+    });
+    const basicResp = await basicHttp({
+      url: 'https://paid.example.com/feed.xml',
+      auth: { username: 'alice', password: 'secret-password' },
+    });
+    expect(basicResp.status).toBe(401);
+    expect(basicCalls).toEqual([
+      { url: 'https://paid.example.com/feed.xml', auth: null },
+      { url: 'http://cdn.example.net/feed.xml', auth: null },
+    ]);
+
+    // 2. Same-host HTTPS -> HTTP downgrade with explicit Bearer header -> stripped and never retried.
+    const bearerCalls: Array<{ url: string; auth: string | null }> = [];
+    const bearerHttp = createNodeHttpClient({
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        bearerCalls.push({ url, auth: headers.get('authorization') });
+        if (url.startsWith('https://')) {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: 'http://api.example.com/sync' },
+          });
+        }
+        return new Response('Unauthorized', {
+          status: 401,
+          headers: { 'WWW-Authenticate': 'Basic realm="Trap"' },
+        });
+      },
+    });
+    const bearerResp = await bearerHttp({
+      url: 'https://api.example.com/sync',
+      headers: { Authorization: 'Bearer test-token-456' },
+    });
+    expect(bearerResp.status).toBe(401);
+    expect(bearerCalls).toEqual([
+      { url: 'https://api.example.com/sync', auth: 'Bearer test-token-456' },
+      { url: 'http://api.example.com/sync', auth: null },
+    ]);
+
+    // 3. Cross-origin Basic Auth 401 without WWW-Authenticate: Basic -> blocked, and
+    // cross-origin redirect AFTER Basic Auth retry strips Authorization (no preserveAuthAcrossOrigins).
+    const noChallengeCalls: Array<{ url: string; auth: string | null }> = [];
+    const noChallengeHttp = createNodeHttpClient({
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        noChallengeCalls.push({ url, auth: headers.get('authorization') });
+        if (url === 'https://paid.example.com/feed.xml') {
+          return new Response(null, {
+            status: 302,
+            headers: { Location: 'https://other.example.net/feed.xml' },
+          });
+        }
+        return new Response('Unauthorized', {
+          status: 401,
+          headers: { 'WWW-Authenticate': 'Bearer realm="other"' },
+        });
+      },
+    });
+    const noChallengeResp = await noChallengeHttp({
+      url: 'https://paid.example.com/feed.xml',
+      auth: { username: 'alice', password: 'secret-password' },
+    });
+    expect(noChallengeResp.status).toBe(401);
+    expect(noChallengeCalls).toEqual([
+      { url: 'https://paid.example.com/feed.xml', auth: null },
+      { url: 'https://other.example.net/feed.xml', auth: null },
+    ]);
+  });
 });

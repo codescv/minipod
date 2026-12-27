@@ -16,7 +16,11 @@ import {
   DEFAULT_USER_AGENT,
   encodeBasicAuthHeaders,
   extractUrlCredentials,
+  hasBasicAuthChallenge,
+  hasHttpsDowngradeInChain,
+  isSameOriginOrHttpsUpgrade,
   MiniPodError,
+  staysSameOriginOrHttpsUpgrade,
   type HttpBasicCredentials,
   type HttpClient,
   type HttpMethod,
@@ -35,14 +39,6 @@ const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const DEFAULT_MAX_REDIRECTS = 10;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const utf8Decoder = new TextDecoder('utf-8');
-
-function sameOrigin(urlA: string, urlB: string): boolean {
-  try {
-    return new URL(urlA).origin === new URL(urlB).origin;
-  } catch {
-    return false;
-  }
-}
 
 export function formatRangeHeader(range: { readonly start: number; readonly end?: number }): string {
   const start = Math.max(0, Math.trunc(range.start));
@@ -165,7 +161,6 @@ async function executeManualRedirectFetch(params: {
   readonly body: string | Uint8Array | undefined;
   readonly maxRedirects: number;
   readonly signal: AbortSignal;
-  readonly preserveAuthAcrossOrigins: boolean;
 }): Promise<RawRedirectResult> {
   let currentUrl = params.startUrl;
   let currentMethod: HttpMethod = params.method;
@@ -249,7 +244,7 @@ async function executeManualRedirectFetch(params: {
       currentHeaders = omitHeaderCaseInsensitive(currentHeaders, 'content-type');
     }
 
-    if (!params.preserveAuthAcrossOrigins && !sameOrigin(currentUrl, resolvedNext)) {
+    if (!isSameOriginOrHttpsUpgrade(currentUrl, resolvedNext)) {
       currentHeaders = omitHeaderCaseInsensitive(currentHeaders, 'authorization');
     }
 
@@ -345,44 +340,31 @@ export function createNodeHttpClient(options?: NodeHttpClientOptions): HttpClien
         body: request.body,
         maxRedirects,
         signal: abortController.signal,
-        preserveAuthAcrossOrigins: false,
       });
 
       const accumulatedChain: RedirectHop[] = [...rawResult.chain];
 
       if (rawResult.response.status === 401) {
-        if (explicitAuthHeader && rawResult.finalUrl !== extracted.cleanUrl) {
-          // Cross-host redirect stripped caller's explicit Authorization -> re-attach at finalUrl
-          await rawResult.response.body?.cancel().catch(() => undefined);
-          const retryHeaders = {
-            ...omitHeaderCaseInsensitive(headers, 'authorization'),
-            Authorization: explicitAuthHeader,
-          };
-          const retry = await executeManualRedirectFetch({
-            fetchFn,
-            startUrl: rawResult.finalUrl,
-            method,
-            headers: retryHeaders,
-            body: request.body,
-            maxRedirects,
-            signal: abortController.signal,
-            preserveAuthAcrossOrigins: true,
-          });
-          accumulatedChain.push(...retry.chain);
-          rawResult = {
-            response: retry.response,
-            finalUrl: retry.finalUrl,
-            chain: accumulatedChain,
-          };
-        } else if (!explicitAuthHeader && credentials) {
-          // AntennaPod BasicAuthorizationInterceptor order: ISO-8859-1 first, then UTF-8
-          const candidates = encodeBasicAuthHeaders(credentials);
-          const challengeUrl = rawResult.finalUrl || extracted.cleanUrl;
-          for (const candidateHeader of candidates) {
+        const challengeUrl = rawResult.finalUrl || extracted.cleanUrl;
+        const downgraded = hasHttpsDowngradeInChain(
+          extracted.cleanUrl,
+          challengeUrl,
+          rawResult.chain,
+        );
+        const sameOriginChain = staysSameOriginOrHttpsUpgrade(
+          extracted.cleanUrl,
+          challengeUrl,
+          rawResult.chain,
+        );
+
+        if (explicitAuthHeader) {
+          // Caller-supplied explicit Authorization (e.g. Bearer/PAT/WebDAV) is NEVER re-attached
+          // across origins or after an HTTPS -> HTTP downgrade.
+          if (!downgraded && sameOriginChain && challengeUrl !== extracted.cleanUrl) {
             await rawResult.response.body?.cancel().catch(() => undefined);
             const retryHeaders = {
               ...omitHeaderCaseInsensitive(headers, 'authorization'),
-              Authorization: candidateHeader,
+              Authorization: explicitAuthHeader,
             };
             const retry = await executeManualRedirectFetch({
               fetchFn,
@@ -392,7 +374,6 @@ export function createNodeHttpClient(options?: NodeHttpClientOptions): HttpClien
               body: request.body,
               maxRedirects,
               signal: abortController.signal,
-              preserveAuthAcrossOrigins: true,
             });
             accumulatedChain.push(...retry.chain);
             rawResult = {
@@ -400,8 +381,62 @@ export function createNodeHttpClient(options?: NodeHttpClientOptions): HttpClien
               finalUrl: retry.finalUrl,
               chain: accumulatedChain,
             };
-            if (rawResult.response.status !== 401) {
-              break;
+          }
+        } else if (credentials) {
+          // AntennaPod paid-feed BasicAuthorizationInterceptor order: ISO-8859-1 first, then UTF-8.
+          // Block HTTPS -> HTTP downgrades unconditionally, and require `WWW-Authenticate: Basic`
+          // before retrying across origins.
+          const wwwAuth = rawResult.response.headers.get('www-authenticate') ?? undefined;
+          const canRetryBasic =
+            !downgraded && (sameOriginChain || hasBasicAuthChallenge(wwwAuth));
+          if (canRetryBasic) {
+            const candidates = encodeBasicAuthHeaders(credentials);
+            let currentTarget = challengeUrl;
+            for (let i = 0; i < candidates.length; i++) {
+              const candidateHeader = candidates[i]!;
+              await rawResult.response.body?.cancel().catch(() => undefined);
+              const retryHeaders = {
+                ...omitHeaderCaseInsensitive(headers, 'authorization'),
+                Authorization: candidateHeader,
+              };
+              const retry = await executeManualRedirectFetch({
+                fetchFn,
+                startUrl: currentTarget,
+                method,
+                headers: retryHeaders,
+                body: request.body,
+                maxRedirects,
+                signal: abortController.signal,
+              });
+              accumulatedChain.push(...retry.chain);
+              rawResult = {
+                response: retry.response,
+                finalUrl: retry.finalUrl,
+                chain: accumulatedChain,
+              };
+              if (rawResult.response.status !== 401) {
+                break;
+              }
+              if (i + 1 < candidates.length) {
+                const nextTarget = retry.finalUrl || currentTarget;
+                const attemptRedirected = retry.chain.length > 0 || nextTarget !== currentTarget;
+                if (attemptRedirected) {
+                  if (hasHttpsDowngradeInChain(extracted.cleanUrl, nextTarget, accumulatedChain)) {
+                    break;
+                  }
+                  const stillSameOrigin = staysSameOriginOrHttpsUpgrade(
+                    extracted.cleanUrl,
+                    nextTarget,
+                    accumulatedChain,
+                  );
+                  const nextWwwAuth =
+                    rawResult.response.headers.get('www-authenticate') ?? undefined;
+                  if (!stillSameOrigin && !hasBasicAuthChallenge(nextWwwAuth)) {
+                    break;
+                  }
+                }
+                currentTarget = nextTarget;
+              }
             }
           }
         }

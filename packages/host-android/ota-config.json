@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "appId": "dev.minipod.app",
-  "nativeBridgeVersion": 1,
+  "nativeBridgeVersion": 2,
   "manifestUrl": "https://github.com/codescv/minipod/releases/download/ota-latest/ota-manifest.json",
   "allowedBundleHosts": [
     "github.com",
