@@ -20,6 +20,7 @@ const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 const LIST_REFRESH_INTERVAL_MS = 24 * 60 * 60_000;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 const RATE_LIMIT_REASONS = new Set([
   'rateLimitExceeded',
@@ -195,14 +196,27 @@ export class GoogleDriveProvider implements CloudFileProvider {
       throw MiniPodError.wrap(err, 'sync-auth');
     }
 
-    const firstResp = await this.http({
-      ...req,
-      headers: {
-        ...req.headers,
-        Authorization: `Bearer ${token}`,
-        'User-Agent': this.userAgent,
-      },
-    });
+    const sendWithToken = async (bearerToken: string): Promise<HttpResponse> => {
+      const resp = await this.http({
+        ...req,
+        maxRedirects: 0,
+        headers: {
+          ...req.headers,
+          Authorization: `Bearer ${bearerToken}`,
+          'User-Agent': this.userAgent,
+        },
+      });
+      if (REDIRECT_STATUSES.has(resp.status) || resp.chain.length > 0) {
+        throw new MiniPodError(
+          'network',
+          `Google Drive request refused unexpected redirect (HTTP ${resp.status})`,
+          { details: { status: resp.status } },
+        );
+      }
+      return resp;
+    };
+
+    const firstResp = await sendWithToken(token);
 
     if (firstResp.status !== 401) {
       return firstResp;
@@ -217,14 +231,7 @@ export class GoogleDriveProvider implements CloudFileProvider {
       throw MiniPodError.wrap(err, 'sync-auth');
     }
 
-    return this.http({
-      ...req,
-      headers: {
-        ...req.headers,
-        Authorization: `Bearer ${refreshedToken}`,
-        'User-Agent': this.userAgent,
-      },
-    });
+    return sendWithToken(refreshedToken);
   }
 
   private async throwForAuthOrNetwork(resp: HttpResponse, action: string): Promise<never> {

@@ -10,6 +10,9 @@ const config: CapacitorConfig = {
     // with androidScheme 'https' Chromium would block those as mixed content.
     allowMixedContent: true,
     webContentsDebuggingEnabled: false,
+    // Keep ServiceWorker requests off WebViewLocalServer so BridgeWebViewClient
+    // local-file confinement cannot be bypassed via ServiceWorker interception.
+    resolveServiceWorkerRequests: false,
   },
   server: {
     androidScheme: 'https',

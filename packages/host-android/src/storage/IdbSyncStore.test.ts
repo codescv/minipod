@@ -13,8 +13,10 @@ import {
 import {
   AndroidSecretsStore,
   createMemoryPreferences,
+  createNativeSecretPreferences,
   openMiniPodDb,
 } from './idb';
+import { wrapNativeBridge, type MiniPodNativeBridge } from '../plugin-types';
 import { IdbSyncStore } from './IdbSyncStore';
 
 describe('IdbSyncStore & AndroidSecretsStore', () => {
@@ -48,6 +50,45 @@ describe('IdbSyncStore & AndroidSecretsStore', () => {
     const settingsRow = await db.get('settings', 'app');
     expect(JSON.stringify(settingsRow)).not.toContain('dav-pw');
     db.close();
+  });
+
+  it('createNativeSecretPreferences routes AndroidSecretsStore through MiniPod.secret* and fails closed without plaintext fallback', async () => {
+    const encryptedBacking = new Map<string, string>();
+    const bridge = wrapNativeBridge({
+      secretGet: async ({ key }: { key: string }) => ({ value: encryptedBacking.get(key) ?? null }),
+      secretSet: async ({ key, value }: { key: string; value: string }) => {
+        encryptedBacking.set(key, value);
+      },
+      secretRemove: async ({ key }: { key: string }) => {
+        encryptedBacking.delete(key);
+      },
+    } as unknown as MiniPodNativeBridge);
+
+    const store = new AndroidSecretsStore(createNativeSecretPreferences(bridge));
+    await store.saveSyncSecret({ id: 'webdav', password: 'dav-encrypted-pw' });
+    await store.saveSyncSecret({ id: 'gist', token: 'ghp_encrypted_pat' });
+    await store.setFeedCredentials('f_paid', { username: 'alice', password: 'feed-pw' });
+
+    expect(encryptedBacking.get('minipod.secret.webdav')).toBe('dav-encrypted-pw');
+    expect(encryptedBacking.get('minipod.secret.gist')).toBe('ghp_encrypted_pat');
+    expect(await store.getWebDavPassword()).toBe('dav-encrypted-pw');
+    expect(await store.getGistToken()).toBe('ghp_encrypted_pat');
+    expect(await store.getFeedCredentials('f_paid')).toEqual({
+      username: 'alice',
+      password: 'feed-pw',
+    });
+
+    await store.clearSyncSecrets();
+    expect(await store.getWebDavPassword()).toBeUndefined();
+    expect(await store.getGistToken()).toBeUndefined();
+
+    // Missing native secret methods must fail closed (reject) with zero silent fallback.
+    const unavailableBridge = wrapNativeBridge({} as unknown as MiniPodNativeBridge);
+    const unavailableStore = new AndroidSecretsStore(createNativeSecretPreferences(unavailableBridge));
+    await expect(
+      unavailableStore.saveSyncSecret({ id: 'webdav', password: 'must-fail' }),
+    ).rejects.toThrow(/MiniPod\.secretSet/);
+    await expect(unavailableStore.getGistToken()).rejects.toThrow(/MiniPod\.secretGet/);
   });
 
   it('materializes queue stubs, emits resumeHints, soft-deletes unsubscribed feeds, and excludes LOCAL folders', async () => {

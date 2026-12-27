@@ -5,6 +5,7 @@ import {
   SYNC_FILE_NAME,
   type CloudFileProvider,
   type HttpClient,
+  type HttpRequest,
   type HttpResponse,
   type ProbeResult,
   type ReadResult,
@@ -17,6 +18,29 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8');
 
 const GITHUB_API_BASE = 'https://api.github.com';
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const ALLOWED_GIST_RAW_HOSTS = new Set([
+  'gist.githubusercontent.com',
+  'raw.githubusercontent.com',
+  'api.github.com',
+]);
+
+/**
+ * Validates that a GitHub Gist `raw_url` uses `https:` on an allowed GitHub host
+ * (`gist.githubusercontent.com`, `raw.githubusercontent.com`, `api.github.com`) with default
+ * HTTPS port and no embedded userInfo credentials before attaching a `Bearer` PAT.
+ */
+export function isAllowedGitHubRawUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.port && parsed.port !== '443') return false;
+    return ALLOWED_GIST_RAW_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 
 export interface GitHubGistProviderDeps {
   readonly token: string;
@@ -124,6 +148,25 @@ export class GitHubGistProvider implements CloudFileProvider {
     };
   }
 
+  /**
+   * Sends a secret-bearing GitHub API/raw request with `maxRedirects: 0` and rejects any redirect
+   * status (`301/302/303/307/308`) or followed redirect hops while permitting `304 Not Modified`.
+   */
+  private async sendNoRedirect(req: HttpRequest): Promise<HttpResponse> {
+    const resp = await this.http({
+      ...req,
+      maxRedirects: 0,
+    });
+    if (REDIRECT_STATUSES.has(resp.status) || resp.chain.length > 0) {
+      throw new MiniPodError(
+        'network',
+        `GitHub Gist request refused unexpected redirect (HTTP ${resp.status})`,
+        { details: { status: resp.status } },
+      );
+    }
+    return resp;
+  }
+
   private extractVersionTag(resp: HttpResponse, parsed: GistResponseJson): string | null {
     // Prefer `history[0].version` (sub-second commit SHA returned on both GET and PATCH),
     // falling back to `updated_at` and normalized HTTP ETag (SYNC-P1-14).
@@ -157,7 +200,7 @@ export class GitHubGistProvider implements CloudFileProvider {
   private async discoverExistingGist(signal?: AbortSignal): Promise<string | undefined> {
     if (this.gistId || this.discoveryAttempted) return this.gistId;
 
-    const resp = await this.http({
+    const resp = await this.sendNoRedirect({
       url: `${this.apiBase}/gists?per_page=100`,
       method: 'GET',
       headers: this.authHeaders(),
@@ -240,7 +283,7 @@ export class GitHubGistProvider implements CloudFileProvider {
     if (!this.gistId) {
       try {
         // Attempt secret gist discovery first; fall back to `/gists?per_page=1` if endpoint rejects `per_page=100`
-        const resp = await this.http({
+        const resp = await this.sendNoRedirect({
           url: `${this.apiBase}/gists?per_page=100`,
           method: 'GET',
           headers: this.authHeaders(),
@@ -288,7 +331,7 @@ export class GitHubGistProvider implements CloudFileProvider {
         }
 
         // Fallback lightweight token check `/gists?per_page=1`
-        const fallbackResp = await this.http({
+        const fallbackResp = await this.sendNoRedirect({
           url: `${this.apiBase}/gists?per_page=1`,
           method: 'GET',
           headers: this.authHeaders(),
@@ -335,7 +378,7 @@ export class GitHubGistProvider implements CloudFileProvider {
       await this.discoverExistingGist(signal);
     }
     if (!this.gistId) return null;
-    const resp = await this.http({
+    const resp = await this.sendNoRedirect({
       url: `${this.apiBase}/gists/${encodeURIComponent(this.gistId)}`,
       method: 'GET',
       headers: this.authHeaders(),
@@ -380,7 +423,7 @@ export class GitHubGistProvider implements CloudFileProvider {
           : ifNoneMatch;
     }
 
-    const resp: HttpResponse = await this.http({
+    const resp: HttpResponse = await this.sendNoRedirect({
       url: `${this.apiBase}/gists/${encodeURIComponent(this.gistId)}`,
       method: 'GET',
       headers: this.authHeaders(extra),
@@ -417,7 +460,13 @@ export class GitHubGistProvider implements CloudFileProvider {
 
     let rawContent = fileEntry.content ?? '';
     if (fileEntry.truncated === true && fileEntry.raw_url) {
-      const rawResp = await this.http({
+      if (!isAllowedGitHubRawUrl(fileEntry.raw_url)) {
+        throw new MiniPodError(
+          'network',
+          'GitHub Gist raw_url rejected: untrusted host or non-HTTPS scheme',
+        );
+      }
+      const rawResp = await this.sendNoRedirect({
         url: fileEntry.raw_url,
         method: 'GET',
         headers: {
@@ -468,7 +517,7 @@ export class GitHubGistProvider implements CloudFileProvider {
       const content = await this.encodePayload(bytes);
 
       if (!this.gistId) {
-        const createResp = await this.http({
+        const createResp = await this.sendNoRedirect({
           url: `${this.apiBase}/gists`,
           method: 'POST',
           headers: this.authHeaders({ 'Content-Type': 'application/json; charset=UTF-8' }),
@@ -505,7 +554,7 @@ export class GitHubGistProvider implements CloudFileProvider {
         };
       }
 
-      const patchResp = await this.http({
+      const patchResp = await this.sendNoRedirect({
         url: `${this.apiBase}/gists/${encodeURIComponent(this.gistId)}`,
         method: 'PATCH',
         headers: this.authHeaders({ 'Content-Type': 'application/json; charset=UTF-8' }),
@@ -552,7 +601,7 @@ export class GitHubGistProvider implements CloudFileProvider {
 
   async deleteRemote(signal?: AbortSignal): Promise<void> {
     if (!this.gistId) return;
-    const resp = await this.http({
+    const resp = await this.sendNoRedirect({
       url: `${this.apiBase}/gists/${encodeURIComponent(this.gistId)}`,
       method: 'DELETE',
       headers: this.authHeaders(),

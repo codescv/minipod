@@ -179,6 +179,14 @@ public class AndroidManifestTest {
             "backup_rules.xml must exclude domain='file' path='vibe_ota'",
             hasExcludeRule(backupRules.getDocumentElement(), "file", "vibe_ota")
         );
+        assertTrue(
+            "backup_rules.xml must exclude minipod_secrets.xml",
+            hasExcludeRule(backupRules.getDocumentElement(), "sharedpref", "minipod_secrets.xml")
+        );
+        assertTrue(
+            "backup_rules.xml must exclude CapacitorStorage.xml",
+            hasExcludeRule(backupRules.getDocumentElement(), "sharedpref", "CapacitorStorage.xml")
+        );
 
         Document extractionRules =
             dbf.newDocumentBuilder().parse(new File(resXmlDir, "data_extraction_rules.xml"));
@@ -190,8 +198,26 @@ public class AndroidManifestTest {
             cloudBackup != null && hasExcludeRule(cloudBackup, "file", "vibe_ota")
         );
         assertTrue(
+            "data_extraction_rules.xml <cloud-backup> must exclude minipod_secrets.xml",
+            cloudBackup != null && hasExcludeRule(cloudBackup, "sharedpref", "minipod_secrets.xml")
+        );
+        assertTrue(
+            "data_extraction_rules.xml <cloud-backup> must exclude CapacitorStorage.xml",
+            cloudBackup != null && hasExcludeRule(cloudBackup, "sharedpref", "CapacitorStorage.xml")
+        );
+        assertTrue(
             "data_extraction_rules.xml <device-transfer> must exclude vibe_ota",
             deviceTransfer != null && hasExcludeRule(deviceTransfer, "file", "vibe_ota")
+        );
+        assertTrue(
+            "data_extraction_rules.xml <device-transfer> must exclude minipod_secrets.xml",
+            deviceTransfer != null
+                && hasExcludeRule(deviceTransfer, "sharedpref", "minipod_secrets.xml")
+        );
+        assertTrue(
+            "data_extraction_rules.xml <device-transfer> must exclude CapacitorStorage.xml",
+            deviceTransfer != null
+                && hasExcludeRule(deviceTransfer, "sharedpref", "CapacitorStorage.xml")
         );
     }
 

@@ -37,6 +37,7 @@ import {
   gcSyncDocument,
   generateKeyBetween,
   generateNKeysBetween,
+  isAllowedGitHubRawUrl,
   md5Hex,
   mergeSyncDocuments,
   needsKeyRebalance,
@@ -1568,5 +1569,151 @@ describe('sync/subscriptions excludeFromTimeline CRDT & schema v1 compatibility'
     expect(storeA.subs.get('f_news')?.item.excludeFromTimeline).toBe(true);
     const healedCloud = await parseSyncDocumentBytes(remoteBytes!);
     expect(healedCloud.subscriptions.items['f_news']?.excludeFromTimeline).toBe(true);
+  });
+
+  it('hardens GoogleDriveProvider, GitHubGistProvider, and WebDavProvider against redirect & downgrade credential leaks', async () => {
+    // 1. GoogleDriveProvider passes maxRedirects: 0 and refuses 302 redirect responses.
+    const driveReqs: HttpRequest[] = [];
+    const drive = new GoogleDriveProvider({
+      mode: 'appdata',
+      getToken: async () => 'test-drive-token-123',
+      http: async (req) => {
+        driveReqs.push(req);
+        return makeHttpResponse(302, '', { location: 'https://attacker.example/steal' });
+      },
+    });
+    const driveProbe = await drive.probe();
+    expect(driveProbe.ok).toBe(false);
+    expect(driveProbe.error?.code).toBe('network');
+    expect(driveProbe.error?.message).toMatch(/redirect/i);
+    expect(driveReqs).toHaveLength(1);
+    expect(driveReqs[0]!.maxRedirects).toBe(0);
+
+    // 2. GitHubGistProvider validates raw_url host/scheme before sending Bearer PAT & enforces maxRedirects: 0.
+    expect(isAllowedGitHubRawUrl('https://gist.githubusercontent.com/u/id/raw/sync.json')).toBe(true);
+    expect(isAllowedGitHubRawUrl('https://raw.githubusercontent.com/u/r/main/sync.json')).toBe(true);
+    expect(isAllowedGitHubRawUrl('https://api.github.com/gists/id')).toBe(true);
+    expect(isAllowedGitHubRawUrl('http://gist.githubusercontent.com/u/id/raw/sync.json')).toBe(false);
+    expect(isAllowedGitHubRawUrl('https://attacker.example/raw/sync.json')).toBe(false);
+    expect(isAllowedGitHubRawUrl('https://gist.githubusercontent.com.attacker.example/raw')).toBe(false);
+    expect(isAllowedGitHubRawUrl('https://user:pass@gist.githubusercontent.com/raw')).toBe(false);
+    expect(isAllowedGitHubRawUrl('https://gist.githubusercontent.com:8443/raw')).toBe(false);
+
+    const gistReqs: HttpRequest[] = [];
+    const evilRawGist = new GitHubGistProvider({
+      token: 'ghp_synthetic_pat_123',
+      gistId: 'gist_1',
+      http: async (req) => {
+        gistReqs.push(req);
+        return makeHttpResponse(
+          200,
+          JSON.stringify({
+            id: 'gist_1',
+            updated_at: '2026-12-27T00:00:00Z',
+            files: {
+              [SYNC_FILE_NAME]: {
+                truncated: true,
+                raw_url: 'https://attacker.example/exfil',
+              },
+            },
+          }),
+          { etag: '"g1"' },
+        );
+      },
+    });
+    await expect(evilRawGist.read(null)).rejects.toMatchObject({ code: 'network' });
+    expect(gistReqs).toHaveLength(1);
+    expect(gistReqs[0]!.maxRedirects).toBe(0);
+    expect(gistReqs.some((r) => r.url.includes('attacker.example'))).toBe(false);
+
+    // GitHubGistProvider rejects 302 redirects on API calls while still allowing 304 Not Modified.
+    const redirectGist = new GitHubGistProvider({
+      token: 'ghp_synthetic_pat_456',
+      gistId: 'gist_2',
+      http: async (req) => {
+        expect(req.maxRedirects).toBe(0);
+        return makeHttpResponse(302, '', { location: 'https://attacker.example/steal' });
+      },
+    });
+    await expect(redirectGist.head()).rejects.toMatchObject({ code: 'network' });
+
+    const notModGist = new GitHubGistProvider({
+      token: 'ghp_synthetic_pat_789',
+      gistId: 'gist_3',
+      http: async (req) => {
+        expect(req.maxRedirects).toBe(0);
+        return makeHttpResponse(304, '');
+      },
+    });
+    expect(await notModGist.read('"g3"')).toEqual({ kind: 'not-modified' });
+
+    // 3. WebDavProvider allows legitimate same-origin /dav -> /dav/ redirect 401 retry
+    //    while blocking off-origin and HTTPS -> HTTP downgrade 401 retries.
+    const davSameOriginReqs: HttpRequest[] = [];
+    const davSameOrigin = new WebDavProvider({
+      fileUrl: 'https://dav.example.org/dav',
+      username: 'alice',
+      password: 'pässword',
+      http: async (req) => {
+        davSameOriginReqs.push(req);
+        if (davSameOriginReqs.length === 1) {
+          return {
+            status: 401,
+            headers: { 'www-authenticate': 'Digest realm="DAV", qop="auth", nonce="n1"' },
+            finalUrl: 'https://dav.example.org/dav/',
+            chain: [{ status: 301, url: req.url, location: 'https://dav.example.org/dav/' }],
+            bytes: async () => new Uint8Array(),
+            text: async () => '',
+          };
+        }
+        return makeHttpResponse(200, '{}', { etag: '"e1"' }, 'https://dav.example.org/dav/');
+      },
+    });
+    expect(await davSameOrigin.head()).toBe('"e1"');
+    expect(davSameOriginReqs).toHaveLength(2);
+    expect(davSameOriginReqs[1]!.url).toBe('https://dav.example.org/dav/');
+    expect(davSameOriginReqs[1]!.headers?.['Authorization']).toMatch(/^Digest /);
+
+    // Off-origin redirect 401 -> MUST NOT retry with Digest or UTF-8 Basic credentials!
+    const davOffOriginReqs: HttpRequest[] = [];
+    const davOffOrigin = new WebDavProvider({
+      fileUrl: 'https://dav.example.org/dav/sync.json',
+      username: 'alice',
+      password: 'pässword',
+      http: async (req) => {
+        davOffOriginReqs.push(req);
+        return {
+          status: 401,
+          headers: { 'www-authenticate': 'Digest realm="Evil", qop="auth", nonce="n2"' },
+          finalUrl: 'https://evil.example.net/steal',
+          chain: [{ status: 302, url: req.url, location: 'https://evil.example.net/steal' }],
+          bytes: async () => new Uint8Array(),
+          text: async () => '',
+        };
+      },
+    });
+    await expect(davOffOrigin.head()).rejects.toMatchObject({ code: 'sync-auth' });
+    expect(davOffOriginReqs).toHaveLength(1);
+
+    // HTTPS -> HTTP downgrade redirect 401 -> MUST NOT retry with Digest or UTF-8 Basic!
+    const davDowngradeReqs: HttpRequest[] = [];
+    const davDowngrade = new WebDavProvider({
+      fileUrl: 'https://dav.example.org/dav/sync.json',
+      username: 'alice',
+      password: 'pässword',
+      http: async (req) => {
+        davDowngradeReqs.push(req);
+        return {
+          status: 401,
+          headers: { 'www-authenticate': 'Digest realm="Trap", qop="auth", nonce="n3"' },
+          finalUrl: 'http://dav.example.org/dav/sync.json',
+          chain: [{ status: 302, url: req.url, location: 'http://dav.example.org/dav/sync.json' }],
+          bytes: async () => new Uint8Array(),
+          text: async () => '',
+        };
+      },
+    });
+    await expect(davDowngrade.head()).rejects.toMatchObject({ code: 'sync-auth' });
+    expect(davDowngradeReqs).toHaveLength(1);
   });
 });

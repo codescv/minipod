@@ -363,6 +363,16 @@ export interface MiniPodPlugin {
     clearGoogleAccount?(): Promise<void>;
   };
 
+  /**
+   * Encrypted native secret store (`MiniPodPlugin.secretGet/secretSet/secretRemove` backed by
+   * Android Keystore AES-256-GCM / iOS ThisDeviceOnly Keychain) with zero plaintext fallback.
+   */
+  readonly secrets?: {
+    get(opts: { readonly key: string }): Promise<{ readonly value: string | null }>;
+    set(opts: { readonly key: string; readonly value: string }): Promise<void>;
+    remove(opts: { readonly key: string }): Promise<void>;
+  };
+
   openExternal(opts: { readonly url: string }): Promise<void>;
   /** Native Agent Feedback email with optional image attachment and/or diagnostic logs. */
   sendFeedbackEmail?(opts: NativeFeedbackEmailOptions): Promise<NativeFeedbackEmailResult | void>;
@@ -419,6 +429,10 @@ export interface MiniPodNativeBridge {
   authStatus(): Promise<{ available: boolean }>;
   authGoogleSignIn(opts: GoogleSignInOptions): Promise<GoogleSignInResult>;
   authClearGoogleAccount?(): Promise<void>;
+
+  secretGet?(opts: { key: string }): Promise<{ value: string | null }>;
+  secretSet?(opts: { key: string; value: string }): Promise<void>;
+  secretRemove?(opts: { key: string }): Promise<void>;
 
   openExternal(opts: { url: string }): Promise<void>;
   sendFeedbackEmail(opts: NativeFeedbackEmailOptions): Promise<NativeFeedbackEmailResult | void>;
@@ -524,6 +538,21 @@ export function wrapNativeBridge(bridge: MiniPodNativeBridge): MiniPodPlugin {
         typeof bridge.authClearGoogleAccount === 'function'
           ? trackBridgeCall('authClearGoogleAccount', () => bridge.authClearGoogleAccount!())
           : Promise.resolve(),
+    },
+
+    secrets: {
+      get: (opts) =>
+        typeof bridge.secretGet === 'function'
+          ? trackBridgeCall('secretGet', () => bridge.secretGet!(opts))
+          : Promise.reject(new Error('Native encrypted secret store (MiniPod.secretGet) is unavailable')),
+      set: (opts) =>
+        typeof bridge.secretSet === 'function'
+          ? trackBridgeCall('secretSet', () => bridge.secretSet!(opts))
+          : Promise.reject(new Error('Native encrypted secret store (MiniPod.secretSet) is unavailable')),
+      remove: (opts) =>
+        typeof bridge.secretRemove === 'function'
+          ? trackBridgeCall('secretRemove', () => bridge.secretRemove!(opts))
+          : Promise.reject(new Error('Native encrypted secret store (MiniPod.secretRemove) is unavailable')),
     },
 
     openExternal: (opts) => trackBridgeCall('openExternal', () => bridge.openExternal(opts)),

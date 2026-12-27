@@ -95,6 +95,109 @@ describe('http/basicAuth', () => {
     );
     expect(BasicAuth.parseRealm('Basic realm=MembersOnly')).toBe('MembersOnly');
   });
+
+  it('blocks HTTPS -> HTTP downgrade on 401 retry even for paid-feed Basic Auth', async () => {
+    const seenRequests: HttpRequest[] = [];
+    const mockHttp: HttpClient = async (req) => {
+      seenRequests.push(req);
+      return makeResponse(401, 'Unauthorized', {
+        headers: { 'www-authenticate': 'Basic realm="Trap"' },
+        finalUrl: 'http://cdn.example.net/feed.xml',
+        chain: [{ status: 302, url: req.url, location: 'http://cdn.example.net/feed.xml' }],
+      });
+    };
+
+    const resp = await fetchWithBasicAuth(mockHttp, {
+      url: 'https://paid.example.com/feed.xml',
+      auth: { username: 'alice', password: 'secret-password' },
+    });
+
+    expect(resp.status).toBe(401);
+    expect(seenRequests).toHaveLength(1);
+    expect(seenRequests[0]!.headers?.['Authorization']).toBeUndefined();
+  });
+
+  it('blocks cross-origin Basic Auth retry when destination does not send WWW-Authenticate: Basic', async () => {
+    const seenRequests: HttpRequest[] = [];
+    const mockHttp: HttpClient = async (req) => {
+      seenRequests.push(req);
+      return makeResponse(401, 'Unauthorized', {
+        headers: { 'www-authenticate': 'Bearer realm="api"' },
+        finalUrl: 'https://other.example.net/feed.xml',
+        chain: [{ status: 302, url: req.url, location: 'https://other.example.net/feed.xml' }],
+      });
+    };
+
+    const resp = await fetchWithBasicAuth(mockHttp, {
+      url: 'https://paid.example.com/feed.xml',
+      auth: { username: 'alice', password: 'secret-password' },
+    });
+
+    expect(resp.status).toBe(401);
+    expect(seenRequests).toHaveLength(1);
+  });
+
+  it('never re-attaches explicit Authorization headers cross-origin or on HTTPS downgrade', async () => {
+    // 1. Cross-origin 401 with Bearer token -> never re-attached.
+    const crossReqs: HttpRequest[] = [];
+    const crossResp = await fetchWithBasicAuth(
+      async (req) => {
+        crossReqs.push(req);
+        return makeResponse(401, 'Unauthorized', {
+          headers: { 'www-authenticate': 'Basic realm="Trap"' },
+          finalUrl: 'https://evil.example.net/steal',
+          chain: [{ status: 302, url: req.url, location: 'https://evil.example.net/steal' }],
+        });
+      },
+      {
+        url: 'https://api.example.com/sync',
+        headers: { Authorization: 'Bearer test-token-123' },
+      },
+    );
+    expect(crossResp.status).toBe(401);
+    expect(crossReqs).toHaveLength(1);
+
+    // 2. Same-host HTTPS -> HTTP downgrade with Bearer token -> never re-attached.
+    const downgradeReqs: HttpRequest[] = [];
+    const downgradeResp = await fetchWithBasicAuth(
+      async (req) => {
+        downgradeReqs.push(req);
+        return makeResponse(401, 'Unauthorized', {
+          finalUrl: 'http://api.example.com/sync',
+          chain: [{ status: 302, url: req.url, location: 'http://api.example.com/sync' }],
+        });
+      },
+      {
+        url: 'https://api.example.com/sync',
+        headers: { Authorization: 'Bearer test-token-456' },
+      },
+    );
+    expect(downgradeResp.status).toBe(401);
+    expect(downgradeReqs).toHaveLength(1);
+
+    // 3. Same-origin path redirect -> safely re-attaches explicit Authorization.
+    const sameOriginReqs: HttpRequest[] = [];
+    const sameOriginResp = await fetchWithBasicAuth(
+      async (req) => {
+        sameOriginReqs.push(req);
+        if (sameOriginReqs.length === 1) {
+          return makeResponse(401, 'Unauthorized', {
+            finalUrl: 'https://dav.example.com/dav/',
+            chain: [{ status: 301, url: req.url, location: 'https://dav.example.com/dav/' }],
+          });
+        }
+        return makeResponse(200, 'ok', { finalUrl: 'https://dav.example.com/dav/' });
+      },
+      {
+        url: 'https://dav.example.com/dav',
+        headers: { Authorization: 'Bearer test-token-789' },
+      },
+    );
+    expect(sameOriginResp.status).toBe(200);
+    expect(sameOriginReqs).toHaveLength(2);
+    expect(sameOriginReqs[1]!.url).toBe('https://dav.example.com/dav/');
+    expect(sameOriginReqs[1]!.headers?.['Authorization']).toBe('Bearer test-token-789');
+  });
 });
 
 describe('http/redirectRecorder', () => {

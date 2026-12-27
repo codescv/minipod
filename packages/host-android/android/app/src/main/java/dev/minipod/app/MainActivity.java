@@ -13,6 +13,8 @@ import android.os.SystemClock;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.ServiceWorkerClient;
+import android.webkit.ServiceWorkerController;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -63,7 +65,7 @@ import okhttp3.ResponseBody;
  */
 public class MainActivity extends BridgeActivity {
     private static final int REQ_POST_NOTIFICATIONS = 1001;
-    private static final String ARTWORK_USER_AGENT = "Podcasts/0.1.61";
+    private static final String ARTWORK_USER_AGENT = "Podcasts/0.1.62";
     private static final OkHttpClient ARTWORK_HTTP_CLIENT = new OkHttpClient.Builder()
         .followRedirects(true)
         .followSslRedirects(true)
@@ -104,6 +106,9 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(Bundle savedInstanceState) {
         CrashLogRecorder.install(getApplicationContext(), MiniPodDiagLog.shared());
         MiniPodDiagLog.shared().record("APP", "MainActivity onCreate");
+        // Override Capacitor's built-in `WebView` plugin before super.onCreate so JS cannot
+        // redirect WebViewLocalServer to arbitrary directories or inspect vibe_ota paths.
+        registerPlugin(LockedWebViewPlugin.class);
         registerPlugin(MiniPodPlugin.class);
         registerPlugin(MiniPodOtaPlugin.class);
 
@@ -246,6 +251,7 @@ public class MainActivity extends BridgeActivity {
                         return super.shouldInterceptRequest(view, request);
                     }
                 });
+                installServiceWorkerGuard();
                 webView.postDelayed(this::syncSafeAreaCssVars, 150);
                 webView.postDelayed(this::syncSafeAreaCssVars, 600);
             }
@@ -378,6 +384,30 @@ public class MainActivity extends BridgeActivity {
             ));
         } else {
             moveTaskToBack(true);
+        }
+    }
+
+    private void installServiceWorkerGuard() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
+            return;
+        }
+        try {
+            ServiceWorkerController.getInstance().setServiceWorkerClient(
+                new ServiceWorkerClient() {
+                    @Override
+                    public WebResourceResponse shouldInterceptRequest(WebResourceRequest request) {
+                        WebResourceResponse blocked = interceptDisallowedLocalRequest(request);
+                        if (blocked != null) {
+                            return blocked;
+                        }
+                        // ServiceWorker local-server interception is disabled; never delegate to
+                        // WebViewLocalServer directly.
+                        return null;
+                    }
+                }
+            );
+        } catch (Throwable ignored) {
+            // Defensive guard for WebView implementations lacking ServiceWorkerController.
         }
     }
 
