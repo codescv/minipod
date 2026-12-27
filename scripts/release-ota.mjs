@@ -25,7 +25,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_PRIVATE_KEY = path.join(homedir(), '.config', 'vibe-ota', 'minipod-ota-private.pem');
 const DEFAULT_REPO = 'codescv/minipod';
 const DEFAULT_TAG = 'ota-latest';
-const KEEP_RECENT_ZIPS = 5;
+const KEEP_RECENT_ZIPS = 3;
 const SEMVER_RE = /^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const MAX_BUNDLE_BYTES = 50 * 1024 * 1024;
 const MAX_ENTRY_COUNT = 2000;
@@ -297,9 +297,9 @@ function publishToGitHub({ repo, tag, zipPath, zipName, manifestPath, webVersion
         repo,
         '--prerelease',
         '--title',
-        'MiniPod Web OTA Channel',
+        tag,
         '--notes',
-        'Signed web asset bundles for silent next-launch OTA updates. Managed by scripts/release-ota.mjs.',
+        `version ${tag}`,
       ],
       { stdio: 'inherit' },
     );
