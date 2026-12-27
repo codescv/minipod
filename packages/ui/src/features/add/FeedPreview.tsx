@@ -27,6 +27,7 @@ import { useRowGestures } from '../../hooks/useRowGestures';
 import { useHost } from '../../host/HostContext';
 import { useHostEvents } from '../../host/useHostEvents';
 import { useLocale, useT } from '../../i18n';
+import { ERROR_SNACKBAR_DURATION_MS, extractErrorMessage } from '../../lib/errors';
 import { formatHumanDuration, formatShortDate, stripHtmlToText } from '../../lib/format';
 import { deriveEpisodeKey } from '../../lib/identity';
 import { usePlayerState } from '../../player/usePlayer';
@@ -55,10 +56,26 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [choiceError, setChoiceError] = useState<string | null>(null);
+  const [subscribeError, setSubscribeError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedChoiceUrl, setSelectedChoiceUrl] = useState(choices?.items[0]?.url ?? '');
+  const [resolvingBareUrl, setResolvingBareUrl] = useState(false);
   const [busy, setBusy] = useState(false);
   const [descExpanded, setDescExpanded] = useState(false);
   const [queuedKeys, setQueuedKeys] = useState<ReadonlySet<EpisodeKey>>(() => new Set());
+  const actionInFlightRef = useRef(false);
+  const routeSessionRef = useRef(0);
+  const mountedRef = useRef(true);
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const previewEpisodeCount = preview?.parsed.episodes.length ?? 0;
   const {
     limit: displayLimit,
@@ -87,6 +104,20 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
   });
 
   useEffect(() => {
+    routeSessionRef.current += 1;
+    setSubscribeError(null);
+    setChoiceError(null);
+    setLoadError(null);
+    setAuthError(null);
+  }, [url, preview?.previewId, authChallenge?.url, choices?.pageUrl]);
+
+  useEffect(() => {
+    setUsername('');
+    setPassword('');
+    setAuthError(null);
+  }, [authChallenge?.url]);
+
+  useEffect(() => {
     if (choices?.items[0]) {
       setSelectedChoiceUrl(choices.items[0].url);
     }
@@ -94,9 +125,13 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
 
   // If navigated with only a bare URL, resolve it automatically
   useEffect(() => {
-    if (preview || authChallenge || choices) return;
+    if (preview || authChallenge || choices) {
+      setResolvingBareUrl(false);
+      return;
+    }
     let alive = true;
-    setBusy(true);
+    setResolvingBareUrl(true);
+    setLoadError(null);
     void host.feeds
       .preview(url)
       .then((res) => {
@@ -119,10 +154,14 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
         }
       })
       .catch((err) => {
-        if (alive) showSnackbar(err instanceof Error ? err.message : String(err));
+        if (alive) {
+          const msg = extractErrorMessage(err, tRef.current('preview.openFeedFailed'));
+          setLoadError(msg);
+          showSnackbar(msg, { tone: 'error', durationMs: ERROR_SNACKBAR_DURATION_MS });
+        }
       })
       .finally(() => {
-        if (alive) setBusy(false);
+        if (alive) setResolvingBareUrl(false);
       });
     return () => {
       alive = false;
@@ -130,14 +169,18 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
   }, [url, preview, authChallenge, choices, host, replaceFeedPreview]);
 
   const handleAuthRetry = async () => {
-    if (!authChallenge || !username.trim() || busy) return;
+    if (!authChallenge || !username.trim() || actionInFlightRef.current) return;
+    const session = routeSessionRef.current;
+    actionInFlightRef.current = true;
     setBusy(true);
     setAuthError(null);
     try {
       const creds = { username: username.trim(), password };
       const res = await host.feeds.preview(authChallenge.url, creds);
+      if (!mountedRef.current || session !== routeSessionRef.current) return;
       if (res.kind === 'feed') {
         await host.feeds.setCredentials(res.preview.feedKey, creds).catch(() => undefined);
+        if (!mountedRef.current || session !== routeSessionRef.current) return;
         replaceFeedPreview({ url: res.preview.url, preview: res.preview });
       } else if (res.kind === 'auth-required') {
         setAuthError(t('preview.authTitle'));
@@ -148,17 +191,24 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
         });
       }
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && session === routeSessionRef.current) {
+        setAuthError(extractErrorMessage(err, t('preview.openFeedFailed')));
+      }
     } finally {
-      setBusy(false);
+      actionInFlightRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleOpenChoice = async () => {
-    if (!selectedChoiceUrl || busy) return;
+    if (!selectedChoiceUrl || actionInFlightRef.current) return;
+    const session = routeSessionRef.current;
+    actionInFlightRef.current = true;
     setBusy(true);
+    setChoiceError(null);
     try {
       const res = await host.feeds.preview(selectedChoiceUrl);
+      if (!mountedRef.current || session !== routeSessionRef.current) return;
       if (res.kind === 'feed') {
         replaceFeedPreview({ url: res.preview.url, preview: res.preview });
       } else if (res.kind === 'auth-required') {
@@ -169,24 +219,48 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
             ...(res.realm !== undefined ? { realm: res.realm } : {}),
           },
         });
+      } else if (res.kind === 'choices') {
+        replaceFeedPreview({
+          url: res.pageUrl,
+          choices: { pageUrl: res.pageUrl, items: res.choices },
+        });
+      }
+    } catch (err) {
+      const msg = extractErrorMessage(err, t('preview.openFeedFailed'));
+      if (mountedRef.current && session === routeSessionRef.current) {
+        setChoiceError(msg);
+        showSnackbar(msg, { tone: 'error', durationMs: ERROR_SNACKBAR_DURATION_MS });
       }
     } finally {
-      setBusy(false);
+      actionInFlightRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleSubscribe = async () => {
-    if (!preview || busy) return;
+    if (!preview || actionInFlightRef.current) return;
     if (preview.alreadySubscribed) {
       openPodcastDetail(preview.feedKey);
       return;
     }
+    const session = routeSessionRef.current;
+    actionInFlightRef.current = true;
     setBusy(true);
+    setSubscribeError(null);
     try {
       const feed = await host.feeds.subscribe(preview.previewId);
-      openPodcastDetail(feed.feedKey);
+      if (mountedRef.current && session === routeSessionRef.current) {
+        openPodcastDetail(feed.feedKey);
+      }
+    } catch (err) {
+      const msg = extractErrorMessage(err, t('preview.subscribeFailed'));
+      if (mountedRef.current && session === routeSessionRef.current) {
+        setSubscribeError(msg);
+        showSnackbar(msg, { tone: 'error', durationMs: ERROR_SNACKBAR_DURATION_MS });
+      }
     } finally {
-      setBusy(false);
+      actionInFlightRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -226,7 +300,7 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
             {t('preview.authHint')}
           </div>
           {authError && (
-            <div style={{ color: 'var(--md-sys-color-error)', font: 'var(--md-sys-typescale-label-medium)' }} data-testid="preview-auth-error">
+            <div className="m-error-banner" role="alert" data-testid="preview-auth-error">
               {authError}
             </div>
           )}
@@ -237,7 +311,10 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
               type="text"
               data-testid="preview-auth-username"
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                if (authError) setAuthError(null);
+              }}
             />
           </label>
           <label className="m-field">
@@ -247,7 +324,10 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
               type="password"
               data-testid="preview-auth-password"
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (authError) setAuthError(null);
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
@@ -283,6 +363,11 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
           <div style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('preview.choicesHint')}
           </div>
+          {choiceError && (
+            <div className="m-error-banner" role="alert" data-testid="preview-choice-error">
+              {choiceError}
+            </div>
+          )}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             {choices.items.map((item, idx) => (
               <label
@@ -305,8 +390,13 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
                   type="radio"
                   name="feed-choice"
                   checked={selectedChoiceUrl === item.url}
+                  disabled={busy}
                   data-testid={`preview-choice-radio-${idx}`}
-                  onChange={() => setSelectedChoiceUrl(item.url)}
+                  onChange={() => {
+                    if (actionInFlightRef.current) return;
+                    setSelectedChoiceUrl(item.url);
+                    setChoiceError(null);
+                  }}
                 />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ font: 'var(--md-sys-typescale-title-small)' }}>
@@ -383,6 +473,12 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
             </div>
           </section>
 
+          {subscribeError && (
+            <div className="m-error-banner" role="alert" data-testid="preview-subscribe-error">
+              {subscribeError}
+            </div>
+          )}
+
           {plainDesc && (
             <p
               className={cx('m-feed-hero__desc', !descExpanded && 'is-clamped')}
@@ -429,8 +525,14 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
         </>
       )}
 
-      {busy && !preview && !authChallenge && !choices && (
+      {resolvingBareUrl && !preview && !authChallenge && !choices && (
         <div className="m-empty">{t('common.loading')}</div>
+      )}
+
+      {!resolvingBareUrl && loadError && !preview && !authChallenge && !choices && (
+        <div className="m-error-banner" role="alert" data-testid="preview-load-error">
+          {loadError}
+        </div>
       )}
     </div>
   );
@@ -491,7 +593,10 @@ const PreviewEpisodeRow = memo(function PreviewEpisodeRow({
       await onQueueChanged();
       // v0.1.40: silent — no pop-up snackbar when adding to the queue head.
     } catch (err) {
-      showSnackbar(err instanceof Error ? err.message : String(err));
+      showSnackbar(extractErrorMessage(err, t('preview.openFeedFailed')), {
+        tone: 'error',
+        durationMs: ERROR_SNACKBAR_DURATION_MS,
+      });
     }
   };
 
@@ -507,15 +612,25 @@ const PreviewEpisodeRow = memo(function PreviewEpisodeRow({
         setInlineUndo(false);
       }, INLINE_UNDO_DURATION_MS);
     } catch (err) {
-      showSnackbar(err instanceof Error ? err.message : String(err));
+      showSnackbar(extractErrorMessage(err, t('preview.openFeedFailed')), {
+        tone: 'error',
+        durationMs: ERROR_SNACKBAR_DURATION_MS,
+      });
     }
   };
 
   const handleRunInlineUndo = async () => {
     clearInlineUndoTimer();
     setInlineUndo(false);
-    await host.queue.remove(epKey);
-    await onQueueChanged();
+    try {
+      await host.queue.remove(epKey);
+      await onQueueChanged();
+    } catch (err) {
+      showSnackbar(extractErrorMessage(err, t('preview.openFeedFailed')), {
+        tone: 'error',
+        durationMs: ERROR_SNACKBAR_DURATION_MS,
+      });
+    }
   };
 
   const handleToggleQueue = async () => {
@@ -528,7 +643,10 @@ const PreviewEpisodeRow = memo(function PreviewEpisodeRow({
       }
       await onQueueChanged();
     } catch (err) {
-      showSnackbar(err instanceof Error ? err.message : String(err));
+      showSnackbar(extractErrorMessage(err, t('preview.openFeedFailed')), {
+        tone: 'error',
+        durationMs: ERROR_SNACKBAR_DURATION_MS,
+      });
     }
   };
 

@@ -261,4 +261,202 @@ test.describe('@discovery-and-add Discovery, Top Charts, Federated Search & Feed
       await context.close();
     }
   });
+
+  test('prevents same-frame duplicate submits and surfaces backend errors across FeedPreview, LocalFolderDialog, and OpmlImport on desktop and mobile', async ({
+    browser,
+    baseURL,
+  }) => {
+    for (const preset of ['desktop', 'mobile'] as const) {
+      const { context, page, errors, unexpectedExternalUrls } = await openPresetPage(
+        browser,
+        preset,
+        '/',
+        baseURL,
+        preset === 'mobile' ? 'dark' : 'light',
+      );
+      try {
+        // Instrument MockPlatformHost to count calls, simulate slow in-flight requests, and inject one-shot failures
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __minipodDevHost: {
+              feeds: {
+                subscribe: (id: string) => Promise<unknown>;
+                addLocalFolder: (input: unknown) => Promise<unknown>;
+                subscribeMany: (urls: readonly string[]) => Promise<unknown>;
+              };
+            };
+            __scoutTest: {
+              subscribeCalls: number;
+              localCalls: number;
+              opmlCalls: number;
+              failNextSubscribe: boolean;
+              failNextLocal: boolean;
+              failNextOpml: boolean;
+            };
+          };
+          const host = w.__minipodDevHost;
+          const state = {
+            subscribeCalls: 0,
+            localCalls: 0,
+            opmlCalls: 0,
+            failNextSubscribe: true,
+            failNextLocal: true,
+            failNextOpml: true,
+          };
+          w.__scoutTest = state;
+
+          const origSub = host.feeds.subscribe.bind(host.feeds);
+          host.feeds.subscribe = async (id: string) => {
+            state.subscribeCalls += 1;
+            await new Promise((r) => setTimeout(r, 80));
+            if (state.failNextSubscribe) {
+              state.failNextSubscribe = false;
+              throw new Error('Subscribe network unavailable');
+            }
+            return origSub(id);
+          };
+
+          const origLocal = host.feeds.addLocalFolder.bind(host.feeds);
+          host.feeds.addLocalFolder = async (input: unknown) => {
+            state.localCalls += 1;
+            await new Promise((r) => setTimeout(r, 80));
+            if (state.failNextLocal) {
+              state.failNextLocal = false;
+              throw new Error('Local folder permission denied');
+            }
+            return origLocal(input);
+          };
+
+          const origSubMany = host.feeds.subscribeMany.bind(host.feeds);
+          host.feeds.subscribeMany = async (urls: readonly string[]) => {
+            state.opmlCalls += 1;
+            await new Promise((r) => setTimeout(r, 80));
+            if (state.failNextOpml) {
+              state.failNextOpml = false;
+              throw new Error('OPML import backend rejected');
+            }
+            return origSubMany(urls);
+          };
+        });
+
+        const openAdd = async () => {
+          const fabId = preset === 'desktop' ? 'nav-rail-add-fab' : 'subs-add-fab';
+          await page.getByTestId(fabId).click();
+          await expect(page.getByTestId('add-search-screen')).toBeVisible();
+        };
+
+        // 1. FeedPreview: same-frame double click -> 1 failed call -> inline alert + snackbar -> retry succeeds with 1 call
+        await openAdd();
+        await page.getByTestId('add-search-input').fill('https://feeds.example.org/e2e-lock-show.xml');
+        await page.getByTestId('add-open-url-btn').click();
+        await expect(page.getByTestId('preview-subscribe-btn')).toBeVisible();
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="preview-subscribe-btn"]');
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('preview-subscribe-error')).toContainText('Subscribe network unavailable');
+        await expect(page.getByTestId('preview-subscribe-btn')).toBeEnabled();
+        await assertNoHorizontalOverflow(page, `preview subscribe error ${preset}`);
+
+        const subCallsAfterFail = await page.evaluate(
+          () => (window as unknown as { __scoutTest: { subscribeCalls: number } }).__scoutTest.subscribeCalls,
+        );
+        expect(subCallsAfterFail).toBe(1);
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="preview-subscribe-btn"]');
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('podcast-detail-screen')).toBeVisible();
+        const subCallsAfterRetry = await page.evaluate(
+          () => (window as unknown as { __scoutTest: { subscribeCalls: number } }).__scoutTest.subscribeCalls,
+        );
+        expect(subCallsAfterRetry).toBe(2);
+
+        // Return directly to Add screen (subscribe replaces preview in back stack)
+        await page.getByTestId('detail-back-btn').click();
+        await expect(page.getByTestId('add-search-screen')).toBeVisible();
+
+        // 2. LocalFolderDialog: same-frame double click -> 1 failed call -> alert -> retry succeeds
+        await page.getByTestId('add-overflow-btn').click();
+        await page.getByTestId('add-menu-local-folder').click();
+        await expect(page.getByTestId('local-folder-dialog')).toBeVisible();
+        await page.getByTestId('local-folder-path-input').fill('/home/listener/e2e-audio');
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="local-folder-submit-btn"]');
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('local-folder-error')).toContainText('Local folder permission denied');
+        await expect(page.getByTestId('local-folder-submit-btn')).toBeEnabled();
+        await assertNoHorizontalOverflow(page, `local folder error ${preset}`);
+
+        const localCallsAfterFail = await page.evaluate(
+          () => (window as unknown as { __scoutTest: { localCalls: number } }).__scoutTest.localCalls,
+        );
+        expect(localCallsAfterFail).toBe(1);
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="local-folder-submit-btn"]');
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('podcast-detail-screen')).toBeVisible();
+        const localCallsAfterRetry = await page.evaluate(
+          () => (window as unknown as { __scoutTest: { localCalls: number } }).__scoutTest.localCalls,
+        );
+        expect(localCallsAfterRetry).toBe(2);
+
+        // Return directly to Add screen for OPML import
+        await page.getByTestId('detail-back-btn').click();
+        await expect(page.getByTestId('add-search-screen')).toBeVisible();
+
+        // 3. OpmlImport: same-frame double click -> 1 failed call -> alert -> retry succeeds
+        await page.getByTestId('add-overflow-btn').click();
+        await page.getByTestId('add-menu-import-opml').click();
+        await expect(page.getByTestId('opml-import-dialog')).toBeVisible();
+        await page
+          .getByTestId('opml-xml-textarea')
+          .fill(
+            '<?xml version="1.0"?><opml version="2.0"><body><outline text="E2E OPML" xmlUrl="https://feeds.example.org/e2e-opml.xml" /></body></opml>',
+          );
+        await page.getByTestId('opml-parse-btn').click();
+        await expect(page.getByTestId('opml-confirm-import-btn')).toBeVisible();
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="opml-confirm-import-btn"]');
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('opml-error')).toContainText('OPML import backend rejected');
+        await expect(page.getByTestId('opml-confirm-import-btn')).toBeEnabled();
+        await assertNoHorizontalOverflow(page, `opml import error ${preset}`);
+
+        const opmlCallsAfterFail = await page.evaluate(
+          () => (window as unknown as { __scoutTest: { opmlCalls: number } }).__scoutTest.opmlCalls,
+        );
+        expect(opmlCallsAfterFail).toBe(1);
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="opml-confirm-import-btn"]');
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('opml-import-dialog')).toHaveCount(0);
+        const opmlCallsAfterRetry = await page.evaluate(
+          () => (window as unknown as { __scoutTest: { opmlCalls: number } }).__scoutTest.opmlCalls,
+        );
+        expect(opmlCallsAfterRetry).toBe(2);
+
+        expect(unexpectedExternalUrls).toEqual([]);
+        errors.assertZeroErrors(`sync locks & error feedback (${preset})`);
+      } finally {
+        await context.close();
+      }
+    }
+  });
 });

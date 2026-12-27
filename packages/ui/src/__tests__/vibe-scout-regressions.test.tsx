@@ -1,11 +1,32 @@
-import { fireEvent, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SearchResult } from '@minipod/core';
+import { openOpmlImportWithXml } from '../features/add/OpmlImport';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { extractErrorMessage } from '../lib/errors';
+import { useSnackbarStore } from '../stores/snackbar';
 import { renderMiniPod } from './test-helpers';
+
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function clickTwiceSameFrame(el: HTMLElement): void {
+  act(() => {
+    el.click();
+    el.click();
+  });
+}
 
 describe('Vibe Scout regressions: IME Escape, clipboard fallback, discovery hierarchy, and clean chapters', () => {
   afterEach(() => {
+    useSnackbarStore.getState().clear();
     vi.restoreAllMocks();
   });
 
@@ -317,5 +338,400 @@ describe('Vibe Scout regressions: IME Escape, clipboard fallback, discovery hier
     expect(screen.getByTestId('chapter-item-1')).toHaveTextContent('Hybrid Logical Clocks Explained');
     expect(chaptersList).not.toHaveTextContent(/\b(PSC|PI_JSON|ID3|VORBIS|MP4)\b/);
     expect(chaptersList.querySelectorAll('.m-pill-badge')).toHaveLength(0);
+  });
+
+  it('extractErrorMessage redacts credentials/tokens before truncating, skips stack-frame lines, and falls back on empty errors', () => {
+    expect(extractErrorMessage(new Error('Network offline\n    at foo.ts:1:1'), 'Fallback')).toBe(
+      'Network offline',
+    );
+    expect(extractErrorMessage(new Error('  at fetchFeed (http.ts:42:11)\n  at main.ts:1:1'), 'Fallback')).toBe(
+      'Fallback',
+    );
+    expect(
+      extractErrorMessage(
+        new Error('Failed fetching https://alice:supersecret@private.example/feed.xml?api_key=abc123456'),
+        'Fallback',
+      ),
+    ).not.toContain('supersecret');
+    expect(
+      extractErrorMessage(
+        new Error('Failed fetching https://alice:supersecret@private.example/feed.xml?api_key=abc123456'),
+        'Fallback',
+      ),
+    ).not.toContain('abc123456');
+    expect(extractErrorMessage(new Error('   '), 'Fallback')).toBe('Fallback');
+    expect(extractErrorMessage(null, 'Fallback')).toBe('Fallback');
+    expect(extractErrorMessage('Permission denied', 'Fallback')).toBe('Permission denied');
+    const longMsg = 'x'.repeat(300);
+    const clamped = extractErrorMessage(new Error(longMsg), 'Fallback');
+    expect(clamped.length).toBeLessThanOrEqual(240);
+    expect(clamped.endsWith('…')).toBe(true);
+  });
+
+  it('blocks same-frame double clicks via synchronous ref locks across FeedPreview, LocalFolderDialog, OpmlImport, and CloudSyncSetup', async () => {
+    const { host } = renderMiniPod({ width: 1200 });
+    await screen.findByText('Syntax & Signal');
+
+    // 1. FeedPreview: same-frame double click on Subscribe fires host.feeds.subscribe strictly once
+    const origSubscribe = host.feeds.subscribe.bind(host.feeds);
+    const subGate = createDeferred<void>();
+    const subSpy = vi.spyOn(host.feeds, 'subscribe').mockImplementation(async (previewId) => {
+      await subGate.promise;
+      return origSubscribe(previewId);
+    });
+
+    fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+    fireEvent.change(await screen.findByTestId('add-search-input'), {
+      target: { value: 'https://feeds.example.org/double-click-show.xml' },
+    });
+    fireEvent.click(await screen.findByTestId('add-open-url-btn'));
+    const subscribeBtn = await screen.findByTestId('preview-subscribe-btn');
+
+    clickTwiceSameFrame(subscribeBtn);
+    expect(subSpy).toHaveBeenCalledTimes(1);
+    expect(subscribeBtn).toBeDisabled();
+
+    subGate.resolve();
+    expect(await screen.findByTestId('podcast-detail-screen')).toBeInTheDocument();
+    subSpy.mockRestore();
+
+    // 2. LocalFolderDialog: same-frame double click on Add fires host.feeds.addLocalFolder strictly once
+    const origAddLocal = host.feeds.addLocalFolder.bind(host.feeds);
+    const localGate = createDeferred<void>();
+    const localSpy = vi.spyOn(host.feeds, 'addLocalFolder').mockImplementation(async (input) => {
+      await localGate.promise;
+      return origAddLocal(input);
+    });
+
+    fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+    fireEvent.click(await screen.findByTestId('add-overflow-btn'));
+    fireEvent.click(screen.getByTestId('add-menu-local-folder'));
+    expect(await screen.findByTestId('local-folder-dialog')).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId('local-folder-path-input'), {
+      target: { value: '/home/listener/double-click-folder' },
+    });
+    const localSubmitBtn = screen.getByTestId('local-folder-submit-btn');
+
+    clickTwiceSameFrame(localSubmitBtn);
+    expect(localSpy).toHaveBeenCalledTimes(1);
+    expect(localSubmitBtn).toBeDisabled();
+
+    localGate.resolve();
+    expect(await screen.findByTestId('podcast-detail-screen')).toBeInTheDocument();
+    localSpy.mockRestore();
+
+    // 3. OpmlImport: same-frame double click on Parse and Import fires importOpml / subscribeMany strictly once
+    const origImportOpml = host.feeds.importOpml.bind(host.feeds);
+    const parseGate = createDeferred<void>();
+    const parseSpy = vi.spyOn(host.feeds, 'importOpml').mockImplementation(async (xml) => {
+      await parseGate.promise;
+      return origImportOpml(xml);
+    });
+    const origSubMany = host.feeds.subscribeMany.bind(host.feeds);
+    const importGate = createDeferred<void>();
+    const subManySpy = vi.spyOn(host.feeds, 'subscribeMany').mockImplementation(async (urls) => {
+      await importGate.promise;
+      return origSubMany(urls);
+    });
+
+    fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+    fireEvent.click(await screen.findByTestId('add-overflow-btn'));
+    fireEvent.click(screen.getByTestId('add-menu-import-opml'));
+    expect(await screen.findByTestId('opml-import-dialog')).toBeInTheDocument();
+    const opmlXml = `<?xml version="1.0"?><opml version="2.0"><body>
+      <outline text="Sync Lock Pod" xmlUrl="https://feeds.example.org/sync-lock-pod.xml" />
+    </body></opml>`;
+    fireEvent.change(screen.getByTestId('opml-xml-textarea'), { target: { value: opmlXml } });
+
+    const parseBtn = screen.getByTestId('opml-parse-btn');
+    clickTwiceSameFrame(parseBtn);
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+    parseGate.resolve();
+
+    const confirmImportBtn = await screen.findByTestId('opml-confirm-import-btn');
+    clickTwiceSameFrame(confirmImportBtn);
+    expect(subManySpy).toHaveBeenCalledTimes(1);
+    expect(confirmImportBtn).toBeDisabled();
+
+    importGate.resolve();
+    await waitFor(() => {
+      expect(screen.queryByTestId('opml-import-dialog')).not.toBeInTheDocument();
+    });
+    parseSpy.mockRestore();
+    subManySpy.mockRestore();
+
+    // 4. CloudSyncSetup: same-frame double click on Save (local folder, WebDAV, Gist, Drive) fires configure strictly once
+    fireEvent.click(screen.getByTestId('nav-rail-settings'));
+    fireEvent.click(await screen.findByTestId('settings-row-provider'));
+    expect(await screen.findByTestId('cloud-sync-screen')).toBeInTheDocument();
+
+    const origConfigure = host.sync.configure.bind(host.sync);
+    const localSyncGate = createDeferred<void>();
+    const configureSpy = vi
+      .spyOn(host.sync, 'configure')
+      .mockImplementation(async (cfg, secret) => {
+        await localSyncGate.promise;
+        return origConfigure(cfg, secret);
+      });
+
+    fireEvent.click(screen.getByTestId('sync-radio-cloud-folder'));
+    fireEvent.change(await screen.findByTestId('sync-local-folder-input'), {
+      target: { value: '/home/listener/Dropbox/MiniPod' },
+    });
+    const localSyncSaveBtn = screen.getByTestId('sync-local-folder-save-btn');
+    clickTwiceSameFrame(localSyncSaveBtn);
+    expect(configureSpy).toHaveBeenCalledTimes(1);
+    expect(localSyncSaveBtn).toBeDisabled();
+
+    localSyncGate.resolve();
+    await waitFor(() => {
+      expect(localSyncSaveBtn).not.toBeDisabled();
+    });
+
+    // Also verify WebDAV same-frame double click
+    const webdavGate = createDeferred<void>();
+    configureSpy.mockImplementationOnce(async (cfg, secret) => {
+      await webdavGate.promise;
+      return origConfigure(cfg, secret);
+    });
+    fireEvent.click(screen.getByTestId('sync-radio-webdav'));
+    fireEvent.change(await screen.findByTestId('sync-webdav-url'), {
+      target: { value: 'https://cloud.example.org/dav/minipod.json' },
+    });
+    fireEvent.change(screen.getByTestId('sync-webdav-username'), { target: { value: 'alice' } });
+    fireEvent.change(screen.getByTestId('sync-webdav-password'), { target: { value: 'pw' } });
+    const webdavSaveBtn = screen.getByTestId('sync-webdav-save-btn');
+    clickTwiceSameFrame(webdavSaveBtn);
+    expect(configureSpy).toHaveBeenCalledTimes(2);
+    expect(webdavSaveBtn).toBeDisabled();
+    webdavGate.resolve();
+    await waitFor(() => {
+      expect(webdavSaveBtn).not.toBeDisabled();
+    });
+
+    // Also verify Sync Now and Disconnect same-frame double click
+    const origSyncNow = host.sync.syncNow.bind(host.sync);
+    const syncNowGate = createDeferred<void>();
+    const syncNowSpy = vi.spyOn(host.sync, 'syncNow').mockImplementation(async () => {
+      await syncNowGate.promise;
+      return origSyncNow();
+    });
+    const syncNowBtn = await screen.findByTestId('sync-setup-sync-now-btn');
+    clickTwiceSameFrame(syncNowBtn);
+    expect(syncNowSpy).toHaveBeenCalledTimes(1);
+    syncNowGate.resolve();
+    await waitFor(() => {
+      expect(syncNowBtn).not.toBeDisabled();
+    });
+    syncNowSpy.mockRestore();
+
+    const origDisconnect = host.sync.disconnect.bind(host.sync);
+    const disconnectGate = createDeferred<void>();
+    const disconnectSpy = vi.spyOn(host.sync, 'disconnect').mockImplementation(async () => {
+      await disconnectGate.promise;
+      return origDisconnect();
+    });
+    const disconnectBtn = screen.getByTestId('sync-setup-disconnect-btn');
+    clickTwiceSameFrame(disconnectBtn);
+    expect(disconnectSpy).toHaveBeenCalledTimes(1);
+    disconnectGate.resolve();
+    await waitFor(() => {
+      expect(screen.queryByTestId('sync-setup-disconnect-btn')).not.toBeInTheDocument();
+    });
+    disconnectSpy.mockRestore();
+    configureSpy.mockRestore();
+  });
+
+  it('catches backend failures, exits loading state, surfaces inline alert + error snackbar, and allows retry in FeedPreview, LocalFolderDialog, and OpmlImport', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const { host } = renderMiniPod({ width: 1200 });
+      await screen.findByText('Syntax & Signal');
+
+      // 1. FeedPreview subscribe failure -> exits loading, shows inline alert + error snackbar, retry succeeds
+      const origSubscribe = host.feeds.subscribe.bind(host.feeds);
+      const subSpy = vi
+        .spyOn(host.feeds, 'subscribe')
+        .mockRejectedValueOnce(new Error('Network timeout while subscribing'))
+        .mockImplementationOnce((previewId) => origSubscribe(previewId));
+
+      fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+      fireEvent.change(await screen.findByTestId('add-search-input'), {
+        target: { value: 'https://feeds.example.org/retry-show.xml' },
+      });
+      fireEvent.click(await screen.findByTestId('add-open-url-btn'));
+
+      const subscribeBtn = await screen.findByTestId('preview-subscribe-btn');
+      fireEvent.click(subscribeBtn);
+
+      const subErr = await screen.findByTestId('preview-subscribe-error');
+      expect(subErr).toHaveAttribute('role', 'alert');
+      expect(subErr).toHaveTextContent('Network timeout while subscribing');
+      expect(subscribeBtn).not.toBeDisabled();
+      const subSnack = await screen.findByTestId('snackbar');
+      expect(subSnack).toHaveAttribute('data-tone', 'error');
+      expect(subSnack).toHaveTextContent('Network timeout while subscribing');
+
+      // Retry succeeds cleanly
+      act(() => useSnackbarStore.getState().clear());
+      fireEvent.click(subscribeBtn);
+      expect(await screen.findByTestId('podcast-detail-screen')).toBeInTheDocument();
+      subSpy.mockRestore();
+
+      // 2. LocalFolderDialog failure -> keeps dialog open, exits loading, shows alert + error snackbar, retry succeeds
+      const origAddLocal = host.feeds.addLocalFolder.bind(host.feeds);
+      const localSpy = vi
+        .spyOn(host.feeds, 'addLocalFolder')
+        .mockRejectedValueOnce(new Error('Permission denied for folder'))
+        .mockImplementationOnce((input) => origAddLocal(input));
+
+      fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+      fireEvent.click(await screen.findByTestId('add-overflow-btn'));
+      fireEvent.click(screen.getByTestId('add-menu-local-folder'));
+      expect(await screen.findByTestId('local-folder-dialog')).toBeInTheDocument();
+      fireEvent.change(screen.getByTestId('local-folder-path-input'), {
+        target: { value: '/restricted/folder' },
+      });
+      const localSubmitBtn = screen.getByTestId('local-folder-submit-btn');
+      fireEvent.click(localSubmitBtn);
+
+      const localErr = await screen.findByTestId('local-folder-error');
+      expect(localErr).toHaveAttribute('role', 'alert');
+      expect(localErr).toHaveTextContent('Permission denied for folder');
+      expect(screen.getByTestId('local-folder-dialog')).toBeInTheDocument();
+      expect(localSubmitBtn).not.toBeDisabled();
+      const localSnack = await screen.findByTestId('snackbar');
+      expect(localSnack).toHaveAttribute('data-tone', 'error');
+      expect(localSnack).toHaveTextContent('Permission denied for folder');
+
+      // Retry succeeds cleanly
+      act(() => useSnackbarStore.getState().clear());
+      fireEvent.click(localSubmitBtn);
+      expect(await screen.findByTestId('podcast-detail-screen')).toBeInTheDocument();
+      localSpy.mockRestore();
+
+      // 3. OpmlImport parse + subscribeMany failure -> keeps dialog open, exits loading, shows alert + error snackbar, retry succeeds
+      const origImportOpml = host.feeds.importOpml.bind(host.feeds);
+      const parseSpy = vi
+        .spyOn(host.feeds, 'importOpml')
+        .mockRejectedValueOnce(new Error('Malformed OPML XML'))
+        .mockImplementationOnce((raw) => origImportOpml(raw));
+      const origSubMany = host.feeds.subscribeMany.bind(host.feeds);
+      const subManySpy = vi
+        .spyOn(host.feeds, 'subscribeMany')
+        .mockRejectedValueOnce(new Error('Storage quota exceeded'))
+        .mockImplementationOnce((urls) => origSubMany(urls));
+
+      fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+      fireEvent.click(await screen.findByTestId('add-overflow-btn'));
+      fireEvent.click(screen.getByTestId('add-menu-import-opml'));
+      expect(await screen.findByTestId('opml-import-dialog')).toBeInTheDocument();
+
+      const validOpml = `<?xml version="1.0"?><opml version="2.0"><body>
+        <outline text="Retry OPML Show" xmlUrl="https://feeds.example.org/retry-opml.xml" />
+      </body></opml>`;
+      fireEvent.change(screen.getByTestId('opml-xml-textarea'), { target: { value: validOpml } });
+      fireEvent.click(screen.getByTestId('opml-parse-btn'));
+
+      const parseErr = await screen.findByTestId('opml-error');
+      expect(parseErr).toHaveAttribute('role', 'alert');
+      expect(parseErr).toHaveTextContent('Malformed OPML XML');
+      expect(screen.getByTestId('opml-parse-btn')).not.toBeDisabled();
+
+      // Retry parse -> succeeds -> now test subscribeMany failure
+      act(() => useSnackbarStore.getState().clear());
+      fireEvent.click(screen.getByTestId('opml-parse-btn'));
+      const importBtn = await screen.findByTestId('opml-confirm-import-btn');
+      expect(screen.queryByTestId('opml-error')).not.toBeInTheDocument();
+
+      fireEvent.click(importBtn);
+      const importErr = await screen.findByTestId('opml-error');
+      expect(importErr).toHaveAttribute('role', 'alert');
+      expect(importErr).toHaveTextContent('Storage quota exceeded');
+      expect(screen.getByTestId('opml-import-dialog')).toBeInTheDocument();
+      expect(importBtn).not.toBeDisabled();
+      const importSnack = await screen.findByTestId('snackbar');
+      expect(importSnack).toHaveAttribute('data-tone', 'error');
+      expect(importSnack).toHaveTextContent('Storage quota exceeded');
+
+      // Retry import -> succeeds and closes dialog
+      act(() => useSnackbarStore.getState().clear());
+      fireEvent.click(importBtn);
+      await waitFor(() => {
+        expect(screen.queryByTestId('opml-import-dialog')).not.toBeInTheDocument();
+      });
+
+      parseSpy.mockRestore();
+      subManySpy.mockRestore();
+
+      // 4. Preloaded OPML (`openOpmlImportWithXml`) parses without self-invalidating sessionRef,
+      // and resolved per-feed `subscribeMany` failures (all-failed & partial-failed) surface inline + snackbar errors
+      const preloadedXml = `<?xml version="1.0"?><opml version="2.0"><body>
+        <outline text="Preloaded One" xmlUrl="https://feeds.example.org/preloaded-1.xml" />
+        <outline text="Preloaded Two" xmlUrl="https://feeds.example.org/preloaded-2.xml" />
+      </body></opml>`;
+      const partialSpy = vi
+        .spyOn(host.feeds, 'subscribeMany')
+        .mockResolvedValueOnce({
+          added: 0,
+          failed: [
+            {
+              url: 'https://feeds.example.org/preloaded-1.xml',
+              error: { code: 'network', message: 'DNS lookup failed' },
+            },
+            {
+              url: 'https://feeds.example.org/preloaded-2.xml',
+              error: { code: 'network', message: 'DNS lookup failed' },
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          added: 1,
+          failed: [
+            {
+              url: 'https://feeds.example.org/preloaded-2.xml',
+              error: { code: 'network', message: 'HTTP 503 upstream error' },
+            },
+          ],
+        })
+        .mockResolvedValueOnce({ added: 1, failed: [] });
+
+      act(() => {
+        openOpmlImportWithXml(preloadedXml);
+      });
+      expect(await screen.findByText('Preloaded One')).toBeInTheDocument();
+      expect(screen.getByText('Preloaded Two')).toBeInTheDocument();
+
+      // All-failed resolved result keeps dialog open and shows error banner
+      fireEvent.click(screen.getByTestId('opml-confirm-import-btn'));
+      expect(await screen.findByTestId('opml-error')).toHaveTextContent('DNS lookup failed');
+      expect(screen.getByTestId('opml-import-dialog')).toBeInTheDocument();
+
+      // Partial-failed resolved result narrows selection to the 1 remaining failed feed and shows error banner
+      act(() => useSnackbarStore.getState().clear());
+      fireEvent.click(screen.getByTestId('opml-confirm-import-btn'));
+      expect(await screen.findByTestId('opml-error')).toHaveTextContent('HTTP 503 upstream error');
+      expect(screen.getByTestId('opml-confirm-import-btn')).toHaveTextContent('(1)');
+
+      // Final retry imports the remaining failed feed and closes dialog
+      act(() => useSnackbarStore.getState().clear());
+      fireEvent.click(screen.getByTestId('opml-confirm-import-btn'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('opml-import-dialog')).not.toBeInTheDocument();
+      });
+      expect(partialSpy).toHaveBeenLastCalledWith(['https://feeds.example.org/preloaded-2.xml']);
+      partialSpy.mockRestore();
+
+      // Flush microtasks to guarantee zero unhandled rejections escaped
+      await new Promise((r) => setTimeout(r, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 });

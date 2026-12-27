@@ -141,6 +141,8 @@ export const ja: Messages = {
   'preview.choicesTitle': 'フィードを選択',
   'preview.choicesHint': 'このウェブサイトで複数の RSS/Atom フィードが見つかりました：',
   'preview.openSelected': '選択したフィードを開く',
+  'preview.subscribeFailed': 'ポッドキャストを登録できませんでした。もう一度お試しください。',
+  'preview.openFeedFailed': '選択したフィードを開けませんでした。もう一度お試しください。',
 
   'opml.title': 'OPML をインポート',
   'opml.chooseFile': 'OPML / XML ファイルを選択',
@@ -152,6 +154,10 @@ export const ja: Messages = {
   'opml.importedSnack': '{added} 件の登録番組をインポートしました',
   'opml.exportedSnack': 'OPML ファイルをエクスポートしました',
   'opml.empty': 'OPML 内に有効な RSS フィードが見つかりませんでした。',
+  'opml.parseFailed': 'OPML リストを解析できませんでした。ファイル内容を確認して再試行してください。',
+  'opml.importFailed': '選択した登録番組をインポートできませんでした。もう一度お試しください。',
+  'opml.importPartialFailed': '{added} 件インポートしましたが、{failed} 件失敗しました：{reason}',
+  'opml.importMultipleFailed': '{failed} 件のインポートに失敗しました：{reason}',
 
   'local.title': 'ローカルフォルダを追加',
   'local.hint': 'ローカルフォルダ内の音声・動画ファイルを仮想フィードとして登録します（この端末専用、同期対象外）。',
@@ -161,6 +167,7 @@ export const ja: Messages = {
   'local.browse': 'フォルダを参照',
   'local.parentDir': '上のフォルダ',
   'local.add': 'フォルダを追加',
+  'local.addFailed': 'ローカルフォルダを追加できませんでした。パスまたは権限を確認して再試行してください。',
 
   'queue.title': 'キュー',
   'queue.headerMeta': 'キュー · {count} 件 · {duration}',
@@ -334,4 +341,5 @@ export const ja: Messages = {
   'sync.disconnect': '接続を解除',
   'sync.resetRemote': 'クラウドデータを削除',
   'sync.resetConfirm': 'クラウド上の同期ファイルを削除しますか？端末内の登録番組と再生履歴はそのまま残ります。',
+  'sync.actionFailed': 'クラウド同期操作に失敗しました。接続または設定を確認して再試行してください。',
 };

@@ -101,6 +101,10 @@
     --md-sys-color-on-secondary: #21323e;
     --md-sys-color-secondary-container: #384955;
     --md-sys-color-on-secondary-container: #d2e5f4;
+    --md-sys-color-error: #ffb4ab;
+    --md-sys-color-on-error: #690005;
+    --md-sys-color-error-container: #93000a;
+    --md-sys-color-on-error-container: #ffdad6;
     --md-sys-color-background: #1c2024;
     --md-sys-color-on-background: #dfe3e7;
     --md-sys-color-surface: #1c2024;
@@ -1662,6 +1666,16 @@ textarea,
   color: var(--md-sys-color-on-surface-variant);
 }
 
+.m-error-banner {
+  padding: 10px 12px;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+  font: var(--md-sys-typescale-body-small);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .m-scrim {
   position: fixed;
   inset: 0;
@@ -1789,6 +1803,15 @@ textarea,
   box-shadow: var(--md-sys-elevation-3);
 }
 
+.m-snackbar[data-tone='error'] {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
+.m-snackbar[data-tone='error'] .m-snackbar__action {
+  color: var(--md-sys-color-error);
+}
+
 .m-shell--mobile ~ .m-snackbar {
   bottom: calc(84px + var(--m-safe-bottom));
 }
@@ -1799,6 +1822,8 @@ textarea,
 
 .m-snackbar__text {
   flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font: var(--md-sys-typescale-body-medium);
 }
 

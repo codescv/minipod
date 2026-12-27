@@ -77,4 +77,85 @@ test.describe('@settings-and-sync Settings, Cloud Sync, Agent Feedback & Light/D
       await context.close();
     }
   });
+
+  test('blocks same-frame double submit on CloudSyncSetup and renders error banner cleanly in light and dark themes', async ({
+    browser,
+    baseURL,
+  }) => {
+    const { context, page, errors, unexpectedExternalUrls } = await openPresetPage(
+      browser,
+      'desktop',
+      '/',
+      baseURL,
+      'light',
+    );
+    try {
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __minipodDevHost: {
+            sync: {
+              configure: (cfg: unknown, secret?: unknown) => Promise<unknown>;
+            };
+          };
+          __syncTest: { calls: number; failNext: boolean };
+        };
+        const host = w.__minipodDevHost;
+        w.__syncTest = { calls: 0, failNext: true };
+        const origConfigure = host.sync.configure.bind(host.sync);
+        host.sync.configure = async (cfg: unknown, secret?: unknown) => {
+          w.__syncTest.calls += 1;
+          await new Promise((r) => setTimeout(r, 80));
+          if (w.__syncTest.failNext) {
+            w.__syncTest.failNext = false;
+            throw new Error('Sync folder is read-only');
+          }
+          return origConfigure(cfg, secret);
+        };
+      });
+
+      await page.getByTestId('nav-rail-settings').click();
+      await page.getByTestId('settings-row-provider').click();
+      await expect(page.getByTestId('cloud-sync-screen')).toBeVisible();
+
+      await page.getByTestId('sync-radio-cloud-folder').click();
+      await page.getByTestId('sync-local-folder-input').fill('/home/listener/CloudSync');
+
+      await page.evaluate(() => {
+        const btn = document.querySelector<HTMLButtonElement>('[data-testid="sync-local-folder-save-btn"]');
+        btn?.click();
+        btn?.click();
+      });
+
+      await expect(page.getByTestId('sync-setup-error')).toContainText('Sync folder is read-only');
+      await expect(page.getByTestId('sync-local-folder-save-btn')).toBeEnabled();
+      const callsAfterFail = await page.evaluate(
+        () => (window as unknown as { __syncTest: { calls: number } }).__syncTest.calls,
+      );
+      expect(callsAfterFail).toBe(1);
+      await assertNoHorizontalOverflow(page, 'cloud sync error light');
+
+      // Verify error banner remains clean in dark mode
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      await assertNoHorizontalOverflow(page, 'cloud sync error dark');
+
+      // Retry with same-frame double click -> succeeds with exactly 1 additional call
+      await page.evaluate(() => {
+        const btn = document.querySelector<HTMLButtonElement>('[data-testid="sync-local-folder-save-btn"]');
+        btn?.click();
+        btn?.click();
+      });
+      await expect(page.getByTestId('sync-setup-sync-now-btn')).toBeVisible();
+      await expect(page.getByTestId('sync-setup-error')).toHaveCount(0);
+      const callsAfterRetry = await page.evaluate(
+        () => (window as unknown as { __syncTest: { calls: number } }).__syncTest.calls,
+      );
+      expect(callsAfterRetry).toBe(2);
+
+      expect(unexpectedExternalUrls).toEqual([]);
+      errors.assertZeroErrors('cloud sync double-submit lock');
+    } finally {
+      await context.close();
+    }
+  });
 });

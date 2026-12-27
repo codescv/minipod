@@ -976,7 +976,7 @@ export function SnackbarHost() {
         icon="close"
         label={t('common.dismiss')}
         onClick={() => dismiss(head.id)}
-        style={{ width: 36, height: 36, color: 'var(--md-sys-color-inverse-on-surface)' }}
+        style={{ width: 36, height: 36, color: 'inherit' }}
       />
     </div>
   );

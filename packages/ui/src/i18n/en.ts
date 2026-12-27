@@ -141,6 +141,8 @@ export const en: Messages = {
   'preview.choicesTitle': 'Which feed?',
   'preview.choicesHint': 'Multiple RSS/Atom feeds were found on this website:',
   'preview.openSelected': 'Open feed',
+  'preview.subscribeFailed': 'Could not subscribe to this podcast. Please try again.',
+  'preview.openFeedFailed': 'Could not open the selected feed. Please try again.',
 
   'opml.title': 'Import OPML',
   'opml.chooseFile': 'Choose OPML / XML file',
@@ -152,6 +154,10 @@ export const en: Messages = {
   'opml.importedSnack': 'Imported {added} subscriptions',
   'opml.exportedSnack': 'Exported OPML subscriptions',
   'opml.empty': 'No valid RSS outlines found in OPML.',
+  'opml.parseFailed': 'Could not parse OPML list. Check the file content and try again.',
+  'opml.importFailed': 'Could not import selected subscriptions. Please try again.',
+  'opml.importPartialFailed': 'Imported {added} subscription(s), {failed} failed: {reason}',
+  'opml.importMultipleFailed': 'Failed to import {failed} subscription(s): {reason}',
 
   'local.title': 'Add local folder',
   'local.hint': 'Subscribe to a local folder of audio/video files as a virtual feed (device-local, not synced).',
@@ -161,6 +167,7 @@ export const en: Messages = {
   'local.browse': 'Browse folders',
   'local.parentDir': 'Parent folder',
   'local.add': 'Add folder',
+  'local.addFailed': 'Could not add local folder. Check the path or permissions and try again.',
 
   'queue.title': 'Queue',
   'queue.headerMeta': 'Queue · {count} episodes · {duration}',
@@ -334,4 +341,5 @@ export const en: Messages = {
   'sync.disconnect': 'Disconnect',
   'sync.resetRemote': 'Delete cloud data',
   'sync.resetConfirm': 'Delete the remote cloud sync file? Local subscriptions and progress stay intact.',
+  'sync.actionFailed': 'Cloud sync action failed. Check your connection or settings and try again.',
 };

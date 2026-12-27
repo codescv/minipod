@@ -139,6 +139,8 @@ export const zhCN = {
   'preview.choicesTitle': '选择订阅源',
   'preview.choicesHint': '在该网页发现了多个 RSS/Atom 订阅源，请选择一个：',
   'preview.openSelected': '打开所选订阅源',
+  'preview.subscribeFailed': '订阅播客失败，请稍后重试',
+  'preview.openFeedFailed': '无法打开所选订阅源，请稍后重试',
 
   'opml.title': '导入 OPML',
   'opml.chooseFile': '选择 OPML / XML 文件',
@@ -150,6 +152,10 @@ export const zhCN = {
   'opml.importedSnack': '已导入 {added} 个订阅',
   'opml.exportedSnack': '已导出 OPML 文件',
   'opml.empty': '未在文件中找到有效的 RSS 订阅源。',
+  'opml.parseFailed': '解析 OPML 清单失败，请检查文件内容后重试',
+  'opml.importFailed': '导入订阅清单失败，请稍后重试',
+  'opml.importPartialFailed': '已导入 {added} 个订阅，另有 {failed} 个失败：{reason}',
+  'opml.importMultipleFailed': '{failed} 个订阅导入失败：{reason}',
 
   'local.title': '添加本地文件夹',
   'local.hint': '将文件夹中的音频/视频文件作为本地虚拟播客订阅（仅限本机，不参与云同步）。',
@@ -159,6 +165,7 @@ export const zhCN = {
   'local.browse': '浏览目录',
   'local.parentDir': '上级目录',
   'local.add': '添加文件夹',
+  'local.addFailed': '添加本地文件夹失败，请检查路径或权限后重试',
 
   'queue.title': '队列',
   'queue.headerMeta': '队列 · {count} 集 · {duration}',
@@ -332,6 +339,7 @@ export const zhCN = {
   'sync.disconnect': '断开连接',
   'sync.resetRemote': '清除云端数据',
   'sync.resetConfirm': '确定清除云端同步文件吗？本地订阅与进度不会被删除。',
+  'sync.actionFailed': '云同步操作失败，请检查网络或配置后重试',
 } as const;
 
 export type MessageKey = keyof typeof zhCN;
