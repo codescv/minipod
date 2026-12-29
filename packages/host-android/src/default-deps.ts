@@ -18,7 +18,7 @@ import {
 } from './storage/idb';
 
 /** Bumped automatically by `scripts/bump-version.mjs` when packaging APKs. */
-export const version = '0.1.64';
+export const version = '0.1.65';
 
 export interface CapacitorHostDeps {
   readonly plugin: MiniPodPlugin;
@@ -28,7 +28,7 @@ export interface CapacitorHostDeps {
   readonly appVersion: string;
   readonly osLabel: string;
   readonly defaultDeviceName: string;
-  /** Native shell flavour (`ios` = `//experimental/users/chii/ios/minipod` WKWebView host). */
+  /** Native shell flavour (`ios` = `packages/host-ios` WKWebView host). */
   readonly runtime?: 'android' | 'ios';
   readonly podcastIndexKeys?: PodcastIndexKeys;
   readonly schedulerHost: SyncSchedulerHost;

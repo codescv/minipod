@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
- * Automatically increments the patch version (e.g. 0.1.0 -> 0.1.1) and Android
- * `versionCode` across the monorepo whenever an Android APK is packaged (or when
- * invoked directly with `node scripts/bump-version.mjs [explicitVersion]`).
+ * Automatically increments the patch version (e.g. 0.1.0 -> 0.1.1), Android
+ * `versionCode`, and iOS `CURRENT_PROJECT_VERSION` across the monorepo whenever
+ * an Android APK is packaged (or when invoked directly with
+ * `node scripts/bump-version.mjs [explicitVersion]`).
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -88,5 +89,21 @@ patchIfExists('packages/host-android/android/app/build.gradle', (gradle) =>
     })
     .replace(/versionName\s+"[^"]+"/, `versionName "${nextVersion}"`),
 );
+patchIfExists('packages/host-ios/Config/MiniPod.xcconfig', (xc) =>
+  xc
+    .replace(/^MARKETING_VERSION\s*=.*/m, `MARKETING_VERSION = ${nextVersion}`)
+    .replace(/^CURRENT_PROJECT_VERSION\s*=.*/m, `CURRENT_PROJECT_VERSION = ${nextVersionCode}`),
+);
+patchIfExists('packages/host-ios/MiniPod/Kit/Capacitor/CapacitorCorePlugins.swift', (src) =>
+  src
+    .replace(/public static let fallbackVersion = "[^"]+"/, `public static let fallbackVersion = "${nextVersion}"`)
+    .replace(/public static let fallbackBuild = "[^"]+"/, `public static let fallbackBuild = "${nextVersionCode}"`),
+);
+patchIfExists('packages/host-ios/MiniPod/Kit/Core/MiniPodArtworkCache.swift', (src) =>
+  src.replace(
+    /(CFBundleShortVersionString[\s\S]{0,160}?\?\? ")[0-9]+\.[0-9]+\.[0-9]+("\)\s*\n\s*: ")[0-9]+\.[0-9]+\.[0-9]+(")/,
+    `$1${nextVersion}$2${nextVersion}$3`,
+  ),
+);
 
-console.log(`[bump-version] ${oldVersion} -> ${nextVersion} (Android versionCode ${nextVersionCode})`);
+console.log(`[bump-version] ${oldVersion} -> ${nextVersion} (Android versionCode / iOS build ${nextVersionCode})`);

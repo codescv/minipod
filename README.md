@@ -63,8 +63,10 @@ minipod/
     │                        #   UpdateBanner, HtmlAudioEngine, MockPlatformHost, EN + zh-CN + JA i18n
     ├── host-node/           # @minipod/host-node — Loopback Hono server (127.0.0.1), node:sqlite,
     │                        #   HTTP 206 Range media proxy, SSE events, sync & PC self-updater
-    └── host-android/        # @minipod/host-android — Capacitor 8 Android app, IndexedDB store,
-                             #   MiniPodPlugin.java (OkHttp/SAF/APK installer) & Media3 PlaybackService
+    ├── host-android/        # @minipod/host-android — Capacitor 8 Android app, IndexedDB store,
+    │                        #   MiniPodPlugin.java (OkHttp/SAF/APK installer) & Media3 PlaybackService
+    └── host-ios/            # Self-contained Xcode 16+ project (Swift 6, iOS 17+) running the same
+                             #   web bundle with AVPlayer, downloads, OAuth, and silent Web OTA
 ```
 
 ---
@@ -158,6 +160,19 @@ cd packages/host-android/android && ./gradlew assembleDebug
 - `MainActivity.java` — Registers `MiniPodPlugin`, configures WebView mixed-content image loading (`MIXED_CONTENT_ALWAYS_ALLOW`), intercepts remote artwork and `/api/image-proxy` requests with a native persistent disk cache (`getCacheDir()/artwork-cache`, per-hash lock deduplication, OkHttp `User-Agent: Podcasts/0.1.31`), requests Android 13+ `POST_NOTIFICATIONS` permission, handles hardware back navigation (`window.__minipodHandleBack()`), forwards `itpc://` / `pcast://` / `feed://` / `antennapod-subscribe://` intents, and resumes pending APK updates (`MiniPodPlugin.resumePendingApkInstall`) when returning from Android's unknown-sources settings screen.
 - `MiniPodPlugin.java` & `EpisodeDownloadService.java` (`EpisodeDownloadManager.java`, `DownloadQueue.java`, `RetryingDownload.java`, `DownloadRetryPolicy.java`, `DownloadTransfer.java`, `DownloadHttpOpener.java`, `DownloadForegroundPolicy.java`, `DownloadResultStore.java`, `DownloadCancelToken.java`) — Native CORS-free HTTP/Range client (`redirect: manual` hop recorder), process-wide **3-slot FIFO episode download engine** (`MAX_CONCURRENT_DOWNLOADS = 3`, single-flight per-episode deduplication, atomic `cancelDownload` / `cancelAllDownloads`, automatic exponential-backoff HTTP `206` Range `.part` retries honoring `Retry-After` and network handovers, `416 Range Not Satisfiable` clean restart, and `DownloadResultStore` terminal journal reconciliation across WebView background freeze / cold reconnect), Android 14–17 (`targetSdk 36`) `dataSync` Foreground Service (`EpisodeDownloadService`, low-importance channel `minipod_downloads` ID `1002`, `StartGate` coalescing + unconditional `startForeground` & `onTimeout` safety, bounded renewed `PARTIAL_WAKE_LOCK` + `WifiLock` released immediately when idle), Android SAF directory & cloud document picker (`pickFolder`, `listFolder`, `statFile`, `readFileRange`, `writeFileAtomic`, `safPickSyncFile`, `safStat`, `safRead`, `safWrite` via `ContentResolver.openOutputStream` `"wt"`/`"rwt"` for local & cloud `DocumentsProvider` compatibility), direct Android Google OAuth 2.0 token flow (`AccountManager.newChooseAccountIntent` + `GoogleAuthUtil.getToken` with `SharedPreferences` `google_account_email` & `accountHint` persistence, deterministic keystore `SHA-1: f5d0cccfda49440bbb5422cb880fc8c68166a654`, and Google Drive SAF `DocumentsProvider` fallback without requiring a client ID string resource check), signed APK auto-downloader/installer (`downloadAndInstallApk`, `installApkFile` via `FileProvider` `dev.minipod.app.fileprovider`), and playback bridge.
 - `PlaybackService.java` (`LockScreenControls.java`, `LockScreenNotificationProvider.java`, `GraceAwareNotificationProvider.java`, `LockScreenSessionPlayer.java`, `PlaybackForegroundPolicy.java`, `PlaybackResumption.java`) — Foreground `MediaSessionService` (`android:stopWithTask="false"`) + `androidx.media3.session.MediaButtonReceiver` backed by `androidx.media3:media3-exoplayer` + `media3-extractor` (`1.5.1`, `DefaultExtractorsFactory` constant-bitrate seeking enabled for CBR MP3/AAC podcasts, `onTimelineChanged` stream duration discovery) with registered `MediaSession` (`addSession`), bootstrap `startForeground` (`FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK`), 10-minute paused foreground grace (`PAUSED_FOREGROUND_GRACE_MS` with late-artwork foreground preservation), `onPlaybackResumption` + persisted queue (`KEY_LAST_QUEUE`) for System UI media card & headless headset/Bluetooth Play resumption across service/process restarts, background continuation across `onTaskRemoved`, primary lock-screen & notification Rewind `-10s` / Play-Pause / Fast-Forward `+30s` controls (`ICON_SKIP_BACK_10` / `ICON_SKIP_FORWARD_30`, paused & unprepared track seeking, Bluetooth/headset media-key seeking, and `minipod_playback.xml` checkpoint sync), audio focus, becoming-noisy pause, gapless queue auto-advance, and native sleep timer.
+
+---
+
+## Building the iOS App (`packages/host-ios`)
+
+`packages/host-ios` contains a self-contained single-target Xcode 16+ project (Swift 6, iOS 17+,
+zero SPM/CocoaPods dependencies) that runs the exact same web bundle as Android inside a
+Capacitor-compatible `WKWebView` bridge. See [`packages/host-ios/README.md`](packages/host-ios/README.md).
+
+```bash
+pnpm ios:prepare
+open packages/host-ios/MiniPod.xcodeproj   # or: APPLE_TEAM_ID=<TEAM> pnpm build:ipa
+```
 
 ---
 

@@ -1,0 +1,4 @@
+// Copy to Signing.local.xcconfig (git-ignored) and set your Apple Developer Team ID.
+DEVELOPMENT_TEAM = ABCDE12345
+// Optional: your own bundle identifier if dev.minipod.app is unavailable to your team.
+// PRODUCT_BUNDLE_IDENTIFIER = com.example.minipod

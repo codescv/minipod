@@ -1,0 +1,9 @@
+// MiniPod iOS app settings (MiniPod target, Debug + Release). Versions move in lockstep with
+// package.json and Android build.gradle: MARKETING_VERSION = versionName, CURRENT_PROJECT_VERSION = versionCode.
+MARKETING_VERSION = 0.1.65
+CURRENT_PROJECT_VERSION = 66
+PRODUCT_BUNDLE_IDENTIFIER = dev.minipod.app
+IPHONEOS_DEPLOYMENT_TARGET = 17.0
+
+// Optional git-ignored local overrides (see Signing.local.xcconfig.example).
+#include? "Signing.local.xcconfig"

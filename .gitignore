@@ -11,6 +11,11 @@ packages/host-android/android/app/build/
 packages/host-android/android/build/
 packages/host-node/dist/
 packages/host-android/www/
+packages/host-ios/WebBundle/
+packages/host-ios/build/
+packages/host-ios/output/
+packages/host-ios/DerivedData/
+packages/host-ios/Config/Signing.local.xcconfig
 packages/ui/dist-dev/
 .minipod/
 *.pem

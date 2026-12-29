@@ -2,7 +2,7 @@
  * Runtime platform helpers shared by the Android and iOS Capacitor shells.
  *
  * The exact same `@minipod/host-android` bundle runs inside Android's Capacitor WebView and the
- * iOS Capacitor 8 `WKWebView` host (`//experimental/users/chii/ios/minipod`). Both expose the
+ * iOS Capacitor 8 `WKWebView` host (`packages/host-ios`). Both expose the
  * same `MiniPod` native plugin; these helpers cover the few places where labels or URI schemes
  * differ.
  */

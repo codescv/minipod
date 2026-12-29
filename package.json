@@ -1,7 +1,7 @@
 {
   "name": "minipod-monorepo",
   "private": true,
-  "version": "0.1.64",
+  "version": "0.1.65",
   "description": "MiniPod — ultra-minimalist podcast app (Android + PC Web App) with every AntennaPod discovery/feed source and zero-cost cloud file sync. 100% TypeScript, zero native Node addons.",
   "license": "MIT",
   "type": "module",
@@ -28,6 +28,8 @@
     "bump:version": "node scripts/bump-version.mjs",
     "build:apk": "pnpm --filter @minipod/host-android build:apk",
     "build:apk:ci": "pnpm --filter @minipod/host-android build:apk:ci",
+    "ios:prepare": "node scripts/prepare-ios.mjs",
+    "build:ipa": "bash scripts/build-ios.sh",
     "release:ota": "node scripts/release-ota.mjs"
   },
   "devDependencies": {
