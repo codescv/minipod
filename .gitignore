@@ -17,5 +17,7 @@ packages/host-ios/output/
 packages/host-ios/DerivedData/
 packages/host-ios/Config/Signing.local.xcconfig
 packages/ui/dist-dev/
+test-results/
+playwright-report/
 .minipod/
 *.pem
