@@ -29,7 +29,7 @@ watches:
 ## Observable Invariants
 - Home screen renders all seeded subscribed podcasts and timeline items on desktop (`1280×800`) and mobile (`390×844`) with zero `console.error`, zero `pageerror`, zero horizontal overflow, and comfortable horizontal breathing room inside `desktop-nav-rail` labels.
 - Copying a feed URL (`detail-menu-copy-url` / `subs-copy-url-<feedKey>`) falls back to `document.execCommand('copy')` when the Async Clipboard API is unavailable or rejected, and displays an error snackbar rather than a false success toast if both paths fail.
-- Filtering `PodcastDetail` across `All`, `Unplayed`, and `Downloaded` updates `detail-episode-list` deterministically without dropping the active feed header.
+- Filtering `PodcastDetail` across `All`, `Unplayed`, and `Downloaded` updates `detail-episode-list` deterministically without dropping the active feed header, using a monotonic reload sequence and active feed/filter validation so delayed stale queries never overwrite the selected filter view.
 - Opening `DownloadsPage` shows downloaded episodes and returns cleanly via `detail-back-btn` / `downloads-back-btn`.
 
 ## Gotchas

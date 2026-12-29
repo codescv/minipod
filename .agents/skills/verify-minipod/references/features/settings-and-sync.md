@@ -25,7 +25,8 @@ watches:
 ## Observable Invariants
 - Strictly 9 `[data-settings-row]` rows render in `SettingsPage`; toggling `settings-switch-wifi-only`, editing device name, opening `cloud-sync-screen`, and opening `settings-feedback-dialog` work cleanly without errors.
 - Switching `colorScheme` between `light` and `dark` live-updates `html[data-theme]` (`light` ↔ `dark`) and CSS custom properties (`--md-sys-color-surface`, `--md-sys-color-on-surface`) with zero horizontal overflow.
-- Same-frame rapid clicks on Cloud Sync save/disconnect/reset/sync buttons are blocked synchronously via ref lock so only one backend sync write runs at a time, and failures surface cleanly via `sync-setup-error` and error snackbar.
+- Same-frame rapid clicks on Cloud Sync save/disconnect/reset/sync buttons, Settings OPML export (`settings-row-export-opml`), device name save (`settings-device-save-btn`), Settings sync now (`settings-sync-now-btn`), and Agent Feedback send (`settings-feedback-send-btn`) are blocked synchronously via ref locks so only one backend action runs at a time, and failures surface cleanly via `sync-setup-error` and/or error snackbar.
+- Settings selects (`settings-refresh-select`, `settings-language-select`) remove native browser arrows in favor of a unified flat SVG chevron (`.m-select__chevron`) with generous right padding and matching column widths across light/dark and desktop/mobile layouts.
 
 ## Gotchas
 - `AppRuntime` schedules a silent startup GitHub Releases check after 50ms; E2E helpers stub `api.github.com` offline so no real HTTP traffic leaves the sandbox.

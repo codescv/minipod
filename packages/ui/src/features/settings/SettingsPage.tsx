@@ -18,11 +18,12 @@ import { exportRecentWebLogs, recordWebDiag } from './web-diag-log';
 import { isGoogleDriveSafUri } from './CloudSyncSetup';
 import { dispatchBackNavigation } from '../../app/back';
 import { useRouteStore } from '../../app/routes';
-import { Button, Dialog, IconButton, Switch } from '../../components/m3';
+import { Button, Dialog, Icon, IconButton, Switch } from '../../components/m3';
 import { useIsDesktop } from '../../hooks/useMediaQuery';
 import { useHost } from '../../host/HostContext';
 import { useHostEvents } from '../../host/useHostEvents';
 import { useLocale, useT } from '../../i18n';
+import { ERROR_SNACKBAR_DURATION_MS, extractErrorMessage } from '../../lib/errors';
 import { formatBytes, formatRelativeMinutes } from '../../lib/format';
 import { isIosCapacitorRuntime, isNativeCapacitorRuntime } from '../../lib/platform-runtime';
 import {
@@ -70,6 +71,8 @@ export function SettingsPage() {
   const [syncingNow, setSyncingNow] = useState(false);
   const [deviceDialogOpen, setDeviceDialogOpen] = useState(false);
   const [deviceDraft, setDeviceDraft] = useState(settings.sync.deviceName);
+  const [savingDeviceName, setSavingDeviceName] = useState(false);
+  const [exportingOpml, setExportingOpml] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackEmail, setFeedbackEmail] = useState(() => loadAgentFeedbackEmail());
@@ -80,6 +83,18 @@ export function SettingsPage() {
   const [feedbackSending, setFeedbackSending] = useState(false);
   const [otaStatus, setOtaStatus] = useState<OtaStatus | null>(null);
   const feedbackImageInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const syncingNowRef = useRef(false);
+  const savingDeviceNameRef = useRef(false);
+  const exportingOpmlRef = useRef(false);
+  const feedbackSendingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const updateStatus = useUpdateStore((s) => s.status);
   const updateCurrentVersion = useUpdateStore((s) => s.currentVersion);
@@ -171,14 +186,27 @@ export function SettingsPage() {
   };
 
   const handleSyncNow = async () => {
-    if (syncingNow) return;
+    if (syncingNowRef.current) return;
+    syncingNowRef.current = true;
     setSyncingNow(true);
     try {
       const next = await host.sync.syncNow();
       getHostViewCache(host).syncStatus = next;
-      setSyncStatus(next);
+      if (mountedRef.current) {
+        setSyncStatus(next);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        showSnackbar(extractErrorMessage(err, t('sync.actionFailed')), {
+          tone: 'error',
+          durationMs: ERROR_SNACKBAR_DURATION_MS,
+        });
+      }
     } finally {
-      setSyncingNow(false);
+      syncingNowRef.current = false;
+      if (mountedRef.current) {
+        setSyncingNow(false);
+      }
     }
   };
 
@@ -192,19 +220,56 @@ export function SettingsPage() {
 
   const handleSaveDeviceName = async () => {
     const trimmed = deviceDraft.trim();
-    if (!trimmed) return;
-    const nextSync = { ...settings.sync, deviceName: trimmed };
-    await updateSettings(host, { sync: nextSync });
-    if (nextSync.provider) {
-      await host.sync.configure(nextSync).catch(() => undefined);
+    if (!trimmed || savingDeviceNameRef.current) return;
+    savingDeviceNameRef.current = true;
+    setSavingDeviceName(true);
+    try {
+      const nextSync = { ...settings.sync, deviceName: trimmed };
+      await updateSettings(host, { sync: nextSync });
+      if (nextSync.provider) {
+        await host.sync.configure(nextSync).catch(() => undefined);
+      }
+      if (mountedRef.current) {
+        setDeviceDialogOpen(false);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        showSnackbar(extractErrorMessage(err, t('settings.saveDeviceFailed')), {
+          tone: 'error',
+          durationMs: ERROR_SNACKBAR_DURATION_MS,
+        });
+      }
+    } finally {
+      savingDeviceNameRef.current = false;
+      if (mountedRef.current) {
+        setSavingDeviceName(false);
+      }
     }
-    setDeviceDialogOpen(false);
   };
 
   const handleExportOpml = async () => {
-    const xml = await host.feeds.exportOpml();
-    await host.files.saveTextFile('minipod-subscriptions.opml', xml, 'text/x-opml');
-    showSnackbar(t('opml.exportedSnack'));
+    if (exportingOpmlRef.current) return;
+    exportingOpmlRef.current = true;
+    setExportingOpml(true);
+    try {
+      const xml = await host.feeds.exportOpml();
+      await host.files.saveTextFile('minipod-subscriptions.opml', xml, 'text/x-opml');
+      if (mountedRef.current) {
+        showSnackbar(t('opml.exportedSnack'));
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        showSnackbar(extractErrorMessage(err, t('opml.exportFailed')), {
+          tone: 'error',
+          durationMs: ERROR_SNACKBAR_DURATION_MS,
+        });
+      }
+    } finally {
+      exportingOpmlRef.current = false;
+      if (mountedRef.current) {
+        setExportingOpml(false);
+      }
+    }
   };
 
   const handleOpenFeedback = useCallback(() => {
@@ -255,68 +320,76 @@ export function SettingsPage() {
   };
 
   const handleSendFeedbackEmail = async () => {
-    if (feedbackSending) return;
+    if (feedbackSendingRef.current) return;
     const trimmedEmail = feedbackEmail.trim();
     if (!isValidFeedbackEmail(trimmedEmail)) {
       showSnackbar(t('feedback.emailInvalidSnack'));
       return;
     }
-    const savedEmail = saveAgentFeedbackEmail(trimmedEmail);
-    setFeedbackEmail(savedEmail);
-    const displayVersion = otaStatus?.activeVersion || host.info.appVersion;
-    const email = buildAgentFeedbackEmail({
-      email: savedEmail,
-      appVersion: displayVersion,
-      summary: feedbackTitle,
-      feedbackText,
-      platform: host.info.platform,
-      os: host.info.os,
-      attachmentName: feedbackImage?.name,
-    });
-    const isNative = isNativeCapacitorRuntime() || host.info.platform === 'android';
-    const shouldUseNative =
-      Boolean(host.files.sendFeedbackEmail) &&
-      (Boolean(feedbackImage) || (isNative && feedbackIncludeLogs));
+    feedbackSendingRef.current = true;
     setFeedbackSending(true);
     try {
-      if (shouldUseNative && host.files.sendFeedbackEmail) {
-        const webLogText = feedbackIncludeLogs ? exportRecentWebLogs() : undefined;
-        const result = await host.files.sendFeedbackEmail({
-          to: email.to,
-          subject: email.subject,
-          body: email.body,
-          mailtoUrl: email.mailtoUrl,
-          ...(feedbackImage
-            ? {
-                attachment: {
-                  name: feedbackImage.name,
-                  mimeType: feedbackImage.mimeType,
-                  base64: feedbackImage.base64,
-                },
-              }
-            : {}),
-          includeLogs: feedbackIncludeLogs,
-          ...(webLogText ? { webLogText } : {}),
-        });
-        if (result?.mode === 'share' && result?.copiedRecipient) {
-          showSnackbar(t('feedback.iosShareCopiedSnack'), { durationMs: 5000 });
+      const savedEmail = saveAgentFeedbackEmail(trimmedEmail);
+      setFeedbackEmail(savedEmail);
+      const displayVersion = otaStatus?.activeVersion || host.info.appVersion;
+      const email = buildAgentFeedbackEmail({
+        email: savedEmail,
+        appVersion: displayVersion,
+        summary: feedbackTitle,
+        feedbackText,
+        platform: host.info.platform,
+        os: host.info.os,
+        attachmentName: feedbackImage?.name,
+      });
+      const isNative = isNativeCapacitorRuntime() || host.info.platform === 'android';
+      const shouldUseNative =
+        Boolean(host.files.sendFeedbackEmail) &&
+        (Boolean(feedbackImage) || (isNative && feedbackIncludeLogs));
+      try {
+        if (shouldUseNative && host.files.sendFeedbackEmail) {
+          const webLogText = feedbackIncludeLogs ? exportRecentWebLogs() : undefined;
+          const result = await host.files.sendFeedbackEmail({
+            to: email.to,
+            subject: email.subject,
+            body: email.body,
+            mailtoUrl: email.mailtoUrl,
+            ...(feedbackImage
+              ? {
+                  attachment: {
+                    name: feedbackImage.name,
+                    mimeType: feedbackImage.mimeType,
+                    base64: feedbackImage.base64,
+                  },
+                }
+              : {}),
+            includeLogs: feedbackIncludeLogs,
+            ...(webLogText ? { webLogText } : {}),
+          });
+          if (mountedRef.current && result?.mode === 'share' && result?.copiedRecipient) {
+            showSnackbar(t('feedback.iosShareCopiedSnack'), { durationMs: 5000 });
+          }
+        } else {
+          await host.files.openExternal(email.mailtoUrl);
         }
-      } else {
-        await host.files.openExternal(email.mailtoUrl);
+      } catch (err) {
+        recordWebDiag(
+          'FEEDBACK',
+          `sendFeedbackEmail failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        if (typeof window !== 'undefined' && typeof window.location?.assign === 'function') {
+          window.location.assign(email.mailtoUrl);
+        }
       }
-    } catch (err) {
-      recordWebDiag(
-        'FEEDBACK',
-        `sendFeedbackEmail failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-      if (typeof window !== 'undefined' && typeof window.location?.assign === 'function') {
-        window.location.assign(email.mailtoUrl);
+      if (mountedRef.current) {
+        resetFeedbackDraft();
+        setFeedbackOpen(false);
       }
     } finally {
-      setFeedbackSending(false);
+      feedbackSendingRef.current = false;
+      if (mountedRef.current) {
+        setFeedbackSending(false);
+      }
     }
-    resetFeedbackDraft();
-    setFeedbackOpen(false);
   };
 
   const displayVersion = otaStatus?.activeVersion || host.info.appVersion;
@@ -427,6 +500,7 @@ export function SettingsPage() {
           className="m-settings-row m-settings-row--clickable"
           data-settings-row="6"
           data-testid="settings-row-export-opml"
+          disabled={exportingOpml}
           onClick={() => {
             void handleExportOpml();
           }}
@@ -440,23 +514,25 @@ export function SettingsPage() {
           <div className="m-settings-row__text">
             <span className="m-settings-row__title">{t('settings.refreshInterval')}</span>
           </div>
-          <select
-            className="m-field__input"
-            style={{ minHeight: 38, padding: '4px 10px' }}
-            aria-label={t('settings.refreshInterval')}
-            data-testid="settings-refresh-select"
-            value={settings.backgroundRefreshHours}
-            onChange={(e) => {
-              const hours = Number.parseInt(e.target.value, 10) as AppSettings['backgroundRefreshHours'];
-              void updateSettings(host, { backgroundRefreshHours: hours });
-            }}
-          >
-            {REFRESH_OPTIONS.map((h) => (
-              <option key={h} value={h}>
-                {h === 0 ? t('settings.refreshOff') : t('settings.refreshEveryHours', { hours: h })}
-              </option>
-            ))}
-          </select>
+          <span className="m-select-wrap m-select-wrap--settings">
+            <select
+              className="m-field__input m-select"
+              aria-label={t('settings.refreshInterval')}
+              data-testid="settings-refresh-select"
+              value={settings.backgroundRefreshHours}
+              onChange={(e) => {
+                const hours = Number.parseInt(e.target.value, 10) as AppSettings['backgroundRefreshHours'];
+                void updateSettings(host, { backgroundRefreshHours: hours });
+              }}
+            >
+              {REFRESH_OPTIONS.map((h) => (
+                <option key={h} value={h}>
+                  {h === 0 ? t('settings.refreshOff') : t('settings.refreshEveryHours', { hours: h })}
+                </option>
+              ))}
+            </select>
+            <Icon name="expandMore" size={18} className="m-select__chevron" />
+          </span>
         </div>
       </section>
 
@@ -468,23 +544,25 @@ export function SettingsPage() {
           <div className="m-settings-row__text">
             <span className="m-settings-row__title">{t('settings.language')}</span>
           </div>
-          <select
-            className="m-field__input"
-            style={{ minHeight: 38, padding: '4px 10px' }}
-            aria-label={t('settings.language')}
-            data-testid="settings-language-select"
-            value={settings.uiLanguage}
-            onChange={(e) => {
-              const uiLanguage = e.target.value as AppSettings['uiLanguage'];
-              void updateSettings(host, { uiLanguage });
-            }}
-          >
-            {LANGUAGE_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {t(opt.labelKey)}
-              </option>
-            ))}
-          </select>
+          <span className="m-select-wrap m-select-wrap--settings">
+            <select
+              className="m-field__input m-select"
+              aria-label={t('settings.language')}
+              data-testid="settings-language-select"
+              value={settings.uiLanguage}
+              onChange={(e) => {
+                const uiLanguage = e.target.value as AppSettings['uiLanguage'];
+                void updateSettings(host, { uiLanguage });
+              }}
+            >
+              {LANGUAGE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {t(opt.labelKey)}
+                </option>
+              ))}
+            </select>
+            <Icon name="expandMore" size={18} className="m-select__chevron" />
+          </span>
         </div>
       </section>
 
@@ -657,6 +735,7 @@ export function SettingsPage() {
               {t('common.cancel')}
             </Button>
             <Button
+              disabled={savingDeviceName}
               data-testid="settings-device-save-btn"
               onClick={() => {
                 void handleSaveDeviceName();

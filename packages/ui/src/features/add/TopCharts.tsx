@@ -84,26 +84,28 @@ export function TopCharts({
 
   return (
     <section style={{ display: 'flex', flexDirection: 'column', gap: 12 }} data-testid="top-charts-section">
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
         <h2 style={{ margin: 0, font: 'var(--md-sys-typescale-title-medium)' }}>{t('add.topCharts')}</h2>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0, maxWidth: '100%' }}>
           <span style={{ font: 'var(--md-sys-typescale-label-medium)', color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('add.country')}
           </span>
-          <select
-            className="m-field__input"
-            style={{ minHeight: 36, padding: '4px 10px' }}
-            aria-label={t('add.country')}
-            data-testid="top-charts-country-select"
-            value={country}
-            onChange={(e) => handleCountryChange(e.target.value)}
-          >
-            {countries.map((c) => (
-              <option key={c.code} value={c.code}>
-                {c.name}
-              </option>
-            ))}
-          </select>
+          <span className="m-select-wrap">
+            <select
+              className="m-field__input m-select m-select--compact"
+              aria-label={t('add.country')}
+              data-testid="top-charts-country-select"
+              value={country}
+              onChange={(e) => handleCountryChange(e.target.value)}
+            >
+              {countries.map((c) => (
+                <option key={c.code} value={c.code}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <Icon name="expandMore" size={18} className="m-select__chevron" />
+          </span>
         </label>
       </div>
 

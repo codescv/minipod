@@ -734,4 +734,260 @@ describe('Vibe Scout regressions: IME Escape, clipboard fallback, discovery hier
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('blocks same-frame duplicate OPML export, device name save, sync now, and Agent feedback sends via synchronous ref locks in SettingsPage', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const { host } = renderMiniPod({
+        width: 1200,
+        hostOptions: {
+          initialSettings: {
+            sync: {
+              provider: { id: 'local-folder', folderPath: '/tmp/minipod-sync' },
+              wifiOnly: false,
+              deviceName: 'ThinkPad Linux',
+            },
+          },
+        },
+      });
+      await screen.findByText('Syntax & Signal');
+      fireEvent.click(screen.getByTestId('nav-rail-settings'));
+      await screen.findByTestId('settings-screen');
+
+      // 1. Export OPML: same-frame double click executes exportOpml & saveTextFile strictly once,
+      // handles rejection cleanly without unhandled rejection, and unlocks for retry.
+      const origExport = host.feeds.exportOpml.bind(host.feeds);
+      const origSave = host.files.saveTextFile.bind(host.files);
+      const exportGate1 = createDeferred<void>();
+      const exportSpy = vi.spyOn(host.feeds, 'exportOpml').mockImplementationOnce(async () => {
+        await exportGate1.promise;
+        throw new Error('Disk full while exporting OPML');
+      });
+      const saveSpy = vi.spyOn(host.files, 'saveTextFile');
+
+      const exportBtn = screen.getByTestId('settings-row-export-opml');
+      clickTwiceSameFrame(exportBtn);
+      expect(exportSpy).toHaveBeenCalledTimes(1);
+      expect(exportBtn).toBeDisabled();
+
+      exportGate1.resolve();
+      const exportErrSnack = await screen.findByTestId('snackbar');
+      expect(exportErrSnack).toHaveAttribute('data-tone', 'error');
+      expect(exportErrSnack).toHaveTextContent('Disk full while exporting OPML');
+      expect(exportBtn).not.toBeDisabled();
+      expect(saveSpy).toHaveBeenCalledTimes(0);
+
+      act(() => useSnackbarStore.getState().clear());
+      const exportGate2 = createDeferred<void>();
+      exportSpy.mockImplementationOnce(async () => {
+        await exportGate2.promise;
+        return origExport();
+      });
+      saveSpy.mockImplementationOnce(async (name, text, mime) => origSave(name, text, mime));
+
+      clickTwiceSameFrame(exportBtn);
+      expect(exportSpy).toHaveBeenCalledTimes(2);
+      expect(exportBtn).toBeDisabled();
+
+      exportGate2.resolve();
+      const exportOkSnack = await screen.findByTestId('snackbar');
+      expect(exportOkSnack).toHaveTextContent('Exported OPML subscriptions');
+      expect(saveSpy).toHaveBeenCalledTimes(1);
+      expect(exportBtn).not.toBeDisabled();
+      exportSpy.mockRestore();
+      saveSpy.mockRestore();
+
+      // 2. Save Device Name: same-frame double click calls settings.update strictly once
+      act(() => useSnackbarStore.getState().clear());
+      const origUpdate = host.settings.update.bind(host.settings);
+      const deviceGate = createDeferred<void>();
+      const updateSpy = vi.spyOn(host.settings, 'update').mockImplementation(async (patch) => {
+        await deviceGate.promise;
+        return origUpdate(patch);
+      });
+
+      fireEvent.click(screen.getByTestId('settings-row-device-name'));
+      fireEvent.change(await screen.findByTestId('settings-device-input'), {
+        target: { value: 'Studio Mac' },
+      });
+      const deviceSaveBtn = screen.getByTestId('settings-device-save-btn');
+      clickTwiceSameFrame(deviceSaveBtn);
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      expect(deviceSaveBtn).toBeDisabled();
+
+      deviceGate.resolve();
+      await waitFor(() => {
+        expect(screen.queryByTestId('settings-device-dialog')).not.toBeInTheDocument();
+      });
+      expect(screen.getByText('Studio Mac')).toBeInTheDocument();
+      updateSpy.mockRestore();
+
+      // 3. Settings Sync Now: same-frame double click calls host.sync.syncNow strictly once
+      const origSyncNow = host.sync.syncNow.bind(host.sync);
+      const syncGate = createDeferred<void>();
+      const syncNowSpy = vi.spyOn(host.sync, 'syncNow').mockImplementation(async () => {
+        await syncGate.promise;
+        return origSyncNow();
+      });
+      const syncNowBtn = screen.getByTestId('settings-sync-now-btn');
+      clickTwiceSameFrame(syncNowBtn);
+      expect(syncNowSpy).toHaveBeenCalledTimes(1);
+      expect(syncNowBtn).toBeDisabled();
+      syncGate.resolve();
+      await waitFor(() => {
+        expect(syncNowBtn).not.toBeDisabled();
+      });
+      syncNowSpy.mockRestore();
+
+      // 4. Send Feedback (mailto openExternal): same-frame double click calls openExternal strictly once
+      const origOpenExternal = host.files.openExternal.bind(host.files);
+      const mailGate = createDeferred<void>();
+      const openExtSpy = vi.spyOn(host.files, 'openExternal').mockImplementation(async (url) => {
+        await mailGate.promise;
+        return origOpenExternal(url);
+      });
+
+      fireEvent.click(screen.getByTestId('settings-feedback-btn'));
+      expect(await screen.findByTestId('settings-feedback-dialog')).toBeInTheDocument();
+      fireEvent.change(screen.getByTestId('settings-feedback-email-input'), {
+        target: { value: 'agent@example.com' },
+      });
+      fireEvent.change(screen.getByTestId('settings-feedback-title-input'), {
+        target: { value: 'Double submit test' },
+      });
+      const sendBtn = screen.getByTestId('settings-feedback-send-btn');
+      clickTwiceSameFrame(sendBtn);
+      expect(openExtSpy).toHaveBeenCalledTimes(1);
+      expect(sendBtn).toBeDisabled();
+
+      mailGate.resolve();
+      await waitFor(() => {
+        expect(screen.queryByTestId('settings-feedback-dialog')).not.toBeInTheDocument();
+      });
+      expect(host.openedExternalUrls).toHaveLength(1);
+      openExtSpy.mockRestore();
+
+      await new Promise((r) => setTimeout(r, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('discards stale delayed PodcastDetail filter responses when rapidly switching Unplayed -> Downloaded and Unplayed -> Downloaded -> Unplayed', async () => {
+    const { host } = renderMiniPod({ width: 1200 });
+    await screen.findByText('Syntax & Signal');
+
+    fireEvent.click(screen.getByText('Syntax & Signal'));
+    expect(await screen.findByTestId('podcast-detail-screen')).toBeInTheDocument();
+    // Wait for initial 'all' load to complete cleanly
+    await screen.findByText(/39: SQLite WAL Mode/);
+
+    const feeds = await host.feeds.list();
+    const syntax = feeds.find((f) => f.title === 'Syntax & Signal')!;
+    const realAll = await host.episodes.list(syntax.feedKey, 'all');
+    const realUnplayed = await host.episodes.list(syntax.feedKey, 'unplayed');
+    const realDownloaded = await host.episodes.list(syntax.feedKey, 'downloaded');
+    expect(realUnplayed.items.length).toBeGreaterThan(realDownloaded.items.length);
+
+    // Phase 1: Delay `unplayed`, resolve `downloaded` immediately, then resolve stale `unplayed` later.
+    const delayedUnplayed = createDeferred<typeof realUnplayed>();
+    const listSpy = vi.spyOn(host.episodes, 'list').mockImplementation((fk, filter) => {
+      if (fk === syntax.feedKey && filter === 'unplayed') {
+        return delayedUnplayed.promise;
+      }
+      if (fk === syntax.feedKey && filter === 'downloaded') {
+        return Promise.resolve(realDownloaded);
+      }
+      return Promise.resolve(realAll);
+    });
+
+    fireEvent.click(screen.getByTestId('filter-chip-unplayed'));
+    fireEvent.click(screen.getByTestId('filter-chip-downloaded'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('filter-chip-downloaded')).toHaveClass('is-selected');
+      expect(screen.getByText(/42: Zero-Backend Sync/)).toBeInTheDocument();
+      expect(screen.queryByText(/39: SQLite WAL Mode/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/40: Live Studio Walkthrough/)).not.toBeInTheDocument();
+    });
+
+    // Resolve the stale delayed 'unplayed' response and flush microtasks
+    await act(async () => {
+      delayedUnplayed.resolve(realUnplayed);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Current 'downloaded' filter view MUST NOT be overwritten by stale 'unplayed' items
+    expect(screen.getByTestId('filter-chip-downloaded')).toHaveClass('is-selected');
+    expect(screen.getByText(/42: Zero-Backend Sync/)).toBeInTheDocument();
+    expect(screen.queryByText(/39: SQLite WAL Mode/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/40: Live Studio Walkthrough/)).not.toBeInTheDocument();
+
+    // Phase 2: Same filter name revisited rapidly (unplayed #1 delayed -> downloaded -> unplayed #2 fresh)
+    const staleUnplayedFirst = createDeferred<typeof realUnplayed>();
+    let unplayedCalls = 0;
+    listSpy.mockImplementation((fk, filter) => {
+      if (fk === syntax.feedKey && filter === 'unplayed') {
+        unplayedCalls += 1;
+        if (unplayedCalls === 1) return staleUnplayedFirst.promise;
+        return Promise.resolve(realUnplayed);
+      }
+      if (fk === syntax.feedKey && filter === 'downloaded') {
+        return Promise.resolve(realDownloaded);
+      }
+      return Promise.resolve(realAll);
+    });
+
+    fireEvent.click(screen.getByTestId('filter-chip-unplayed'));
+    fireEvent.click(screen.getByTestId('filter-chip-downloaded'));
+    fireEvent.click(screen.getByTestId('filter-chip-unplayed'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('filter-chip-unplayed')).toHaveClass('is-selected');
+      expect(screen.getByText(/39: SQLite WAL Mode/)).toBeInTheDocument();
+    });
+
+    // Resolve older unplayed #1 with an empty stale payload: sequence guard must ignore it
+    await act(async () => {
+      staleUnplayedFirst.resolve({ items: [] });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText(/39: SQLite WAL Mode/)).toBeInTheDocument();
+    expect(screen.queryByTestId('detail-empty')).not.toBeInTheDocument();
+
+    listSpy.mockRestore();
+  });
+
+  it('renders unified flat SVG chevron wrappers and aligned settings select classes on SettingsPage and TopCharts', async () => {
+    renderMiniPod({ width: 1200 });
+    await screen.findByText('Syntax & Signal');
+
+    // Settings selects
+    fireEvent.click(screen.getByTestId('nav-rail-settings'));
+    await screen.findByTestId('settings-screen');
+    for (const testId of ['settings-refresh-select', 'settings-language-select']) {
+      const selectEl = screen.getByTestId(testId);
+      expect(selectEl).toHaveClass('m-field__input', 'm-select');
+      const wrap = selectEl.closest('.m-select-wrap');
+      expect(wrap).not.toBeNull();
+      expect(wrap).toHaveClass('m-select-wrap--settings');
+      expect(wrap!.querySelector('svg.m-select__chevron')).not.toBeNull();
+    }
+
+    // TopCharts country select
+    fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+    const countrySelect = await screen.findByTestId('top-charts-country-select');
+    expect(countrySelect).toHaveClass('m-field__input', 'm-select', 'm-select--compact');
+    const countryWrap = countrySelect.closest('.m-select-wrap');
+    expect(countryWrap).not.toBeNull();
+    expect(countryWrap!.querySelector('svg.m-select__chevron')).not.toBeNull();
+  });
 });

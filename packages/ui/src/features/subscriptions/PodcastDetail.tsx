@@ -86,9 +86,19 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   const [password, setPassword] = useState('');
   const inlineUndoKeysRef = useRef<Set<EpisodeKey>>(new Set());
   const prevFeedKeyRef = useRef(feedKey);
+  const mountedRef = useRef(true);
+  const activeFeedKeyRef = useRef(feedKey);
+  const activeFilterRef = useRef<EpisodeFilter>(filter);
+  const reloadSeqRef = useRef(0);
+  const allFetchSeqRef = useRef(0);
+
+  activeFeedKeyRef.current = feedKey;
+  activeFilterRef.current = filter;
 
   if (prevFeedKeyRef.current !== feedKey) {
     prevFeedKeyRef.current = feedKey;
+    reloadSeqRef.current += 1;
+    allFetchSeqRef.current += 1;
     const viewCache = getHostViewCache(host);
     const cachedAll = viewCache.episodesByFeed.get(feedKey) ?? [];
     inlineUndoKeysRef.current.clear();
@@ -101,6 +111,15 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   }
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reloadSeqRef.current += 1;
+      allFetchSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
     inlineUndoKeysRef.current.clear();
     setDismissedKeys(new Set());
   }, [feedKey, filter]);
@@ -108,6 +127,8 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   const handleSelectFilter = useCallback(
     (nextFilter: EpisodeFilter) => {
       if (nextFilter === filter) return;
+      activeFilterRef.current = nextFilter;
+      reloadSeqRef.current += 1;
       inlineUndoKeysRef.current.clear();
       setDismissedKeys(new Set());
       setFilter(nextFilter);
@@ -118,54 +139,75 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   );
 
   const reload = useCallback(async () => {
+    const seq = ++reloadSeqRef.current;
+    const reqFeedKey = feedKey;
+    const reqFilter = filter;
+    const fetchFilter: EpisodeFilter =
+      reqFilter === 'unplayed' && inlineUndoKeysRef.current.size > 0 ? 'all' : reqFilter;
+    const allSeq = fetchFilter === 'all' ? ++allFetchSeqRef.current : 0;
+    const isStale = () =>
+      !mountedRef.current ||
+      reloadSeqRef.current !== seq ||
+      activeFeedKeyRef.current !== reqFeedKey ||
+      activeFilterRef.current !== reqFilter;
     try {
-      const fetchFilter: EpisodeFilter =
-        filter === 'unplayed' && inlineUndoKeysRef.current.size > 0 ? 'all' : filter;
       const [loadedFeed, page, latestQueue] = await Promise.all([
-        host.feeds.get(feedKey),
-        host.episodes.list(feedKey, fetchFilter),
+        host.feeds.get(reqFeedKey),
+        host.episodes.list(reqFeedKey, fetchFilter),
         host.queue.list().catch(() => null),
       ]);
+      if (isStale()) return;
+
       const viewCache = getHostViewCache(host);
       if (latestQueue !== null) {
         viewCache.queueRows = latestQueue;
         viewCache.queueLoaded = true;
       }
       const nextFeedsByKey = new Map(viewCache.feedsByKey);
-      nextFeedsByKey.set(feedKey, loadedFeed);
+      nextFeedsByKey.set(reqFeedKey, loadedFeed);
       viewCache.feedsByKey = nextFeedsByKey;
-      if (viewCache.feeds.some((f) => f.feedKey === feedKey)) {
-        viewCache.feeds = viewCache.feeds.map((f) => (f.feedKey === feedKey ? loadedFeed : f));
+      if (viewCache.feeds.some((f) => f.feedKey === reqFeedKey)) {
+        viewCache.feeds = viewCache.feeds.map((f) => (f.feedKey === reqFeedKey ? loadedFeed : f));
       }
 
       if (fetchFilter === 'all') {
-        viewCache.episodesByFeed.set(feedKey, page.items);
-        setAllRows(page.items);
-        if (viewCache.feedsLoaded) {
-          const derived = recomputeHostTimelineAndDownloads(
-            host,
-            viewCache.feeds,
-            viewCache.episodesByFeed,
-            undefined,
-            activeEpisodeKeyRef.current,
-          );
-          viewCache.timelineItems = derived.timelineItems;
-          viewCache.downloadedCount = derived.downloadedCount;
-          viewCache.downloadedItems = derived.downloadedItems;
+        if (allFetchSeqRef.current === allSeq) {
+          viewCache.episodesByFeed.set(reqFeedKey, page.items);
+          setAllRows(page.items);
+          if (viewCache.feedsLoaded) {
+            const derived = recomputeHostTimelineAndDownloads(
+              host,
+              viewCache.feeds,
+              viewCache.episodesByFeed,
+              undefined,
+              activeEpisodeKeyRef.current,
+            );
+            viewCache.timelineItems = derived.timelineItems;
+            viewCache.downloadedCount = derived.downloadedCount;
+            viewCache.downloadedItems = derived.downloadedItems;
+          }
         }
       } else {
-        const existingAll = viewCache.episodesByFeed.get(feedKey);
+        const existingAll = viewCache.episodesByFeed.get(reqFeedKey);
         if (existingAll) {
           const updatedByKey = new Map(page.items.map((r) => [r.episode.episodeKey, r]));
           const mergedAll = existingAll.map((r) => updatedByKey.get(r.episode.episodeKey) ?? r);
-          viewCache.episodesByFeed.set(feedKey, mergedAll);
+          viewCache.episodesByFeed.set(reqFeedKey, mergedAll);
           setAllRows(mergedAll);
         }
+        const bgAllSeq = ++allFetchSeqRef.current;
         void host.episodes
-          .list(feedKey, 'all')
+          .list(reqFeedKey, 'all')
           .then((allPage) => {
+            if (
+              !mountedRef.current ||
+              activeFeedKeyRef.current !== reqFeedKey ||
+              allFetchSeqRef.current !== bgAllSeq
+            ) {
+              return;
+            }
             const c = getHostViewCache(host);
-            c.episodesByFeed.set(feedKey, allPage.items);
+            c.episodesByFeed.set(reqFeedKey, allPage.items);
             setAllRows(allPage.items);
             if (c.feedsLoaded) {
               const derived = recomputeHostTimelineAndDownloads(
@@ -184,7 +226,7 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
       }
 
       const nextRows =
-        filter === 'unplayed' && fetchFilter === 'all'
+        reqFilter === 'unplayed' && fetchFilter === 'all'
           ? page.items.filter(
               (r) =>
                 r.progress?.state !== 'PLAYED' ||
@@ -202,6 +244,7 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
         shouldUseImageProxy(host.info.platform),
       );
     } catch {
+      if (isStale()) return;
       // ignore if unsubscribed mid-flight
       setLoading(false);
     }

@@ -1654,6 +1654,49 @@ textarea,
   color: var(--md-sys-color-on-surface);
 }
 
+.m-select-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  max-width: 100%;
+}
+
+.m-select-wrap--settings {
+  min-width: 168px;
+}
+
+.m-select {
+  width: 100%;
+  min-height: 38px;
+  padding: 4px 36px 4px 12px;
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.m-select--compact {
+  min-height: 36px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .m-select:hover:not(:disabled) {
+    border-color: var(--md-sys-color-on-surface);
+  }
+}
+
+.m-select__chevron {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--md-sys-color-on-surface-variant);
+  pointer-events: none;
+}
+
 .m-field__textarea {
   min-height: 96px;
   resize: vertical;

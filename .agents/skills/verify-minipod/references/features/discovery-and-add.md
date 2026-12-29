@@ -23,7 +23,7 @@ watches:
 - Pressing `/` anywhere outside editable fields opens `AddSearch`; `Escape` unwinds dialogs and navigates back, but is ignored while an IME composition session is active.
 
 ## Observable Invariants
-- Empty input displays `top-charts-list` backed strictly by `MockPlatformHost` (zero live Apple/RSS network calls).
+- Empty input displays `top-charts-list` backed strictly by `MockPlatformHost` (zero live Apple/RSS network calls), and `top-charts-country-select` uses a unified flat SVG chevron (`.m-select__chevron`) with generous right padding and zero horizontal overflow across light/dark and desktop/mobile viewports.
 - Typing a query filters `add-results-list` across source chips; selecting a result opens `feed-preview-screen` with episodes and a working `preview-subscribe-btn`.
 - Selected source filter chips use tonal secondary-container fills, external web search buttons (`add-web-search-*`) use outlined buttons, and read-only result source badges (`search-result-source-*`) use neutral surface styling with canonical source labels matching the filter bar.
 - Pressing `Escape` during IME composition inside `local-folder-dialog` or `rsshub-dialog` keeps the dialog open and preserves form input.

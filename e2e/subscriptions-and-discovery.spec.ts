@@ -139,6 +139,103 @@ test.describe('@subscriptions-and-library Home Subscriptions, Podcast Detail & D
       await context.close();
     }
   });
+
+  test('ignores delayed stale unplayed filter responses when switching rapidly to downloaded in PodcastDetail', async ({
+    browser,
+    baseURL,
+  }) => {
+    const { context, page, errors, unexpectedExternalUrls } = await openPresetPage(
+      browser,
+      'desktop',
+      '/',
+      baseURL,
+      'light',
+    );
+    try {
+      await page.locator('[data-testid^="feed-tile-"]').filter({ hasText: 'Syntax & Signal' }).click();
+      await expect(page.getByTestId('podcast-detail-screen')).toBeVisible();
+      await expect(page.getByTestId('detail-episode-list')).toContainText('39: SQLite WAL Mode');
+
+      // Delay only the 'unplayed' episodes.list call behind a manual gate while letting 'downloaded' resolve immediately
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __minipodDevHost: {
+            episodes: {
+              list: (feedKey: string, filter: string) => Promise<{ items: unknown[] }>;
+            };
+          };
+          __detailFilterTest: {
+            unplayedRequested: boolean;
+            unplayedResolved: boolean;
+            releaseUnplayed: (() => void) | null;
+          };
+        };
+        const host = w.__minipodDevHost;
+        const origList = host.episodes.list.bind(host.episodes);
+        const state = {
+          unplayedRequested: false,
+          unplayedResolved: false,
+          releaseUnplayed: null as (() => void) | null,
+        };
+        w.__detailFilterTest = state;
+        host.episodes.list = async (feedKey: string, filter: string) => {
+          const result = await origList(feedKey, filter);
+          if (filter === 'unplayed' && !state.unplayedRequested) {
+            state.unplayedRequested = true;
+            await new Promise<void>((resolve) => {
+              state.releaseUnplayed = resolve;
+            });
+            state.unplayedResolved = true;
+          }
+          return result;
+        };
+      });
+
+      await page.getByTestId('filter-chip-unplayed').click();
+      await page.waitForFunction(
+        () =>
+          Boolean(
+            (window as unknown as { __detailFilterTest?: { unplayedRequested: boolean } })
+              .__detailFilterTest?.unplayedRequested,
+          ),
+      );
+
+      // Rapidly switch to Downloaded while the Unplayed request is still pending
+      await page.getByTestId('filter-chip-downloaded').click();
+      await expect(page.getByTestId('filter-chip-downloaded')).toHaveClass(/is-selected/);
+      await expect(page.getByTestId('detail-episode-list').locator('[data-testid^="episode-row-"]')).toHaveCount(1);
+      await expect(page.getByTestId('detail-episode-list')).toContainText('42: Zero-Backend Sync');
+
+      // Release the delayed stale Unplayed query and wait for it to finish
+      await page.evaluate(() => {
+        const state = (
+          window as unknown as {
+            __detailFilterTest: { releaseUnplayed: (() => void) | null };
+          }
+        ).__detailFilterTest;
+        state.releaseUnplayed?.();
+      });
+      await page.waitForFunction(
+        () =>
+          Boolean(
+            (window as unknown as { __detailFilterTest?: { unplayedResolved: boolean } })
+              .__detailFilterTest?.unplayedResolved,
+          ),
+      );
+      await page.waitForTimeout(60);
+
+      // Stale Unplayed result MUST NOT overwrite the active Downloaded filter list
+      await expect(page.getByTestId('filter-chip-downloaded')).toHaveClass(/is-selected/);
+      await expect(page.getByTestId('detail-episode-list').locator('[data-testid^="episode-row-"]')).toHaveCount(1);
+      await expect(page.getByTestId('detail-episode-list')).toContainText('42: Zero-Backend Sync');
+      await expect(page.getByTestId('detail-episode-list')).not.toContainText('39: SQLite WAL Mode');
+
+      expect(unexpectedExternalUrls).toEqual([]);
+      errors.assertZeroErrors('podcast detail stale filter guard');
+    } finally {
+      await context.close();
+    }
+  });
 });
 
 test.describe('@discovery-and-add Discovery, Top Charts, Federated Search & Feed Preview', () => {
@@ -161,7 +258,34 @@ test.describe('@discovery-and-add Discovery, Top Charts, Federated Search & Feed
       await expect(page.getByTestId('top-charts-section')).toBeVisible();
       await expect(page.getByTestId('top-charts-list')).toBeVisible();
       await expect(page.getByTestId('top-chart-item-0')).toBeVisible();
-      await assertNoHorizontalOverflow(page, 'discovery top charts');
+      for (const scheme of ['light', 'dark'] as const) {
+        await page.emulateMedia({ colorScheme: scheme });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', scheme);
+        const countryMetrics = await page.evaluate(() => {
+          const select = document.querySelector<HTMLSelectElement>(
+            '[data-testid="top-charts-country-select"]',
+          );
+          if (!select) return null;
+          const cs = getComputedStyle(select);
+          const rect = select.getBoundingClientRect();
+          const chevron = select.parentElement?.querySelector('svg.m-select__chevron');
+          const chevronRect = chevron?.getBoundingClientRect() ?? null;
+          return {
+            appearance: cs.appearance,
+            paddingRight: Number.parseFloat(cs.paddingRight),
+            hasChevron: Boolean(chevron),
+            chevronRightGap: chevronRect ? rect.right - chevronRect.right : -1,
+          };
+        });
+        expect(countryMetrics).not.toBeNull();
+        expect(countryMetrics!.appearance).toBe('none');
+        expect(countryMetrics!.paddingRight).toBeGreaterThanOrEqual(32);
+        expect(countryMetrics!.hasChevron).toBe(true);
+        expect(countryMetrics!.chevronRightGap).toBeGreaterThanOrEqual(8);
+        await assertNoHorizontalOverflow(page, `discovery top charts ${scheme}`);
+      }
+      await page.emulateMedia({ colorScheme: 'light' });
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 
       // Type a query -> federated search results + source chips appear
       const searchInput = page.getByTestId('add-search-input');
