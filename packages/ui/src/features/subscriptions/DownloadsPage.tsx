@@ -14,6 +14,8 @@ import { useHost } from '../../host/HostContext';
 import { useHostEvents } from '../../host/useHostEvents';
 import { useListReloadFilter } from '../../hooks/useListReloadFilter';
 import { useT } from '../../i18n';
+import { ERROR_SNACKBAR_DURATION_MS, extractErrorMessage } from '../../lib/errors';
+import { showSnackbar } from '../../stores/snackbar';
 import {
   applyDownloadProgressToViewCache,
   applyDownloadStateToViewCache,
@@ -35,12 +37,27 @@ export function DownloadsPage() {
   );
   const [deletingAll, setDeletingAll] = useState(false);
   const seqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const deletingAllRef = useRef(false);
+  const deletingKeysRef = useRef<Set<EpisodeKey>>(new Set());
+  const hostRef = useRef(host);
+  hostRef.current = host;
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      seqRef.current += 1;
+    };
+  }, []);
 
   const loadDownloads = useCallback(async () => {
     const seq = ++seqRef.current;
     try {
       if (!host.info.capabilities.downloads) {
-        if (seq === seqRef.current) {
+        if (mountedRef.current && seq === seqRef.current) {
           const viewCache = getHostViewCache(host);
           viewCache.downloadedItems = [];
           viewCache.downloadedCount = 0;
@@ -51,7 +68,7 @@ export function DownloadsPage() {
       }
       const feeds = (await host.feeds.list()).filter((f) => f.kind !== 'LOCAL');
       if (feeds.length === 0) {
-        if (seq === seqRef.current) {
+        if (mountedRef.current && seq === seqRef.current) {
           const viewCache = getHostViewCache(host);
           viewCache.downloadedItems = [];
           viewCache.downloadedCount = 0;
@@ -74,7 +91,7 @@ export function DownloadsPage() {
         }),
       );
 
-      if (seq !== seqRef.current) return;
+      if (!mountedRef.current || seq !== seqRef.current) return;
       const merged = perFeed.flat().sort((a, b) => {
         const pubDiff = (b.row.episode.pubDate ?? 0) - (a.row.episode.pubDate ?? 0);
         if (pubDiff !== 0) return pubDiff;
@@ -86,7 +103,7 @@ export function DownloadsPage() {
       viewCache.downloadsLoaded = true;
       setItems(merged);
     } finally {
-      if (seq === seqRef.current) {
+      if (mountedRef.current && seq === seqRef.current) {
         setLoading(false);
       }
     }
@@ -147,7 +164,23 @@ export function DownloadsPage() {
     let cb = cache.get(episodeKey);
     if (!cb) {
       cb = () => {
-        void host.episodes.deleteDownload(episodeKey).then(() => loadDownloadsRef.current());
+        if (deletingAllRef.current || deletingKeysRef.current.has(episodeKey)) return;
+        deletingKeysRef.current.add(episodeKey);
+        void (async () => {
+          try {
+            await hostRef.current.episodes.deleteDownload(episodeKey);
+          } catch (err) {
+            if (mountedRef.current) {
+              showSnackbar(
+                extractErrorMessage(err, tRef.current('downloads.deleteFailed')),
+                { tone: 'error', durationMs: ERROR_SNACKBAR_DURATION_MS },
+              );
+            }
+          } finally {
+            await loadDownloadsRef.current().catch(() => undefined);
+            deletingKeysRef.current.delete(episodeKey);
+          }
+        })();
       };
       cache.set(episodeKey, cb);
     }
@@ -158,15 +191,57 @@ export function DownloadsPage() {
   }, []);
 
   const handleDeleteAll = async () => {
-    if (items.length === 0 || deletingAll) return;
+    if (items.length === 0 || deletingAllRef.current) return;
+    const targetKeys = items
+      .map((item) => item.row.episode.episodeKey)
+      .filter((key) => !deletingKeysRef.current.has(key));
+    if (targetKeys.length === 0) return;
+
+    deletingAllRef.current = true;
+    for (const key of targetKeys) {
+      deletingKeysRef.current.add(key);
+    }
     setDeletingAll(true);
     try {
-      await Promise.all(
-        items.map((item) => host.episodes.deleteDownload(item.row.episode.episodeKey)),
+      const results = await Promise.allSettled(
+        targetKeys.map((episodeKey) => host.episodes.deleteDownload(episodeKey)),
       );
-      await loadDownloads();
+      await loadDownloads().catch(() => undefined);
+      const failures = results.filter(
+        (r): r is PromiseRejectedResult => r.status === 'rejected',
+      );
+      if (failures.length > 0 && mountedRef.current) {
+        const firstReason = extractErrorMessage(
+          failures[0]?.reason,
+          t('downloads.deleteAllFailed'),
+        );
+        const deletedCount = results.length - failures.length;
+        const msg =
+          deletedCount > 0
+            ? t('downloads.deleteAllPartialFailed', {
+                deleted: deletedCount,
+                failed: failures.length,
+                reason: firstReason,
+              })
+            : failures.length === 1
+              ? firstReason
+              : t('downloads.deleteAllMultipleFailed', {
+                  failed: failures.length,
+                  reason: firstReason,
+                });
+        showSnackbar(msg, {
+          tone: 'error',
+          durationMs: ERROR_SNACKBAR_DURATION_MS,
+        });
+      }
     } finally {
-      setDeletingAll(false);
+      for (const key of targetKeys) {
+        deletingKeysRef.current.delete(key);
+      }
+      deletingAllRef.current = false;
+      if (mountedRef.current) {
+        setDeletingAll(false);
+      }
     }
   };
 

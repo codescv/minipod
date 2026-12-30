@@ -34,6 +34,7 @@ import { useHost } from '../../host/HostContext';
 import { useHostEvents } from '../../host/useHostEvents';
 import { useT } from '../../i18n';
 import { copyTextToClipboard } from '../../lib/clipboard';
+import { ERROR_SNACKBAR_DURATION_MS, extractErrorMessage } from '../../lib/errors';
 import { stripHtmlToText } from '../../lib/format';
 import { usePlayerState } from '../../player/usePlayer';
 import { useListReloadFilter } from '../../hooks/useListReloadFilter';
@@ -84,6 +85,8 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   const [credsDialogOpen, setCredsDialogOpen] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
+  const [savingCredentials, setSavingCredentials] = useState(false);
+  const [credsError, setCredsError] = useState<string | null>(null);
   const inlineUndoKeysRef = useRef<Set<EpisodeKey>>(new Set());
   const prevFeedKeyRef = useRef(feedKey);
   const mountedRef = useRef(true);
@@ -91,6 +94,11 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   const activeFilterRef = useRef<EpisodeFilter>(filter);
   const reloadSeqRef = useRef(0);
   const allFetchSeqRef = useRef(0);
+  const refreshingRef = useRef(false);
+  const refreshOpRef = useRef(0);
+  const savingCredentialsRef = useRef(false);
+  const credsSaveOpRef = useRef(0);
+  const credsSessionRef = useRef(0);
 
   activeFeedKeyRef.current = feedKey;
   activeFilterRef.current = filter;
@@ -99,6 +107,11 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
     prevFeedKeyRef.current = feedKey;
     reloadSeqRef.current += 1;
     allFetchSeqRef.current += 1;
+    credsSessionRef.current += 1;
+    credsSaveOpRef.current += 1;
+    refreshOpRef.current += 1;
+    savingCredentialsRef.current = false;
+    refreshingRef.current = false;
     const viewCache = getHostViewCache(host);
     const cachedAll = viewCache.episodesByFeed.get(feedKey) ?? [];
     inlineUndoKeysRef.current.clear();
@@ -108,6 +121,12 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
     setRows(filterCachedEpisodeRows(cachedAll, filter, inlineUndoKeysRef.current));
     setDismissedKeys(new Set());
     setLoading(!viewCache.episodesByFeed.has(feedKey));
+    setRefreshing(false);
+    setSavingCredentials(false);
+    setCredsDialogOpen(false);
+    setCredsError(null);
+    setUsername('');
+    setPassword('');
   }
 
   useEffect(() => {
@@ -116,6 +135,7 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
       mountedRef.current = false;
       reloadSeqRef.current += 1;
       allFetchSeqRef.current += 1;
+      credsSessionRef.current += 1;
     };
   }, []);
 
@@ -282,12 +302,29 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   });
 
   const handleRefresh = async () => {
+    if (refreshingRef.current) return;
+    const reqFeedKey = feedKey;
+    const opId = ++refreshOpRef.current;
+    refreshingRef.current = true;
     setRefreshing(true);
     try {
-      await host.feeds.refresh(feedKey);
+      await host.feeds.refresh(reqFeedKey);
+      if (!mountedRef.current || activeFeedKeyRef.current !== reqFeedKey) return;
       await reload();
+    } catch (err) {
+      if (mountedRef.current && activeFeedKeyRef.current === reqFeedKey) {
+        showSnackbar(extractErrorMessage(err, t('detail.refreshFailed')), {
+          tone: 'error',
+          durationMs: ERROR_SNACKBAR_DURATION_MS,
+        });
+      }
     } finally {
-      setRefreshing(false);
+      if (refreshOpRef.current === opId) {
+        refreshingRef.current = false;
+        if (mountedRef.current) {
+          setRefreshing(false);
+        }
+      }
     }
   };
 
@@ -309,11 +346,56 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
     dispatchBackNavigation();
   };
 
-  const handleSaveCredentials = async () => {
-    const creds = username.trim() ? { username: username.trim(), password } : null;
-    await host.feeds.setCredentials(feedKey, creds);
+  const openCredsDialog = () => {
+    credsSessionRef.current += 1;
+    setCredsError(null);
+    setCredsDialogOpen(true);
+  };
+
+  const closeCredsDialog = () => {
+    credsSessionRef.current += 1;
     setCredsDialogOpen(false);
-    await handleRefresh();
+    setCredsError(null);
+  };
+
+  const handleSaveCredentials = async () => {
+    if (savingCredentialsRef.current) return;
+    const reqFeedKey = feedKey;
+    const session = credsSessionRef.current;
+    const opId = ++credsSaveOpRef.current;
+    const creds = username.trim() ? { username: username.trim(), password } : null;
+    savingCredentialsRef.current = true;
+    setSavingCredentials(true);
+    setCredsError(null);
+    try {
+      try {
+        await host.feeds.setCredentials(reqFeedKey, creds);
+      } catch (err) {
+        const msg = extractErrorMessage(err, t('detail.saveCredentialsFailed'));
+        if (mountedRef.current && activeFeedKeyRef.current === reqFeedKey) {
+          if (session === credsSessionRef.current) {
+            setCredsError(msg);
+          }
+          showSnackbar(msg, {
+            tone: 'error',
+            durationMs: ERROR_SNACKBAR_DURATION_MS,
+          });
+        }
+        return;
+      }
+      if (!mountedRef.current || activeFeedKeyRef.current !== reqFeedKey) return;
+      if (session === credsSessionRef.current) {
+        setCredsDialogOpen(false);
+      }
+      await handleRefresh();
+    } finally {
+      if (credsSaveOpRef.current === opId) {
+        savingCredentialsRef.current = false;
+        if (mountedRef.current) {
+          setSavingCredentials(false);
+        }
+      }
+    }
   };
 
   const handleToggleExcludeFromTimeline = async () => {
@@ -463,7 +545,7 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
             label: t('detail.setCredentials'),
             icon: 'lock' as const,
             testId: 'detail-menu-credentials',
-            onSelect: () => setCredsDialogOpen(true),
+            onSelect: openCredsDialog,
           },
         ]
       : []),
@@ -652,15 +734,21 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
 
       <Dialog
         open={credsDialogOpen}
-        onClose={() => setCredsDialogOpen(false)}
+        onClose={closeCredsDialog}
         title={t('detail.setCredentials')}
         testId="detail-credentials-dialog"
         actions={
           <>
-            <Button variant="text" onClick={() => setCredsDialogOpen(false)}>
+            <Button
+              variant="text"
+              data-testid="detail-credentials-cancel-btn"
+              onClick={closeCredsDialog}
+            >
               {t('common.cancel')}
             </Button>
             <Button
+              disabled={savingCredentials}
+              data-testid="detail-credentials-save-btn"
               onClick={() => {
                 void handleSaveCredentials();
               }}
@@ -673,13 +761,22 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
         <p style={{ margin: 0, color: 'var(--md-sys-color-on-surface-variant)' }}>
           {t('preview.authHint')}
         </p>
+        {credsError && (
+          <div className="m-error-banner" role="alert" data-testid="detail-credentials-error">
+            {credsError}
+          </div>
+        )}
         <label className="m-field">
           <span className="m-field__label">{t('preview.username')}</span>
           <input
             className="m-field__input"
             type="text"
+            data-testid="detail-credentials-username-input"
             value={username}
-            onChange={(e) => setUsername(e.target.value)}
+            onChange={(e) => {
+              setUsername(e.target.value);
+              if (credsError) setCredsError(null);
+            }}
           />
         </label>
         <label className="m-field">
@@ -687,8 +784,18 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
           <input
             className="m-field__input"
             type="password"
+            data-testid="detail-credentials-password-input"
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onChange={(e) => {
+              setPassword(e.target.value);
+              if (credsError) setCredsError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                e.preventDefault();
+                void handleSaveCredentials();
+              }
+            }}
           />
         </label>
       </Dialog>

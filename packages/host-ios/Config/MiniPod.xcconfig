@@ -1,7 +1,7 @@
 // MiniPod iOS app settings (MiniPod target, Debug + Release). Versions move in lockstep with
 // package.json and Android build.gradle: MARKETING_VERSION = versionName, CURRENT_PROJECT_VERSION = versionCode.
-MARKETING_VERSION = 0.1.66
-CURRENT_PROJECT_VERSION = 67
+MARKETING_VERSION = 0.1.67
+CURRENT_PROJECT_VERSION = 68
 PRODUCT_BUNDLE_IDENTIFIER = dev.minipod.app
 IPHONEOS_DEPLOYMENT_TARGET = 17.0
 

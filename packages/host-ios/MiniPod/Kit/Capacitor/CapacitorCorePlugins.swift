@@ -142,8 +142,8 @@ public final class AppPlugin: CapacitorPlugin {
   public static let appName = "Podcasts"
   public static let defaultBundleId = "dev.minipod.app"
   public static let bundleId = defaultBundleId
-  public static let fallbackVersion = "0.1.66"
-  public static let fallbackBuild = "67"
+  public static let fallbackVersion = "0.1.67"
+  public static let fallbackBuild = "68"
   /// URL the app was cold-launched with (`getLaunchUrl`).
   public var launchURL: URL?
   private var observers: [NSObjectProtocol] = []

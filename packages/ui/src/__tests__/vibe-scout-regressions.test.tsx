@@ -990,4 +990,165 @@ describe('Vibe Scout regressions: IME Escape, clipboard fallback, discovery hier
     expect(countryWrap).not.toBeNull();
     expect(countryWrap!.querySelector('svg.m-select__chevron')).not.toBeNull();
   });
+
+  it('blocks same-frame duplicate credential saves and delete-all downloads with synchronous ref locks and surfaces redacted errors cleanly', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const { host } = renderMiniPod({ width: 1200 });
+      await screen.findByText('Syntax & Signal');
+
+      // 1. PodcastDetail credentials save: same-frame double click calls setCredentials strictly once,
+      // disables Save immediately, catches failures with redacted inline + snackbar error, and retries cleanly.
+      fireEvent.click(screen.getByText('Syntax & Signal'));
+      expect(await screen.findByTestId('podcast-detail-screen')).toBeInTheDocument();
+
+      const origSetCreds = host.feeds.setCredentials.bind(host.feeds);
+      const origRefresh = host.feeds.refresh.bind(host.feeds);
+
+      const failCredsGate = createDeferred<void>();
+      const setCredsSpy = vi
+        .spyOn(host.feeds, 'setCredentials')
+        .mockImplementationOnce(async () => {
+          await failCredsGate.promise;
+          throw new Error(
+            'Keystore locked for https://alice:supersecret@private.example/feed.xml',
+          );
+        });
+      const refreshSpy = vi.spyOn(host.feeds, 'refresh');
+
+      fireEvent.click(screen.getByTestId('detail-overflow-btn'));
+      fireEvent.click(await screen.findByTestId('detail-menu-credentials'));
+      expect(await screen.findByTestId('detail-credentials-dialog')).toBeInTheDocument();
+
+      fireEvent.change(screen.getByTestId('detail-credentials-username-input'), {
+        target: { value: 'alice' },
+      });
+      fireEvent.change(screen.getByTestId('detail-credentials-password-input'), {
+        target: { value: 'secret-pass' },
+      });
+
+      const saveCredsBtn = screen.getByTestId('detail-credentials-save-btn');
+      clickTwiceSameFrame(saveCredsBtn);
+      expect(setCredsSpy).toHaveBeenCalledTimes(1);
+      expect(saveCredsBtn).toBeDisabled();
+      expect(refreshSpy).toHaveBeenCalledTimes(0);
+
+      failCredsGate.resolve();
+      const credsErrBanner = await screen.findByTestId('detail-credentials-error');
+      expect(credsErrBanner).toHaveAttribute('role', 'alert');
+      expect(credsErrBanner.textContent).toContain('Keystore locked');
+      expect(credsErrBanner.textContent).not.toContain('supersecret');
+      expect(screen.getByTestId('detail-credentials-dialog')).toBeInTheDocument();
+      expect(saveCredsBtn).not.toBeDisabled();
+      expect(refreshSpy).toHaveBeenCalledTimes(0);
+      const credsErrSnack = await screen.findByTestId('snackbar');
+      expect(credsErrSnack).toHaveAttribute('data-tone', 'error');
+      expect(credsErrSnack.textContent).not.toContain('supersecret');
+
+      // Editing clears the stale inline error banner
+      fireEvent.change(screen.getByTestId('detail-credentials-password-input'), {
+        target: { value: 'updated-pass' },
+      });
+      expect(screen.queryByTestId('detail-credentials-error')).not.toBeInTheDocument();
+
+      // Retry with same-frame double click -> strictly 1 setCredentials + 1 refresh (which catches failure cleanly)
+      act(() => useSnackbarStore.getState().clear());
+      const okCredsGate = createDeferred<void>();
+      setCredsSpy.mockImplementationOnce(async (fk, creds) => {
+        await okCredsGate.promise;
+        return origSetCreds(fk, creds);
+      });
+      const refreshFailGate = createDeferred<void>();
+      refreshSpy.mockImplementationOnce(async () => {
+        await refreshFailGate.promise;
+        throw new Error('HTTP 401 unauthorized');
+      });
+
+      clickTwiceSameFrame(saveCredsBtn);
+      expect(setCredsSpy).toHaveBeenCalledTimes(2);
+      expect(saveCredsBtn).toBeDisabled();
+
+      okCredsGate.resolve();
+      await waitFor(() => {
+        expect(screen.queryByTestId('detail-credentials-dialog')).not.toBeInTheDocument();
+      });
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+      refreshFailGate.resolve();
+      const refreshErrSnack = await screen.findByTestId('snackbar');
+      expect(refreshErrSnack).toHaveAttribute('data-tone', 'error');
+      expect(refreshErrSnack).toHaveTextContent('HTTP 401 unauthorized');
+
+      setCredsSpy.mockRestore();
+      refreshSpy.mockImplementation(origRefresh);
+      refreshSpy.mockRestore();
+
+      // 2. DownloadsPage delete-all: same-frame double click triggers strictly 1 delete per episode (2 total, not 4),
+      // disables button while in flight, isolates partial failures with error snackbar, and retries cleanly.
+      act(() => useSnackbarStore.getState().clear());
+      fireEvent.click(screen.getByTestId('detail-back-btn'));
+      expect(await screen.findByTestId('subscriptions-screen')).toBeInTheDocument();
+      fireEvent.click(await screen.findByTestId('subs-manage-downloads'));
+      expect(await screen.findByTestId('downloads-screen')).toBeInTheDocument();
+      await waitFor(() => {
+        expect(screen.getByTestId('downloads-count')).toHaveTextContent('2');
+      });
+
+      const origDeleteDownload = host.episodes.deleteDownload.bind(host.episodes);
+      const deleteGate = createDeferred<void>();
+      let firstCall = true;
+      const deleteSpy = vi
+        .spyOn(host.episodes, 'deleteDownload')
+        .mockImplementation(async (epKey) => {
+          const shouldFail = firstCall;
+          firstCall = false;
+          await deleteGate.promise;
+          if (shouldFail) {
+            throw new Error('Disk I/O busy');
+          }
+          return origDeleteDownload(epKey);
+        });
+
+      const deleteAllBtn = screen.getByTestId('downloads-delete-all-btn');
+      clickTwiceSameFrame(deleteAllBtn);
+      expect(deleteSpy).toHaveBeenCalledTimes(2);
+      expect(deleteAllBtn).toBeDisabled();
+
+      deleteGate.resolve();
+      const partialErrSnack = await screen.findByTestId('snackbar');
+      expect(partialErrSnack).toHaveAttribute('data-tone', 'error');
+      expect(partialErrSnack).toHaveTextContent('Disk I/O busy');
+      await waitFor(() => {
+        expect(screen.getByTestId('downloads-count')).toHaveTextContent('1');
+      });
+      expect(deleteAllBtn).not.toBeDisabled();
+
+      // Retry delete-all with same-frame double click -> strictly 1 call for the 1 remaining download, silent success
+      act(() => useSnackbarStore.getState().clear());
+      const retryGate = createDeferred<void>();
+      deleteSpy.mockImplementationOnce(async (epKey) => {
+        await retryGate.promise;
+        return origDeleteDownload(epKey);
+      });
+
+      clickTwiceSameFrame(deleteAllBtn);
+      expect(deleteSpy).toHaveBeenCalledTimes(3);
+      expect(deleteAllBtn).toBeDisabled();
+
+      retryGate.resolve();
+      expect(await screen.findByTestId('downloads-empty')).toBeInTheDocument();
+      expect(screen.queryByTestId('snackbar')).toBeNull();
+      deleteSpy.mockRestore();
+
+      await new Promise((r) => setTimeout(r, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

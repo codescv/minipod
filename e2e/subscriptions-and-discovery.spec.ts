@@ -236,6 +236,195 @@ test.describe('@subscriptions-and-library Home Subscriptions, Podcast Detail & D
       await context.close();
     }
   });
+
+  test('blocks same-frame duplicate credential saves in PodcastDetail and delete-all downloads in DownloadsPage across light/dark desktop and mobile', async ({
+    browser,
+    baseURL,
+  }) => {
+    for (const preset of ['desktop', 'mobile'] as const) {
+      const { context, page, errors, unexpectedExternalUrls } = await openPresetPage(
+        browser,
+        preset,
+        '/',
+        baseURL,
+        preset === 'mobile' ? 'dark' : 'light',
+      );
+      try {
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __minipodDevHost: {
+              feeds: {
+                setCredentials: (feedKey: string, creds: unknown) => Promise<void>;
+                refresh: (feedKey: string) => Promise<unknown>;
+              };
+              episodes: {
+                deleteDownload: (episodeKey: string) => Promise<void>;
+              };
+            };
+            __subLockTest: {
+              setCredsCalls: number;
+              refreshCalls: number;
+              deleteCalls: number;
+              failNextCreds: boolean;
+              failFirstDelete: boolean;
+            };
+          };
+          const host = w.__minipodDevHost;
+          const state = {
+            setCredsCalls: 0,
+            refreshCalls: 0,
+            deleteCalls: 0,
+            failNextCreds: true,
+            failFirstDelete: true,
+          };
+          w.__subLockTest = state;
+
+          const origSetCreds = host.feeds.setCredentials.bind(host.feeds);
+          host.feeds.setCredentials = async (feedKey: string, creds: unknown) => {
+            state.setCredsCalls += 1;
+            await new Promise((r) => setTimeout(r, 90));
+            if (state.failNextCreds) {
+              state.failNextCreds = false;
+              throw new Error('Credentials storage temporarily locked');
+            }
+            return origSetCreds(feedKey, creds);
+          };
+
+          const origRefresh = host.feeds.refresh.bind(host.feeds);
+          host.feeds.refresh = async (feedKey: string) => {
+            state.refreshCalls += 1;
+            await new Promise((r) => setTimeout(r, 60));
+            return origRefresh(feedKey);
+          };
+
+          const origDelete = host.episodes.deleteDownload.bind(host.episodes);
+          host.episodes.deleteDownload = async (episodeKey: string) => {
+            state.deleteCalls += 1;
+            const shouldFail = state.failFirstDelete;
+            state.failFirstDelete = false;
+            await new Promise((r) => setTimeout(r, 90));
+            if (shouldFail) {
+              throw new Error('Download file locked by OS');
+            }
+            return origDelete(episodeKey);
+          };
+        });
+
+        // 1. PodcastDetail credentials dialog: same-frame double click -> disabled in flight,
+        // 1 failed call -> inline alert + error snackbar -> retry succeeds with 1 save + 1 refresh.
+        await page.locator('[data-testid^="feed-tile-"]').filter({ hasText: 'Syntax & Signal' }).click();
+        await expect(page.getByTestId('podcast-detail-screen')).toBeVisible();
+        await page.getByTestId('detail-overflow-btn').click();
+        await page.getByTestId('detail-menu-credentials').click();
+        await expect(page.getByTestId('detail-credentials-dialog')).toBeVisible();
+        await page.getByTestId('detail-credentials-username-input').fill('listener');
+        await page.getByTestId('detail-credentials-password-input').fill('pw-123');
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="detail-credentials-save-btn"]',
+          );
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('detail-credentials-save-btn')).toBeDisabled();
+        await expect(page.getByTestId('detail-credentials-error')).toContainText(
+          'Credentials storage temporarily locked',
+        );
+        await expect(page.locator('[data-testid="snackbar"][data-tone="error"]')).toContainText(
+          'Credentials storage temporarily locked',
+        );
+        await expect(page.getByTestId('detail-credentials-save-btn')).toBeEnabled();
+        await assertNoHorizontalOverflow(page, `detail creds error ${preset}`);
+
+        // Verify error dialog renders cleanly in the opposite theme too
+        const altTheme = preset === 'mobile' ? 'light' : 'dark';
+        await page.emulateMedia({ colorScheme: altTheme });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', altTheme);
+        await assertNoHorizontalOverflow(page, `detail creds error ${preset} ${altTheme}`);
+
+        const afterCredsFail = await page.evaluate(
+          () =>
+            (window as unknown as { __subLockTest: { setCredsCalls: number; refreshCalls: number } })
+              .__subLockTest,
+        );
+        expect(afterCredsFail.setCredsCalls).toBe(1);
+        expect(afterCredsFail.refreshCalls).toBe(0);
+
+        // Retry with same-frame double click -> strictly 1 additional save + 1 refresh
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="detail-credentials-save-btn"]',
+          );
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('detail-credentials-dialog')).toHaveCount(0);
+        await page.waitForFunction(
+          () =>
+            (window as unknown as { __subLockTest: { refreshCalls: number } }).__subLockTest
+              .refreshCalls === 1,
+        );
+        await page.waitForTimeout(100);
+        const afterCredsOk = await page.evaluate(
+          () =>
+            (window as unknown as { __subLockTest: { setCredsCalls: number; refreshCalls: number } })
+              .__subLockTest,
+        );
+        expect(afterCredsOk.setCredsCalls).toBe(2);
+        expect(afterCredsOk.refreshCalls).toBe(1);
+
+        // 2. DownloadsPage delete-all: same-frame double click across 2 seeded downloads ->
+        // disabled in flight, strictly 2 deleteDownload calls (not 4), partial failure snackbar,
+        // retry removes remaining 1 download with 1 call (3 total) and reaches empty state.
+        await page.getByTestId('detail-back-btn').click();
+        await expect(page.getByTestId('subscriptions-screen')).toBeVisible();
+        await page.getByTestId('subs-manage-downloads').click();
+        await expect(page.getByTestId('downloads-screen')).toBeVisible();
+        await expect(page.getByTestId('downloads-count')).toHaveText('2');
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="downloads-delete-all-btn"]',
+          );
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('downloads-delete-all-btn')).toBeDisabled();
+        await expect(page.locator('[data-testid="snackbar"][data-tone="error"]')).toContainText(
+          'Download file locked by OS',
+        );
+        await expect(page.getByTestId('downloads-count')).toHaveText('1');
+        await expect(page.getByTestId('downloads-delete-all-btn')).toBeEnabled();
+        await assertNoHorizontalOverflow(page, `downloads delete-all partial error ${preset}`);
+
+        const afterFirstDeleteAll = await page.evaluate(
+          () => (window as unknown as { __subLockTest: { deleteCalls: number } }).__subLockTest.deleteCalls,
+        );
+        expect(afterFirstDeleteAll).toBe(2);
+
+        // Retry same-frame double click -> strictly 1 call for the 1 remaining episode
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="downloads-delete-all-btn"]',
+          );
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('downloads-empty')).toBeVisible();
+        const afterRetryDeleteAll = await page.evaluate(
+          () => (window as unknown as { __subLockTest: { deleteCalls: number } }).__subLockTest.deleteCalls,
+        );
+        expect(afterRetryDeleteAll).toBe(3);
+        await assertNoHorizontalOverflow(page, `downloads empty ${preset}`);
+
+        expect(unexpectedExternalUrls).toEqual([]);
+        errors.assertZeroErrors(`detail credentials & downloads delete-all locks (${preset})`);
+      } finally {
+        await context.close();
+      }
+    }
+  });
 });
 
 test.describe('@discovery-and-add Discovery, Top Charts, Federated Search & Feed Preview', () => {

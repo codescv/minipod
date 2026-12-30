@@ -196,7 +196,7 @@ export interface UpdateStoreState {
 
 export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   status: 'idle',
-  currentVersion: '0.1.66',
+  currentVersion: '0.1.67',
   release: undefined,
   progressPercent: 0,
   downloadedBytes: 0,
@@ -233,7 +233,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
       isNativeCapacitorRuntime() && !isIosCapacitorRuntime()
         ? await getOtaStatus().catch(() => null)
         : null;
-    const currentVersion = otaStatus?.bundledVersion || host.info.appVersion || '0.1.66';
+    const currentVersion = otaStatus?.bundledVersion || host.info.appVersion || '0.1.67';
     set({
       status: 'checking',
       currentVersion,
@@ -457,7 +457,7 @@ export const useUpdateStore = create<UpdateStoreState>((set, get) => ({
   reset() {
     set({
       status: 'idle',
-      currentVersion: '0.1.66',
+      currentVersion: '0.1.67',
       release: undefined,
       progressPercent: 0,
       downloadedBytes: 0,
