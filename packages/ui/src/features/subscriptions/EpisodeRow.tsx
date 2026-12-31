@@ -12,6 +12,7 @@ import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import type { EpisodeKey, EpisodeRow as EpisodeRowModel } from '@minipod/core';
 import {
   ArtworkImage,
+  ArtworkPlaceholder,
   BottomSheet,
   Button,
   ContextMenu,
@@ -419,7 +420,7 @@ export const EpisodeRow = memo(function EpisodeRow({
                 className="m-episode-row__thumb-img"
                 loading="lazy"
                 draggable={false}
-                placeholder={<Icon name="podcasts" size={20} />}
+                placeholder={<ArtworkPlaceholder title={feedTitle} iconSize={20} />}
               />
             </div>
 
@@ -559,7 +560,7 @@ export const EpisodeRow = memo(function EpisodeRow({
                   fallbackSrc={feedImageUrl}
                   allowProxyFallback={allowProxy}
                   style={{ width: 64, height: 64, objectFit: 'cover', display: 'block' }}
-                  placeholder={<Icon name="podcasts" size={28} />}
+                  placeholder={<ArtworkPlaceholder title={feedTitle} size="lg" iconSize={28} />}
                 />
               </div>
               <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>

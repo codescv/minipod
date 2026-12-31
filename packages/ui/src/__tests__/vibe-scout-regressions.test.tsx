@@ -1,9 +1,11 @@
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SearchResult } from '@minipod/core';
+import { useRouteStore } from '../app/routes';
 import { openOpmlImportWithXml } from '../features/add/OpmlImport';
 import { copyTextToClipboard } from '../lib/clipboard';
 import { extractErrorMessage } from '../lib/errors';
+import { useSettingsStore } from '../stores/settings';
 import { useSnackbarStore } from '../stores/snackbar';
 import { renderMiniPod } from './test-helpers';
 
@@ -1150,5 +1152,297 @@ describe('Vibe Scout regressions: IME Escape, clipboard fallback, discovery hier
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('guards RSSHub save with synchronous ref lock, rolls back failed settings update with redacted feedback, and prevents scrim right-click or drag-out dismissal', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const { host } = renderMiniPod({ width: 1200 });
+      await screen.findByText('Syntax & Signal');
+
+      // Open AddSearch -> RSSHub instance dialog
+      fireEvent.click(screen.getByTestId('nav-rail-add-fab'));
+      expect(await screen.findByTestId('add-search-screen')).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId('add-overflow-btn'));
+      fireEvent.click(await screen.findByTestId('add-menu-rsshub'));
+      const dialog = await screen.findByTestId('rsshub-dialog');
+      const scrim = dialog.parentElement as HTMLDivElement;
+      expect(scrim).toHaveClass('m-scrim');
+
+      const urlInput = screen.getByTestId('rsshub-url-input') as HTMLInputElement;
+      fireEvent.change(urlInput, { target: { value: 'https://bad.rsshub.example' } });
+
+      // Right-click & middle-click on scrim MUST NOT dismiss dialog or lose unsaved draft
+      fireEvent.mouseDown(scrim, { button: 2 });
+      fireEvent.mouseUp(scrim, { button: 2 });
+      fireEvent.contextMenu(scrim, { button: 2 });
+      expect(screen.getByTestId('rsshub-dialog')).toBeInTheDocument();
+      expect(urlInput.value).toBe('https://bad.rsshub.example');
+
+      fireEvent.mouseDown(scrim, { button: 1 });
+      fireEvent.mouseUp(scrim, { button: 1 });
+      expect(screen.getByTestId('rsshub-dialog')).toBeInTheDocument();
+
+      // Drag from inside dialog out onto scrim MUST NOT dismiss
+      fireEvent.mouseDown(urlInput, { button: 0 });
+      fireEvent.mouseUp(scrim, { button: 0 });
+      fireEvent.click(scrim, { button: 0 });
+      expect(screen.getByTestId('rsshub-dialog')).toBeInTheDocument();
+      expect(urlInput.value).toBe('https://bad.rsshub.example');
+
+      // Press on scrim and release inside dialog (even when browser dispatches click on common ancestor scrim) MUST NOT dismiss
+      fireEvent.mouseDown(scrim, { button: 0 });
+      fireEvent.mouseUp(dialog, { button: 0 });
+      fireEvent.click(scrim, { button: 0 });
+      expect(screen.getByTestId('rsshub-dialog')).toBeInTheDocument();
+
+      // Same-frame double click on Save when persistence fails -> strictly 1 call, rollback, alert + snackbar, 0 unhandled rejections
+      const origUpdate = host.settings.update.bind(host.settings);
+      const failGate = createDeferred<void>();
+      const updateSpy = vi
+        .spyOn(host.settings, 'update')
+        .mockImplementationOnce(async () => {
+          await failGate.promise;
+          throw new Error('Settings write failed token=rsshub_secret_42');
+        });
+
+      const saveBtn = screen.getByTestId('rsshub-save-btn');
+      clickTwiceSameFrame(saveBtn);
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+      expect(saveBtn).toBeDisabled();
+
+      failGate.resolve();
+      const errBanner = await screen.findByTestId('rsshub-error');
+      expect(errBanner).toHaveAttribute('role', 'alert');
+      expect(errBanner.textContent).toContain('Settings write failed');
+      expect(errBanner.textContent).not.toContain('rsshub_secret_42');
+      const errSnack = await screen.findByTestId('snackbar');
+      expect(errSnack).toHaveAttribute('data-tone', 'error');
+      expect(errSnack.textContent).not.toContain('rsshub_secret_42');
+
+      // Optimistic settings write was rolled back cleanly
+      expect(useSettingsStore.getState().settings.rsshubBaseUrl).toBeUndefined();
+      expect(screen.getByTestId('rsshub-dialog')).toBeInTheDocument();
+      expect(saveBtn).not.toBeDisabled();
+
+      // Editing clears stale inline error banner
+      fireEvent.change(urlInput, { target: { value: 'https://good.rsshub.example/' } });
+      expect(screen.queryByTestId('rsshub-error')).not.toBeInTheDocument();
+
+      // Retry with same-frame double click -> strictly 1 call, persists normalized URL, closes dialog
+      act(() => useSnackbarStore.getState().clear());
+      const okGate = createDeferred<void>();
+      updateSpy.mockImplementationOnce(async (patch) => {
+        await okGate.promise;
+        return origUpdate(patch);
+      });
+      clickTwiceSameFrame(saveBtn);
+      expect(updateSpy).toHaveBeenCalledTimes(2);
+      expect(saveBtn).toBeDisabled();
+
+      okGate.resolve();
+      await waitFor(() => {
+        expect(screen.queryByTestId('rsshub-dialog')).not.toBeInTheDocument();
+      });
+      expect(useSettingsStore.getState().settings.rsshubBaseUrl).toBe('https://good.rsshub.example');
+      expect((await host.settings.get()).rsshubBaseUrl).toBe('https://good.rsshub.example');
+      expect(await screen.findByTestId('snackbar')).toHaveTextContent('RSSHub instance saved');
+      updateSpy.mockRestore();
+
+      // Primary left-button press + release on Dialog scrim closes dialog cleanly
+      fireEvent.click(screen.getByTestId('add-overflow-btn'));
+      fireEvent.click(await screen.findByTestId('add-menu-rsshub'));
+      const reopened = await screen.findByTestId('rsshub-dialog');
+      const reopenedScrim = reopened.parentElement as HTMLDivElement;
+      fireEvent.mouseDown(reopenedScrim, { button: 0 });
+      fireEvent.click(reopenedScrim, { button: 0 });
+      await waitFor(() => {
+        expect(screen.queryByTestId('rsshub-dialog')).not.toBeInTheDocument();
+      });
+
+      // BottomSheet scrim ALSO ignores right-click and drag-out, closing only on left-click on scrim
+      fireEvent.click(screen.getByTestId('desktop-sleep-btn'));
+      const sheet = await screen.findByTestId('sleep-timer-sheet');
+      const sheetScrim = sheet.parentElement as HTMLDivElement;
+      expect(sheetScrim).toHaveClass('m-scrim--bottom');
+
+      fireEvent.mouseDown(sheetScrim, { button: 2 });
+      fireEvent.mouseUp(sheetScrim, { button: 2 });
+      fireEvent.contextMenu(sheetScrim, { button: 2 });
+      expect(screen.getByTestId('sleep-timer-sheet')).toBeInTheDocument();
+
+      fireEvent.mouseDown(sheet, { button: 0 });
+      fireEvent.mouseUp(sheetScrim, { button: 0 });
+      fireEvent.click(sheetScrim, { button: 0 });
+      expect(screen.getByTestId('sleep-timer-sheet')).toBeInTheDocument();
+
+      fireEvent.mouseDown(sheetScrim, { button: 0 });
+      fireEvent.click(sheetScrim, { button: 0 });
+      await waitFor(() => {
+        expect(screen.queryByTestId('sleep-timer-sheet')).not.toBeInTheDocument();
+      });
+
+      await new Promise((r) => setTimeout(r, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('unifies Settings trailing chevrons, podcast initial placeholders across timeline/queue/player, and Subscriptions header actions on desktop vs mobile', async () => {
+    // 1. Desktop (1200px): no duplicate Settings gear, labeled doneAll mark-all button, consistent 'S' placeholders, uniform Settings chevrons
+    const desktop = renderMiniPod({ width: 1200 });
+    await screen.findByText('Syntax & Signal');
+
+    expect(screen.queryByTestId('subs-settings-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('nav-rail-settings')).toBeInTheDocument();
+
+    const manageDownloadsBtn = screen.getByTestId('subs-manage-downloads');
+    const manageDownloadsPath = manageDownloadsBtn.querySelector('svg path')?.getAttribute('d') ?? '';
+    expect(manageDownloadsPath).not.toContain('M12 2C6.48');
+
+    const markAllBtn = screen.getByTestId('subs-mark-all-played-btn');
+    expect(markAllBtn).toHaveTextContent('Mark all as played');
+    expect(markAllBtn.querySelector('svg')).not.toBeNull();
+
+    // Idle desktop player cover shows generic microphone icon; Syntax & Signal timeline rows show 'S' initial
+    const idleCover = screen.getByTestId('desktop-cover-btn');
+    expect(idleCover).toHaveAttribute('data-placeholder-kind', 'icon');
+    expect(idleCover.querySelector('svg')).not.toBeNull();
+
+    const timelineList = screen.getByTestId('subs-timeline-list');
+    const syntaxTimelineRow = Array.from(timelineList.querySelectorAll('[data-testid^="episode-row-"]')).find(
+      (el) => el.textContent?.includes('SQLite WAL Mode on Desktop'),
+    );
+    expect(syntaxTimelineRow).toBeDefined();
+    // jsdom does not decode data:image/svg+xml; simulate broken cover load like Chromium does for artworkless/broken covers
+    const syntaxRowImg = syntaxTimelineRow!.querySelector('img');
+    if (syntaxRowImg) fireEvent.error(syntaxRowImg);
+    const rowPlaceholder = syntaxTimelineRow!.querySelector('.m-artwork-placeholder');
+    expect(rowPlaceholder).toHaveAttribute('data-placeholder-kind', 'initial');
+    expect(rowPlaceholder).toHaveTextContent('S');
+    expect(rowPlaceholder?.querySelector('svg')).toBeNull();
+
+    // Queue row for Syntax & Signal reuses 'S' initial, and playing it updates DesktopPlayerBar cover to 'S'
+    fireEvent.click(screen.getByTestId('nav-rail-queue'));
+    expect(await screen.findByTestId('queue-screen')).toBeInTheDocument();
+    const firstQueueRow = await screen.findByTestId('queue-row-0');
+    const queueRowImg = firstQueueRow.querySelector('img');
+    if (queueRowImg) fireEvent.error(queueRowImg);
+    const queuePlaceholder = firstQueueRow.querySelector('.m-artwork-placeholder');
+    expect(queuePlaceholder).toHaveAttribute('data-placeholder-kind', 'initial');
+    expect(queuePlaceholder).toHaveTextContent('S');
+
+    fireEvent.click(firstQueueRow);
+    await waitFor(() => {
+      expect(screen.getByTestId('desktop-now-playing-title')).toHaveTextContent('Zero-Backend Sync');
+    });
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const cover = screen.getByTestId('desktop-cover-btn');
+      if (cover.tagName !== 'IMG') break;
+      fireEvent.error(cover);
+    }
+    await waitFor(() => {
+      const activeCover = screen.getByTestId('desktop-cover-btn');
+      expect(activeCover).toHaveAttribute('data-placeholder-kind', 'initial');
+      expect(activeCover).toHaveTextContent('S');
+    });
+
+    // SettingsPage: all 4 clickable rows display a 20px vector chevronRight icon and zero raw `›` characters
+    fireEvent.click(screen.getByTestId('nav-rail-settings'));
+    const settingsScreen = await screen.findByTestId('settings-screen');
+    expect(settingsScreen.querySelectorAll('[data-settings-row]')).toHaveLength(9);
+    for (const testId of [
+      'settings-row-provider',
+      'settings-row-device-name',
+      'settings-row-import-opml',
+      'settings-row-export-opml',
+    ]) {
+      const row = screen.getByTestId(testId);
+      const chevron = row.querySelector('svg.m-settings-row__chevron');
+      expect(chevron).not.toBeNull();
+      expect(chevron?.getAttribute('width')).toBe('20');
+      expect(chevron?.getAttribute('height')).toBe('20');
+      expect(row.textContent).not.toContain('›');
+    }
+
+    desktop.unmount();
+    useRouteStore.getState().reset();
+
+    // 2. Mobile (390px): subs-settings-btn stays accessible and mark-all-played is a compact icon button
+    renderMiniPod({ width: 390 });
+    await screen.findByText('Syntax & Signal');
+    expect(screen.getByTestId('subs-settings-btn')).toBeInTheDocument();
+    const mobileMarkAll = screen.getByTestId('subs-mark-all-played-btn');
+    expect(mobileMarkAll).toHaveAttribute('aria-label', 'Mark all as played');
+    expect(mobileMarkAll.textContent?.trim()).toBe('');
+    expect(mobileMarkAll.querySelector('svg')).not.toBeNull();
+  });
+
+  it('rolls back overlapping failed useSettingsStore updates without resurrecting failed keys or clobbering authoritative resets/receives', async () => {
+    const { host, unmount } = renderMiniPod({ width: 1200 });
+    await screen.findByText('Syntax & Signal');
+    unmount();
+
+    const gateA = createDeferred<void>();
+    const gateB = createDeferred<void>();
+    const updateSpy = vi
+      .spyOn(host.settings, 'update')
+      .mockImplementationOnce(async () => {
+        await gateA.promise;
+        throw new Error('fail A');
+      })
+      .mockImplementationOnce(async () => {
+        await gateB.promise;
+        throw new Error('fail B');
+      });
+
+    const pA = useSettingsStore
+      .getState()
+      .update(host, { rsshubBaseUrl: 'https://failed-a.example' })
+      .catch(() => 'errA');
+    const pB = useSettingsStore
+      .getState()
+      .update(host, { backgroundRefreshHours: 12 })
+      .catch(() => 'errB');
+
+    expect(useSettingsStore.getState().settings.rsshubBaseUrl).toBe('https://failed-a.example');
+    expect(useSettingsStore.getState().settings.backgroundRefreshHours).toBe(12);
+
+    // Fail A first -> rolls back rsshubBaseUrl only, keeping B's in-flight optimistic value
+    gateA.resolve();
+    expect(await pA).toBe('errA');
+    expect(useSettingsStore.getState().settings.rsshubBaseUrl).toBeUndefined();
+    expect(useSettingsStore.getState().settings.backgroundRefreshHours).toBe(12);
+
+    // Fail B second -> rolls back backgroundRefreshHours without resurrecting failed A
+    gateB.resolve();
+    expect(await pB).toBe('errB');
+    expect(useSettingsStore.getState().settings.rsshubBaseUrl).toBeUndefined();
+    expect(useSettingsStore.getState().settings.backgroundRefreshHours).toBe(3);
+
+    // Authoritative receive() while an update is in flight prevents stale failure rollback from clobbering it
+    const gateC = createDeferred<void>();
+    updateSpy.mockImplementationOnce(async () => {
+      await gateC.promise;
+      throw new Error('fail C');
+    });
+    const pC = useSettingsStore
+      .getState()
+      .update(host, { rsshubBaseUrl: 'https://stale-c.example' })
+      .catch(() => 'errC');
+    useSettingsStore.getState().receive({
+      ...useSettingsStore.getState().settings,
+      rsshubBaseUrl: 'https://stale-c.example',
+    });
+    gateC.resolve();
+    expect(await pC).toBe('errC');
+    expect(useSettingsStore.getState().settings.rsshubBaseUrl).toBe('https://stale-c.example');
+    updateSpy.mockRestore();
   });
 });

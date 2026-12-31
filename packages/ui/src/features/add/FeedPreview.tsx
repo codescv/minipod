@@ -15,6 +15,7 @@ import { dispatchBackNavigation } from '../../app/back';
 import { useRouteStore } from '../../app/routes';
 import {
   ArtworkImage,
+  ArtworkPlaceholder,
   Button,
   ContextMenu,
   cx,
@@ -443,9 +444,12 @@ export function FeedPreview({ url, preview, authChallenge, choices }: FeedPrevie
               allowProxyFallback={allowProxy}
               className="m-feed-hero__cover"
               placeholder={
-                <div className="m-feed-hero__cover" style={{ display: 'grid', placeItems: 'center' }}>
-                  <Icon name="podcasts" size={32} />
-                </div>
+                <ArtworkPlaceholder
+                  title={preview.parsed.title ?? preview.url}
+                  size="lg"
+                  className="m-feed-hero__cover"
+                  iconSize={32}
+                />
               }
             />
             <div className="m-feed-hero__info">
@@ -721,7 +725,12 @@ const PreviewEpisodeRow = memo(function PreviewEpisodeRow({
               className="m-episode-row__thumb-img"
               loading="lazy"
               draggable={false}
-              placeholder={<Icon name="podcasts" size={20} />}
+              placeholder={
+                <ArtworkPlaceholder
+                  title={preview.parsed.title ?? preview.url}
+                  iconSize={20}
+                />
+              }
             />
           </div>
           <div className="m-episode-row__body">

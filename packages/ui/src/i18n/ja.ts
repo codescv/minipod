@@ -135,6 +135,7 @@ export const ja: Messages = {
   'add.rsshubHint': '小宇宙リンクや制限付きフィードの解決に使います。空欄なら内蔵の公開インスタンスを自動で切り替え、カスタム URL は優先されます。',
   'add.rsshubUrlLabel': 'カスタム RSSHub URL（任意）',
   'add.rsshubSaved': 'RSSHub インスタンスを保存しました',
+  'add.rsshubSaveFailed': 'RSSHub インスタンスを保存できませんでした。もう一度お試しください。',
 
   'preview.title': 'フィードのプレビュー',
   'preview.subscribe': '登録する',

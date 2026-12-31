@@ -31,26 +31,83 @@ export interface SettingsStoreState {
   reset(): void;
 }
 
-export const useSettingsStore = create<SettingsStoreState>()((set) => ({
+let settingsRevision = 0;
+let authoritativeRevision = 0;
+let confirmedSettings: AppSettings = DEFAULT_APP_SETTINGS;
+
+function applySettingsPatch(base: AppSettings, patch: Partial<AppSettings>): AppSettings {
+  return {
+    ...base,
+    ...patch,
+    sync: patch.sync ? { ...base.sync, ...patch.sync } : base.sync,
+  };
+}
+
+export const useSettingsStore = create<SettingsStoreState>()((set, get) => ({
   settings: DEFAULT_APP_SETTINGS,
   loaded: false,
   load: async (host) => {
+    const rev = ++settingsRevision;
     const fetched = await host.settings.get();
-    set({ settings: fetched, loaded: true });
+    if (rev === settingsRevision) {
+      authoritativeRevision += 1;
+      confirmedSettings = fetched;
+      set({ settings: fetched, loaded: true });
+    }
     return fetched;
   },
   update: async (host, patch) => {
-    set((s) => ({
-      settings: {
-        ...s.settings,
-        ...patch,
-        sync: patch.sync ? { ...s.settings.sync, ...patch.sync } : s.settings.sync,
-      },
-    }));
-    const saved = await host.settings.update(patch);
-    set({ settings: saved, loaded: true });
-    return saved;
+    const baseAuthRev = authoritativeRevision;
+    const optimistic = applySettingsPatch(get().settings, patch);
+    const rev = ++settingsRevision;
+    set({ settings: optimistic });
+    try {
+      const saved = await host.settings.update(patch);
+      authoritativeRevision += 1;
+      confirmedSettings = saved;
+      if (rev === settingsRevision) {
+        set({ settings: saved, loaded: true });
+      }
+      return saved;
+    } catch (err) {
+      if (baseAuthRev === authoritativeRevision) {
+        settingsRevision += 1;
+        const fallback = confirmedSettings;
+        set((s) => {
+          const rolled: Record<string, unknown> = { ...s.settings };
+          for (const key of Object.keys(patch) as (keyof AppSettings)[]) {
+            if (key === 'sync' && patch.sync) {
+              const nextSync: Record<string, unknown> = { ...s.settings.sync };
+              for (const sk of Object.keys(patch.sync) as (keyof AppSettings['sync'])[]) {
+                if (nextSync[sk] === optimistic.sync[sk]) {
+                  nextSync[sk] = fallback.sync[sk];
+                }
+              }
+              rolled.sync = nextSync;
+            } else if (rolled[key] === optimistic[key]) {
+              if (key in fallback) {
+                rolled[key] = fallback[key];
+              } else {
+                delete rolled[key];
+              }
+            }
+          }
+          return { settings: rolled as unknown as AppSettings };
+        });
+      }
+      throw err;
+    }
   },
-  receive: (settings) => set({ settings, loaded: true }),
-  reset: () => set({ settings: DEFAULT_APP_SETTINGS, loaded: false }),
+  receive: (settings) => {
+    settingsRevision += 1;
+    authoritativeRevision += 1;
+    confirmedSettings = settings;
+    set({ settings, loaded: true });
+  },
+  reset: () => {
+    settingsRevision += 1;
+    authoritativeRevision += 1;
+    confirmedSettings = DEFAULT_APP_SETTINGS;
+    set({ settings: DEFAULT_APP_SETTINGS, loaded: false });
+  },
 }));

@@ -278,6 +278,35 @@ test.describe('@settings-and-sync Settings, Cloud Sync, Agent Feedback & Light/D
           expect(selectMetrics!.lang.chevronRightGap).toBeGreaterThanOrEqual(8);
           expect(Math.abs(selectMetrics!.refresh.left - selectMetrics!.lang.left)).toBeLessThanOrEqual(1);
           expect(Math.abs(selectMetrics!.refresh.width - selectMetrics!.lang.width)).toBeLessThanOrEqual(1);
+
+          // Check all 4 clickable settings rows use unified 20px vector chevrons and zero tiny text `›`
+          const rowChevronMetrics = await page.evaluate(() => {
+            const ids = [
+              'settings-row-provider',
+              'settings-row-device-name',
+              'settings-row-import-opml',
+              'settings-row-export-opml',
+            ];
+            return ids.map((id) => {
+              const row = document.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+              const svg = row?.querySelector<SVGSVGElement>('svg.m-settings-row__chevron');
+              const rect = svg?.getBoundingClientRect() ?? null;
+              return {
+                id,
+                hasRawGlyph: Boolean(row?.textContent?.includes('›')),
+                hasSvg: Boolean(svg),
+                width: rect ? rect.width : 0,
+                height: rect ? rect.height : 0,
+              };
+            });
+          });
+          for (const item of rowChevronMetrics) {
+            expect(item.hasRawGlyph, `${item.id} should not render raw text chevron`).toBe(false);
+            expect(item.hasSvg, `${item.id} should render vector chevron`).toBe(true);
+            expect(item.width).toBeGreaterThanOrEqual(18);
+            expect(item.height).toBeGreaterThanOrEqual(18);
+          }
+
           await assertNoHorizontalOverflow(page, `settings selects ${preset} ${scheme}`);
         }
 

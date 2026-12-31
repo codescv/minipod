@@ -3,7 +3,15 @@
  */
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useRouteStore } from '../../app/routes';
-import { ArtworkImage, BottomSheet, Button, Icon, IconButton, shouldUseImageProxy } from '../../components/m3';
+import {
+  ArtworkImage,
+  ArtworkPlaceholder,
+  BottomSheet,
+  Button,
+  Icon,
+  IconButton,
+  shouldUseImageProxy,
+} from '../../components/m3';
 import { useHost } from '../../host/HostContext';
 import { useT } from '../../i18n';
 import { formatClock, formatRemainingClock, formatSpeed } from '../../lib/format';
@@ -161,7 +169,9 @@ function ExpandedPlayerContent({
                 allowProxyFallback={shouldUseImageProxy(host.info.platform)}
                 className="m-expanded-player__artwork"
                 testId="expanded-artwork-img"
-                placeholder={<Icon name="podcasts" size={72} />}
+                placeholder={
+                  <ArtworkPlaceholder title={player.feedTitle} size="xl" iconSize={72} />
+                }
               />
             </div>
           )}

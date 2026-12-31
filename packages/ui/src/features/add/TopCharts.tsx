@@ -3,7 +3,7 @@
  */
 import { useEffect, useState } from 'react';
 import type { CountryCode, SearchResult } from '@minipod/core';
-import { ArtworkImage, Icon, shouldUseImageProxy } from '../../components/m3';
+import { ArtworkImage, ArtworkPlaceholder, Icon, shouldUseImageProxy } from '../../components/m3';
 import { useHost } from '../../host/HostContext';
 import { useT } from '../../i18n';
 import { useSettingsStore } from '../../stores/settings';
@@ -141,9 +141,11 @@ export function TopCharts({
                 className="m-result-row__cover"
                 loading="lazy"
                 placeholder={
-                  <div className="m-result-row__cover" style={{ display: 'grid', placeItems: 'center' }}>
-                    <Icon name="podcasts" size={22} />
-                  </div>
+                  <ArtworkPlaceholder
+                    title={item.title}
+                    className="m-result-row__cover"
+                    iconSize={22}
+                  />
                 }
               />
               <div style={{ flex: 1, minWidth: 0 }}>

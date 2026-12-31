@@ -233,6 +233,43 @@ function useEscapeDismiss(open: boolean, onDismiss: () => void): void {
   }, [open]);
 }
 
+function useScrimDismiss(open: boolean, onClose: () => void) {
+  const armedRef = useRef(false);
+
+  useEffect(() => {
+    if (!open) {
+      armedRef.current = false;
+      return;
+    }
+    const disarm = () => {
+      armedRef.current = false;
+    };
+    window.addEventListener('blur', disarm);
+    return () => {
+      armedRef.current = false;
+      window.removeEventListener('blur', disarm);
+    };
+  }, [open]);
+
+  return {
+    onMouseDown: (e: ReactMouseEvent<HTMLDivElement>) => {
+      armedRef.current = e.button === 0 && e.target === e.currentTarget;
+    },
+    onMouseUp: (e: ReactMouseEvent<HTMLDivElement>) => {
+      if (e.button !== 0 || e.target !== e.currentTarget) {
+        armedRef.current = false;
+      }
+    },
+    onClick: (e: ReactMouseEvent<HTMLDivElement>) => {
+      const shouldClose = armedRef.current && e.button === 0 && e.target === e.currentTarget;
+      armedRef.current = false;
+      if (shouldClose) {
+        onClose();
+      }
+    },
+  };
+}
+
 export function Dialog({
   open,
   onClose,
@@ -257,10 +294,11 @@ export function Dialog({
   }, [open, onClose]);
 
   useEscapeDismiss(open, onClose);
+  const scrimHandlers = useScrimDismiss(open, onClose);
 
   if (!open) return null;
   const node = (
-    <div className="m-scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="m-scrim" {...scrimHandlers}>
       <div
         className="m-dialog"
         role="dialog"
@@ -303,10 +341,11 @@ export function BottomSheet({
   }, [open, onClose, registerBack]);
 
   useEscapeDismiss(open, onClose);
+  const scrimHandlers = useScrimDismiss(open, onClose);
 
   if (!open) return null;
   const node = (
-    <div className="m-scrim m-scrim--bottom" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="m-scrim m-scrim--bottom" {...scrimHandlers}>
       <div
         className={cx('m-bottom-sheet', fullHeight && 'm-bottom-sheet--full')}
         role="dialog"
@@ -809,6 +848,47 @@ export function ContextMenu({ open, x, y, onClose, items, testId }: ContextMenuP
   );
 
   return typeof document !== 'undefined' && document.body ? createPortal(node, document.body) : node;
+}
+
+export function extractArtworkInitial(title?: string | null): string | null {
+  if (!title) return null;
+  const trimmed = title.trim();
+  if (!trimmed) return null;
+  const first = Array.from(trimmed)[0];
+  return first ? first.toUpperCase() : null;
+}
+
+export function ArtworkPlaceholder({
+  title,
+  size = 'md',
+  iconSize = 20,
+  className,
+  style,
+  testId,
+}: {
+  readonly title?: string | null | undefined;
+  readonly size?: 'md' | 'lg' | 'xl' | undefined;
+  readonly iconSize?: number | undefined;
+  readonly className?: string | undefined;
+  readonly style?: CSSProperties | undefined;
+  readonly testId?: string | undefined;
+}) {
+  const initial = extractArtworkInitial(title);
+  return (
+    <div
+      className={cx(
+        'm-artwork-placeholder',
+        size !== 'md' && `m-artwork-placeholder--${size}`,
+        className,
+      )}
+      style={style}
+      aria-hidden="true"
+      data-testid={testId}
+      data-placeholder-kind={initial ? 'initial' : 'icon'}
+    >
+      {initial ?? <Icon name="podcasts" size={iconSize} />}
+    </div>
+  );
 }
 
 export function nonEmptyUrl(url?: string | null): string | undefined {

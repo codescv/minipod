@@ -432,12 +432,15 @@ describe('Player Controls, Chapters, Sleep Timer, Cross-Device Resume Undo & Htm
       `/api/image-proxy?url=${encodeURIComponent(feedCoverUrl)}`,
     );
 
-    // Error 4 -> clean SVG placeholder (no broken <img> element left in ExpandedPlayer)
+    // Error 4 -> clean podcast-initial placeholder (no broken <img> element left in ExpandedPlayer)
     fireEvent.error(screen.getByTestId('expanded-artwork-img'));
     expect(screen.queryByTestId('expanded-artwork-img')).not.toBeInTheDocument();
-    expect(
-      screen.getByTestId('expanded-player').querySelector('.m-expanded-player__artwork-wrap svg'),
-    ).not.toBeNull();
+    const expandedPlaceholder = screen
+      .getByTestId('expanded-player')
+      .querySelector('.m-expanded-player__artwork-wrap .m-artwork-placeholder');
+    expect(expandedPlaceholder).not.toBeNull();
+    expect(expandedPlaceholder).toHaveAttribute('data-placeholder-kind', 'initial');
+    expect(expandedPlaceholder).toHaveTextContent('S');
 
     // Closing ExpandedPlayer and navigating across screens keeps playback running uninterrupted
     fireEvent.click(screen.getByTestId('expanded-collapse-btn'));

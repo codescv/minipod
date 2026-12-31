@@ -22,6 +22,7 @@ import type { EpisodeKey, EpisodeRow as EpisodeRowModel, Feed, FeedKey, Platform
 import { useRouteStore } from '../../app/routes';
 import {
   ArtworkImage,
+  ArtworkPlaceholder,
   Button,
   ContextMenu,
   FAB,
@@ -738,12 +739,14 @@ export function SubscriptionsGrid() {
             void handleRefreshAll();
           }}
         />
-        <IconButton
-          icon="settings"
-          label={t('nav.settings')}
-          data-testid="subs-settings-btn"
-          onClick={() => setTab('settings')}
-        />
+        {!isDesktop && (
+          <IconButton
+            icon="settings"
+            label={t('nav.settings')}
+            data-testid="subs-settings-btn"
+            onClick={() => setTab('settings')}
+          />
+        )}
       </header>
 
       {!loading && feeds.length === 0 ? (
@@ -816,17 +819,35 @@ export function SubscriptionsGrid() {
                     {timelineItems.length}
                   </span>
                 )}
-                <IconButton
-                  icon="check"
-                  iconSize={18}
-                  label={t('subs.markAllPlayed')}
-                  disabled={timelineItems.length === 0}
-                  data-testid="subs-mark-all-played-btn"
-                  style={{ marginLeft: 'auto', width: 36, height: 36 }}
-                  onClick={() => {
-                    void handleMarkAllTimelinePlayed();
-                  }}
-                />
+                {isDesktop ? (
+                  <Button
+                    variant="text"
+                    className="m-btn--compact m-timeline-mark-all-btn"
+                    icon="doneAll"
+                    aria-label={t('subs.markAllPlayed')}
+                    title={t('subs.markAllPlayed')}
+                    disabled={timelineItems.length === 0}
+                    data-testid="subs-mark-all-played-btn"
+                    style={{ marginLeft: 'auto' }}
+                    onClick={() => {
+                      void handleMarkAllTimelinePlayed();
+                    }}
+                  >
+                    {t('subs.markAllPlayed')}
+                  </Button>
+                ) : (
+                  <IconButton
+                    icon="doneAll"
+                    iconSize={20}
+                    label={t('subs.markAllPlayed')}
+                    disabled={timelineItems.length === 0}
+                    data-testid="subs-mark-all-played-btn"
+                    style={{ marginLeft: 'auto', width: 36, height: 36 }}
+                    onClick={() => {
+                      void handleMarkAllTimelinePlayed();
+                    }}
+                  />
+                )}
               </div>
 
               {!loading && timelineItems.length === 0 ? (
@@ -921,7 +942,6 @@ const PodcastTile = memo(function PodcastTile({
   readonly onContextFeed: (feed: Feed, x: number, y: number) => void;
 }) {
   const displayTitle = feed.title ?? feed.url;
-  const initial = displayTitle.trim().slice(0, 1).toUpperCase() || '?';
   const interactions = useLongPressHandlers({
     onOpen: () => onOpenFeed(feed.feedKey),
     onContext: (x, y) => onContextFeed(feed, x, y),
@@ -944,7 +964,14 @@ const PodcastTile = memo(function PodcastTile({
           className="m-podcast-tile__cover"
           loading="lazy"
           draggable={false}
-          placeholder={<div className="m-podcast-tile__placeholder">{initial}</div>}
+          placeholder={
+            <ArtworkPlaceholder
+              title={displayTitle}
+              size="lg"
+              className="m-podcast-tile__placeholder"
+              iconSize={32}
+            />
+          }
         />
         {needsAuth && (
           <span

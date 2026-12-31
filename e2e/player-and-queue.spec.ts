@@ -25,6 +25,12 @@ test.describe('@player @queue Player Transport, Chapters SideSheet, Sleep Timer 
       await expect(page.getByTestId('queue-row-0')).toBeVisible();
       await expect(page.getByTestId('queue-row-2')).toBeVisible();
 
+      // Idle DesktopPlayerBar shows generic microphone icon; artworkless Syntax & Signal queue row shows 'S'
+      await expect(page.getByTestId('desktop-cover-btn')).toHaveAttribute('data-placeholder-kind', 'icon');
+      const firstQueuePlaceholder = page.getByTestId('queue-row-0').locator('.m-artwork-placeholder');
+      await expect(firstQueuePlaceholder).toHaveAttribute('data-placeholder-kind', 'initial');
+      await expect(firstQueuePlaceholder).toHaveText('S');
+
       // Click first queued episode ("42: Zero-Backend Sync...") to load & start playback
       await page.getByTestId('queue-row-0').click();
       await expect(page.getByTestId('desktop-player-bar')).toBeVisible();

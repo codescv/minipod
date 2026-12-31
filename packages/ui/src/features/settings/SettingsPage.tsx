@@ -444,7 +444,7 @@ export function SettingsPage() {
               {providerLabel(settings.sync.provider)}
             </span>
           </div>
-          <span aria-hidden="true">›</span>
+          <Icon name="chevronRight" size={20} className="m-settings-row__chevron" />
         </button>
 
         <div className="m-settings-row" data-settings-row="3" data-testid="settings-row-wifi-only">
@@ -475,7 +475,7 @@ export function SettingsPage() {
             <span className="m-settings-row__title">{t('settings.deviceName')}</span>
             <span className="m-settings-row__subtitle">{settings.sync.deviceName}</span>
           </div>
-          <span aria-hidden="true">›</span>
+          <Icon name="chevronRight" size={20} className="m-settings-row__chevron" />
         </button>
       </section>
 
@@ -493,6 +493,7 @@ export function SettingsPage() {
           <div className="m-settings-row__text">
             <span className="m-settings-row__title">{t('settings.importOpml')}</span>
           </div>
+          <Icon name="chevronRight" size={20} className="m-settings-row__chevron" />
         </button>
 
         <button
@@ -508,6 +509,7 @@ export function SettingsPage() {
           <div className="m-settings-row__text">
             <span className="m-settings-row__title">{t('settings.exportOpml')}</span>
           </div>
+          <Icon name="chevronRight" size={20} className="m-settings-row__chevron" />
         </button>
 
         <div className="m-settings-row" data-settings-row="7" data-testid="settings-row-refresh">

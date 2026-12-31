@@ -135,6 +135,7 @@ export const en: Messages = {
   'add.rsshubHint': 'Used for Xiaoyuzhou links and restricted feeds. Leave empty to auto-failover across built-in public instances; a custom URL is tried first.',
   'add.rsshubUrlLabel': 'Custom RSSHub URL (optional)',
   'add.rsshubSaved': 'RSSHub instance saved',
+  'add.rsshubSaveFailed': 'Could not save RSSHub instance. Please try again.',
 
   'preview.title': 'Feed preview',
   'preview.subscribe': 'Subscribe',

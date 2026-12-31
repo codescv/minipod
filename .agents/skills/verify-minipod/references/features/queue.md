@@ -14,7 +14,7 @@ watches:
 
 ## Selectors (`data-testid`)
 - Navigation: `data-testid="nav-rail-queue"`, `data-testid="nav-bar-queue"`.
-- Screen & list: `data-testid="queue-screen"`, `data-testid="queue-header-title"`, `data-testid="queue-overflow-btn"`, `data-testid="queue-list"`, `data-testid="queue-empty"`, `data-testid="queue-row-<idx>"`, `data-testid="queue-handle-<episodeKey>"`.
+- Screen & list: `data-testid="queue-screen"`, `data-testid="queue-header-title"`, `data-testid="queue-overflow-btn"`, `data-testid="queue-list"`, `data-testid="queue-empty"`, `data-testid="queue-row-<idx>"`, `data-testid="queue-handle-<episodeKey>"`, `data-testid="queue-cover-placeholder-<episodeKey>"`.
 - Overlays & Undo: `data-testid="queue-context-menu"`, `data-testid="episode-detail-sheet"`, `data-testid="inline-undo-<episodeKey>"`, `data-testid="inline-undo-btn-<episodeKey>"`, `data-testid="snackbar"`.
 
 ## Shortcuts & Gestures
@@ -22,7 +22,7 @@ watches:
 - `Alt+ArrowUp` / `Alt+ArrowDown` on a focused row or drag handle reorders items in the queue.
 
 ## Observable Invariants
-- Seeded mock host loads 3 queued episodes; clicking a row starts playback in `DesktopPlayerBar` / `MiniPlayer` and reflects the active item cleanly.
+- Seeded mock host loads 3 queued episodes; clicking a row starts playback in `DesktopPlayerBar` / `MiniPlayer` and reflects the active item cleanly. Artworkless queued episodes reuse their podcast's initial placeholder matching Subscriptions.
 - Opening `queue-context-menu` via right-click stays clamped within viewport bounds and supports viewing `episode-detail-sheet` or removing an item with Undo recovery.
 - Zero `console.error`, zero `pageerror`, and zero horizontal overflow on desktop and mobile viewports.
 

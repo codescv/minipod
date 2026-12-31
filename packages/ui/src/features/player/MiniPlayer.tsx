@@ -2,7 +2,12 @@
  * Docked mobile MiniPlayer bar (`DESIGN.md` §4.6).
  */
 import { useRouteStore } from '../../app/routes';
-import { ArtworkImage, Icon, IconButton, shouldUseImageProxy } from '../../components/m3';
+import {
+  ArtworkImage,
+  ArtworkPlaceholder,
+  IconButton,
+  shouldUseImageProxy,
+} from '../../components/m3';
 import { useHost } from '../../host/HostContext';
 import { useT } from '../../i18n';
 import { formatClock } from '../../lib/format';
@@ -43,9 +48,11 @@ export function MiniPlayer() {
         className="m-mini-player__cover"
         testId="mini-player-artwork-img"
         placeholder={
-          <div className="m-mini-player__cover" style={{ display: 'grid', placeItems: 'center' }}>
-            <Icon name="podcasts" size={20} />
-          </div>
+          <ArtworkPlaceholder
+            title={player.feedTitle}
+            className="m-mini-player__cover"
+            iconSize={20}
+          />
         }
       />
 

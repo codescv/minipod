@@ -23,6 +23,7 @@ import { dispatchBackNavigation } from '../../app/back';
 import { useRouteStore } from '../../app/routes';
 import {
   ArtworkImage,
+  ArtworkPlaceholder,
   Button,
   Chip,
   Dialog,
@@ -34,6 +35,7 @@ import {
 } from '../../components/m3';
 import { useHost } from '../../host/HostContext';
 import { useT } from '../../i18n';
+import { ERROR_SNACKBAR_DURATION_MS, extractErrorMessage } from '../../lib/errors';
 import { looksLikeUrlInput } from '../../lib/identity';
 import { useSettingsStore } from '../../stores/settings';
 import { showSnackbar } from '../../stores/snackbar';
@@ -132,10 +134,15 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
   const [rsshubDialogOpen, setRsshubDialogOpen] = useState(false);
   const [rsshubDraft, setRsshubDraft] = useState(currentRsshubBaseUrl);
   const [rsshubSaving, setRsshubSaving] = useState(false);
+  const [rsshubError, setRsshubError] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
   const autoResolvedInitialRef = useRef<string | null>(null);
   const resolvingRef = useRef(false);
+  const rsshubSavingRef = useRef(false);
+  const rsshubSessionRef = useRef(0);
+  const rsshubSaveOpRef = useRef(0);
   const resultsRef = useRef<readonly SearchResult[]>(results);
   resultsRef.current = results;
   const sourceRef = useRef<SourceId>(source);
@@ -325,7 +332,11 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
   }, [handlePasteFromClipboard]);
 
   useEffect(() => {
+    mountedRef.current = true;
     inputRef.current?.focus();
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -382,22 +393,56 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
   }, [trimmed, source, host]);
 
   const openRsshubDialog = useCallback(() => {
+    rsshubSessionRef.current += 1;
     setRsshubDraft(currentRsshubBaseUrl);
+    setRsshubError(null);
     setRsshubDialogOpen(true);
   }, [currentRsshubBaseUrl]);
 
+  const closeRsshubDialog = useCallback(() => {
+    if (rsshubSavingRef.current) return;
+    rsshubSessionRef.current += 1;
+    setRsshubDialogOpen(false);
+    setRsshubError(null);
+  }, []);
+
   const handleSaveRsshub = useCallback(async () => {
+    if (rsshubSavingRef.current) return;
+    const session = rsshubSessionRef.current;
+    const opId = ++rsshubSaveOpRef.current;
+    rsshubSavingRef.current = true;
     setRsshubSaving(true);
+    setRsshubError(null);
     try {
       const normalized = normalizeRsshubBaseUrl(rsshubDraft) ?? '';
       await updateSettings(host, { rsshubBaseUrl: normalized });
       getHostViewCache(host).searchResultsByKey.clear();
       getHostViewCache(host).unavailableFeedUrls.clear();
-      setUnavailableVersion((v) => v + 1);
-      setRsshubDialogOpen(false);
-      showSnackbar(t('add.rsshubSaved'));
+      if (mountedRef.current) {
+        setUnavailableVersion((v) => v + 1);
+        if (session === rsshubSessionRef.current) {
+          setRsshubDialogOpen(false);
+        }
+        showSnackbar(t('add.rsshubSaved'));
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        const msg = extractErrorMessage(err, t('add.rsshubSaveFailed'));
+        if (session === rsshubSessionRef.current) {
+          setRsshubError(msg);
+        }
+        showSnackbar(msg, {
+          tone: 'error',
+          durationMs: ERROR_SNACKBAR_DURATION_MS,
+        });
+      }
     } finally {
-      setRsshubSaving(false);
+      if (rsshubSaveOpRef.current === opId) {
+        rsshubSavingRef.current = false;
+        if (mountedRef.current) {
+          setRsshubSaving(false);
+        }
+      }
     }
   }, [host, rsshubDraft, t, updateSettings]);
 
@@ -619,9 +664,11 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
                       className="m-result-row__cover"
                       loading="lazy"
                       placeholder={
-                        <div className="m-result-row__cover" style={{ display: 'grid', placeItems: 'center' }}>
-                          <Icon name="podcasts" size={22} />
-                        </div>
+                        <ArtworkPlaceholder
+                          title={item.title}
+                          className="m-result-row__cover"
+                          iconSize={22}
+                        />
                       }
                     />
                     <div style={{ flex: 1, minWidth: 0 }}>
@@ -682,12 +729,17 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
 
       <Dialog
         open={rsshubDialogOpen}
-        onClose={() => setRsshubDialogOpen(false)}
+        onClose={closeRsshubDialog}
         title={t('add.rsshubTitle')}
         testId="rsshub-dialog"
         actions={
           <>
-            <Button variant="text" onClick={() => setRsshubDialogOpen(false)}>
+            <Button
+              variant="text"
+              disabled={rsshubSaving}
+              data-testid="rsshub-cancel-btn"
+              onClick={closeRsshubDialog}
+            >
               {t('common.cancel')}
             </Button>
             <Button
@@ -706,6 +758,11 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
           <p style={{ margin: 0, font: 'var(--md-sys-typescale-body-small)', color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('add.rsshubHint')}
           </p>
+          {rsshubError && (
+            <div className="m-error-banner" role="alert" data-testid="rsshub-error">
+              {rsshubError}
+            </div>
+          )}
           <label className="m-field">
             <span className="m-field__label">{t('add.rsshubUrlLabel')}</span>
             <input
@@ -714,7 +771,16 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
               placeholder={DEFAULT_RSSHUB_INSTANCES[0]}
               data-testid="rsshub-url-input"
               value={rsshubDraft}
-              onChange={(e) => setRsshubDraft(e.target.value)}
+              onChange={(e) => {
+                setRsshubDraft(e.target.value);
+                if (rsshubError) setRsshubError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
+                  void handleSaveRsshub();
+                }
+              }}
             />
           </label>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -726,7 +792,10 @@ export function AddSearch({ initialInput }: { readonly initialInput?: string | u
                   key={inst}
                   selected={selected}
                   testId={`rsshub-preset-${label}`}
-                  onClick={() => setRsshubDraft(selected ? '' : inst)}
+                  onClick={() => {
+                    setRsshubDraft(selected ? '' : inst);
+                    if (rsshubError) setRsshubError(null);
+                  }}
                 >
                   {label}
                 </Chip>

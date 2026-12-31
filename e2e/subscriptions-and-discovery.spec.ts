@@ -27,6 +27,19 @@ test.describe('@subscriptions-and-library Home Subscriptions, Podcast Detail & D
       await expect(page.getByTestId('subs-timeline-section')).toBeVisible();
       await expect(page.getByTestId('subs-timeline-list')).toBeVisible();
 
+      // Desktop hides duplicate header Settings gear, shows labeled mark-all button, and reuses 'S' placeholder for Syntax & Signal
+      await expect(page.getByTestId('subs-settings-btn')).toHaveCount(0);
+      await expect(page.getByTestId('subs-mark-all-played-btn')).toContainText('Mark all as played');
+      const syntaxRow = page
+        .getByTestId('subs-timeline-list')
+        .locator('[data-testid^="episode-row-"]')
+        .filter({ hasText: 'SQLite WAL Mode on Desktop' });
+      await expect(syntaxRow.locator('.m-artwork-placeholder')).toHaveAttribute(
+        'data-placeholder-kind',
+        'initial',
+      );
+      await expect(syntaxRow.locator('.m-artwork-placeholder')).toHaveText('S');
+
       await assertNoHorizontalOverflow(page, 'subscriptions desktop light');
       await captureVibeScoutScreenshot(page, '01-subscriptions-desktop');
 
@@ -767,6 +780,184 @@ test.describe('@discovery-and-add Discovery, Top Charts, Federated Search & Feed
 
         expect(unexpectedExternalUrls).toEqual([]);
         errors.assertZeroErrors(`sync locks & error feedback (${preset})`);
+      } finally {
+        await context.close();
+      }
+    }
+  });
+
+  test('guards RSSHub save lock & rollback, ignores right-click or drag-out on Dialog/BottomSheet scrim, and keeps header actions consistent across desktop/mobile light/dark', async ({
+    browser,
+    baseURL,
+  }) => {
+    for (const preset of ['desktop', 'mobile'] as const) {
+      const { context, page, errors, unexpectedExternalUrls } = await openPresetPage(
+        browser,
+        preset,
+        '/',
+        baseURL,
+        'light',
+      );
+      try {
+        // 1. Subscriptions header & placeholders in Light and Dark themes
+        for (const scheme of ['light', 'dark'] as const) {
+          await page.emulateMedia({ colorScheme: scheme });
+          await expect(page.locator('html')).toHaveAttribute('data-theme', scheme);
+          if (preset === 'desktop') {
+            await expect(page.getByTestId('subs-settings-btn')).toHaveCount(0);
+            await expect(page.getByTestId('subs-mark-all-played-btn')).toContainText(
+              'Mark all as played',
+            );
+          } else {
+            await expect(page.getByTestId('subs-settings-btn')).toBeVisible();
+            await expect(page.getByTestId('subs-mark-all-played-btn')).toHaveAttribute(
+              'aria-label',
+              'Mark all as played',
+            );
+          }
+          const syntaxTimelineRow = page
+            .getByTestId('subs-timeline-list')
+            .locator('[data-testid^="episode-row-"]')
+            .filter({ hasText: 'SQLite WAL Mode on Desktop' });
+          await expect(syntaxTimelineRow.locator('.m-artwork-placeholder')).toHaveText('S');
+          await assertNoHorizontalOverflow(page, `subs header & placeholders ${preset} ${scheme}`);
+        }
+        await page.emulateMedia({ colorScheme: 'light' });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
+        // 2. RSSHub save lock + rollback on failure + scrim right-click / drag-out protection
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __minipodDevHost: {
+              settings: { update: (patch: unknown) => Promise<unknown> };
+            };
+            __rsshubTest: { updateCalls: number; failNext: boolean };
+          };
+          const host = w.__minipodDevHost;
+          w.__rsshubTest = { updateCalls: 0, failNext: true };
+          const origUpdate = host.settings.update.bind(host.settings);
+          host.settings.update = async (patch: unknown) => {
+            w.__rsshubTest.updateCalls += 1;
+            await new Promise((r) => setTimeout(r, 80));
+            if (w.__rsshubTest.failNext) {
+              w.__rsshubTest.failNext = false;
+              throw new Error('Disk write failed token=secret999');
+            }
+            return origUpdate(patch);
+          };
+        });
+
+        await page.getByTestId(preset === 'desktop' ? 'nav-rail-add-fab' : 'subs-add-fab').click();
+        await expect(page.getByTestId('add-search-screen')).toBeVisible();
+        await page.getByTestId('add-overflow-btn').click();
+        await page.getByTestId('add-menu-rsshub').click();
+        await expect(page.getByTestId('rsshub-dialog')).toBeVisible();
+
+        const urlInput = page.getByTestId('rsshub-url-input');
+        await urlInput.fill('https://custom.rsshub.example');
+
+        // Right-click & drag-out on Dialog scrim must NOT dismiss
+        await page.mouse.click(8, 8, { button: 'right' });
+        await expect(page.getByTestId('rsshub-dialog')).toBeVisible();
+        await expect(urlInput).toHaveValue('https://custom.rsshub.example');
+
+        const inputBox = await urlInput.boundingBox();
+        expect(inputBox).not.toBeNull();
+        await page.mouse.move(inputBox!.x + inputBox!.width / 2, inputBox!.y + inputBox!.height / 2);
+        await page.mouse.down({ button: 'left' });
+        await page.mouse.move(8, 8);
+        await page.mouse.up({ button: 'left' });
+        await expect(page.getByTestId('rsshub-dialog')).toBeVisible();
+        await expect(urlInput).toHaveValue('https://custom.rsshub.example');
+
+        // Drag from scrim INTO dialog (W3C click fires on common ancestor .m-scrim) must NOT dismiss either
+        await page.mouse.move(8, 8);
+        await page.mouse.down({ button: 'left' });
+        await page.mouse.move(inputBox!.x + inputBox!.width / 2, inputBox!.y + inputBox!.height / 2);
+        await page.mouse.up({ button: 'left' });
+        await expect(page.getByTestId('rsshub-dialog')).toBeVisible();
+        await expect(urlInput).toHaveValue('https://custom.rsshub.example');
+
+        // Same-frame double click on Save -> strictly 1 call, redacted error banner + snackbar, settings rolled back
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="rsshub-save-btn"]');
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('rsshub-error')).toContainText('Disk write failed');
+        await expect(page.getByTestId('rsshub-error')).not.toContainText('secret999');
+        await expect(page.getByTestId('snackbar')).toHaveAttribute('data-tone', 'error');
+        await expect(page.getByTestId('rsshub-save-btn')).toBeEnabled();
+        const callsAfterFail = await page.evaluate(
+          () => (window as unknown as { __rsshubTest: { updateCalls: number } }).__rsshubTest.updateCalls,
+        );
+        expect(callsAfterFail).toBe(1);
+
+        // Close via primary left-click on scrim and reopen: draft reflects rolled-back empty setting (not failed URL)
+        await page.mouse.click(8, 8, { button: 'left' });
+        await expect(page.getByTestId('rsshub-dialog')).toHaveCount(0);
+
+        await page.getByTestId('add-overflow-btn').click();
+        await page.getByTestId('add-menu-rsshub').click();
+        await expect(page.getByTestId('rsshub-dialog')).toBeVisible();
+        await expect(page.getByTestId('rsshub-url-input')).toHaveValue('');
+
+        // Retry save with same-frame double click -> strictly 1 additional call, persists & closes
+        await page.getByTestId('rsshub-url-input').fill('https://retry.rsshub.example');
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>('[data-testid="rsshub-save-btn"]');
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('rsshub-dialog')).toHaveCount(0);
+        const callsAfterRetry = await page.evaluate(
+          () => (window as unknown as { __rsshubTest: { updateCalls: number } }).__rsshubTest.updateCalls,
+        );
+        expect(callsAfterRetry).toBe(2);
+
+        // 3. BottomSheet scrim right-click & drag-out guard (desktop SleepTimerSheet)
+        if (preset === 'desktop') {
+          await page.getByTestId('desktop-sleep-btn').click();
+          const sleepSheet = page.getByTestId('sleep-timer-sheet');
+          await expect(sleepSheet).toBeVisible();
+          await page.mouse.click(8, 8, { button: 'right' });
+          await expect(sleepSheet).toBeVisible();
+
+          const sheetBox = await sleepSheet.boundingBox();
+          expect(sheetBox).not.toBeNull();
+          await page.mouse.move(sheetBox!.x + sheetBox!.width / 2, sheetBox!.y + 24);
+          await page.mouse.down({ button: 'left' });
+          await page.mouse.move(8, 8);
+          await page.mouse.up({ button: 'left' });
+          await expect(sleepSheet).toBeVisible();
+
+          // Drag from scrim into BottomSheet must NOT dismiss
+          await page.mouse.move(8, 8);
+          await page.mouse.down({ button: 'left' });
+          await page.mouse.move(sheetBox!.x + sheetBox!.width / 2, sheetBox!.y + 24);
+          await page.mouse.up({ button: 'left' });
+          await expect(sleepSheet).toBeVisible();
+
+          await page.mouse.click(8, 8, { button: 'left' });
+          await expect(sleepSheet).toHaveCount(0);
+
+          // Playing an artworkless Syntax & Signal episode updates DesktopPlayerBar cover to 'S'
+          await page.getByTestId('nav-rail-subscriptions').click();
+          const artworklessRow = page
+            .getByTestId('subs-timeline-list')
+            .locator('[data-testid^="episode-row-"]')
+            .filter({ hasText: 'SQLite WAL Mode on Desktop' });
+          await artworklessRow.click();
+          await expect(page.getByTestId('desktop-now-playing-title')).toContainText('SQLite WAL Mode');
+          await expect(page.getByTestId('desktop-cover-btn')).toHaveAttribute(
+            'data-placeholder-kind',
+            'initial',
+          );
+          await expect(page.getByTestId('desktop-cover-btn')).toHaveText('S');
+        }
+
+        expect(unexpectedExternalUrls).toEqual([]);
+        errors.assertZeroErrors(`rsshub lock, scrim & subs polish (${preset})`);
       } finally {
         await context.close();
       }

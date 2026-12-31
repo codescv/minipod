@@ -23,7 +23,7 @@ describe('Subscriptions, Unplayed Timeline, Conditional Manage Downloads & LIFO 
     vi.restoreAllMocks();
   });
 
-  it('renders 3 subscribed podcasts in grid-only view with direct top-right Settings button (no overflow menu or list toggle), refreshes, and unsubscribes via context menu', async () => {
+  it('renders 3 subscribed podcasts in grid-only view (hiding duplicate Settings button on desktop where NavRail is permanent), refreshes, and unsubscribes via context menu', async () => {
     const { host } = renderMiniPod({ width: 1024 });
 
     expect(await screen.findByText('Syntax & Signal')).toBeInTheDocument();
@@ -33,7 +33,8 @@ describe('Subscriptions, Unplayed Timeline, Conditional Manage Downloads & LIFO 
     expect(screen.queryByTestId('subs-list')).not.toBeInTheDocument();
     expect(screen.queryByTestId('subs-overflow-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('subs-toggle-layout')).not.toBeInTheDocument();
-    expect(screen.getByTestId('subs-settings-btn')).toBeInTheDocument();
+    expect(screen.queryByTestId('subs-settings-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('nav-rail-settings')).toBeInTheDocument();
 
     // Strictly zero unread badges and NO top-right `⋮` button on podcast tiles
     expect(screen.queryByText(/unplayed/i)).not.toBeInTheDocument();
@@ -44,8 +45,8 @@ describe('Subscriptions, Unplayed Timeline, Conditional Manage Downloads & LIFO 
       screen.getByTestId(`feed-tile-${mdr.feedKey}`).querySelector('.m-podcast-tile__menu'),
     ).toBeNull();
 
-    // Direct top-right Settings button navigates to Settings and back to Subscriptions synchronously on frame 0 without clearing list
-    fireEvent.click(screen.getByTestId('subs-settings-btn'));
+    // Desktop NavRail Settings button navigates to Settings and back to Subscriptions synchronously on frame 0 without clearing list
+    fireEvent.click(screen.getByTestId('nav-rail-settings'));
     expect(screen.getByTestId('settings-screen')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('nav-rail-subscriptions'));
     expect(screen.getByTestId('subscriptions-screen')).toBeInTheDocument();

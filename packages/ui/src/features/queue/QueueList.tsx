@@ -24,6 +24,7 @@ import type { DownloadState, EpisodeKey, Feed, FeedKey, QueueRow } from '@minipo
 import { useRouteStore } from '../../app/routes';
 import {
   ArtworkImage,
+  ArtworkPlaceholder,
   BottomSheet,
   Button,
   ContextMenu,
@@ -741,7 +742,7 @@ export function QueueList() {
               ? {
                   key: 'download',
                   label: t('detail.deleteDownload'),
-                  icon: 'downloaded',
+                  icon: 'delete',
                   disabled: !canDownload,
                   testId: `queue-download-${epKey}`,
                   onSelect: () => {
@@ -861,7 +862,7 @@ export function QueueList() {
     const epKey = episode.episodeKey;
     const inQueue = detailsLiveRow !== undefined;
     const feed = feedsByKey.get(episode.feedKey);
-    const podcastName = detailsRow.entry.stub?.feedTitle ?? feed?.title ?? '';
+    const podcastName = detailsRow.entry.stub?.feedTitle ?? feed?.title ?? feed?.url ?? '';
     const primaryCoverUrl =
       nonEmptyUrl(episode.imageUrl) ?? nonEmptyUrl(detailsRow.entry.stub?.imageUrl);
     const feedCoverUrl = nonEmptyUrl(feed?.imageUrl) ?? nonEmptyUrl(detailsRow.entry.stub?.imageUrl);
@@ -1009,7 +1010,7 @@ export function QueueList() {
           {rows.map((r, idx) => {
             const epKey = r.episode.episodeKey;
             const feed = feedsByKey.get(r.episode.feedKey);
-            const podcastName = r.entry.stub?.feedTitle ?? feed?.title ?? '';
+            const podcastName = r.entry.stub?.feedTitle ?? feed?.title ?? feed?.url ?? '';
             const primaryCoverUrl =
               nonEmptyUrl(r.episode.imageUrl) ?? nonEmptyUrl(r.entry.stub?.imageUrl);
             const feedCoverUrl =
@@ -1179,7 +1180,13 @@ export function QueueList() {
                   fallbackSrc={detailsSheet.feedCoverUrl}
                   allowProxyFallback={allowProxy}
                   style={{ width: 64, height: 64, objectFit: 'cover', display: 'block' }}
-                  placeholder={<Icon name="podcasts" size={28} />}
+                  placeholder={
+                    <ArtworkPlaceholder
+                      title={detailsSheet.podcastName}
+                      size="lg"
+                      iconSize={28}
+                    />
+                  }
                 />
               </div>
               <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -1688,9 +1695,12 @@ const QueueRowItem = memo(function QueueRowItem({
           loading="lazy"
           draggable={false}
           placeholder={
-            <div className="m-queue-row__cover" style={{ display: 'grid', placeItems: 'center' }}>
-              <Icon name="podcasts" size={20} />
-            </div>
+            <ArtworkPlaceholder
+              title={podcastName}
+              className="m-queue-row__cover"
+              iconSize={20}
+              testId={`queue-cover-placeholder-${epKey}`}
+            />
           }
         />
 

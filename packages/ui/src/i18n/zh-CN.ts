@@ -133,6 +133,7 @@ export const zhCN = {
   'add.rsshubHint': '用于解析小宇宙网页链接及受限源。留空将自动轮询内置公益实例；填写自建地址会优先使用。',
   'add.rsshubUrlLabel': '自定义 RSSHub 地址（可选）',
   'add.rsshubSaved': 'RSSHub 实例已保存',
+  'add.rsshubSaveFailed': '保存 RSSHub 实例失败，请稍后重试',
 
   'preview.title': '订阅源预览',
   'preview.subscribe': '订阅',

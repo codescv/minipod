@@ -17,6 +17,7 @@ import { dispatchBackNavigation } from '../../app/back';
 import { useRouteStore } from '../../app/routes';
 import {
   ArtworkImage,
+  ArtworkPlaceholder,
   Button,
   Chip,
   cx,
@@ -596,9 +597,12 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
             allowProxyFallback={shouldUseImageProxy(host.info.platform)}
             className="m-feed-hero__cover"
             placeholder={
-              <div className="m-feed-hero__cover" style={{ display: 'grid', placeItems: 'center' }}>
-                <Icon name="podcasts" size={32} />
-              </div>
+              <ArtworkPlaceholder
+                title={feed.title ?? feed.url}
+                size="lg"
+                className="m-feed-hero__cover"
+                iconSize={32}
+              />
             }
           />
           <div className="m-feed-hero__info">
@@ -689,7 +693,7 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
             <EpisodeRow
               key={r.episode.episodeKey}
               row={r}
-              feedTitle={feed?.title}
+              feedTitle={feed?.title ?? feed?.url}
               feedImageUrl={feed?.imageUrl}
               allowDownloads={allowDownloads}
               onStartInlineRemove={handleRowStartInlineRemove}

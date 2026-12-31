@@ -27,6 +27,7 @@ watches:
 - Switching `colorScheme` between `light` and `dark` live-updates `html[data-theme]` (`light` ↔ `dark`) and CSS custom properties (`--md-sys-color-surface`, `--md-sys-color-on-surface`) with zero horizontal overflow.
 - Same-frame rapid clicks on Cloud Sync save/disconnect/reset/sync buttons, Settings OPML export (`settings-row-export-opml`), device name save (`settings-device-save-btn`), Settings sync now (`settings-sync-now-btn`), and Agent Feedback send (`settings-feedback-send-btn`) are blocked synchronously via ref locks so only one backend action runs at a time, and failures surface cleanly via `sync-setup-error` and/or error snackbar.
 - Settings selects (`settings-refresh-select`, `settings-language-select`) remove native browser arrows in favor of a unified flat SVG chevron (`.m-select__chevron`) with generous right padding and matching column widths across light/dark and desktop/mobile layouts.
+- Clickable settings rows (`settings-row-provider`, `settings-row-device-name`, `settings-row-import-opml`, `settings-row-export-opml`) render a consistent 20px vector `chevronRight` icon (`.m-settings-row__chevron`) with readable contrast in both light and dark themes.
 
 ## Gotchas
 - `AppRuntime` schedules a silent startup GitHub Releases check after 50ms; E2E helpers stub `api.github.com` offline so no real HTTP traffic leaves the sandbox.

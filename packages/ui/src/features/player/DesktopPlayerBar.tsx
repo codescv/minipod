@@ -3,7 +3,14 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouteStore } from '../../app/routes';
-import { ArtworkImage, Button, Icon, IconButton, shouldUseImageProxy } from '../../components/m3';
+import {
+  ArtworkImage,
+  Button,
+  extractArtworkInitial,
+  Icon,
+  IconButton,
+  shouldUseImageProxy,
+} from '../../components/m3';
 import { useHost } from '../../host/HostContext';
 import { useT } from '../../i18n';
 import { formatClock, formatRemainingClock, formatSpeed } from '../../lib/format';
@@ -109,18 +116,22 @@ export function DesktopPlayerBar() {
             title={t('player.shownotes')}
             testId="desktop-cover-btn"
             onClick={() => toggleSideSheet('shownotes')}
-            placeholder={
-              <button
-                type="button"
-                className="m-desktop-bar__cover"
-                style={{ border: 0, display: 'grid', placeItems: 'center' }}
-                aria-label={t('player.shownotes')}
-                data-testid="desktop-cover-btn"
-                onClick={() => toggleSideSheet('shownotes')}
-              >
-                <Icon name="podcasts" size={22} />
-              </button>
-            }
+            placeholder={(() => {
+              const initial = episode ? extractArtworkInitial(player.feedTitle) : null;
+              return (
+                <button
+                  type="button"
+                  className="m-desktop-bar__cover m-artwork-placeholder"
+                  style={{ border: 0 }}
+                  aria-label={t('player.shownotes')}
+                  data-testid="desktop-cover-btn"
+                  data-placeholder-kind={initial ? 'initial' : 'icon'}
+                  onClick={() => toggleSideSheet('shownotes')}
+                >
+                  {initial ?? <Icon name="podcasts" size={22} />}
+                </button>
+              );
+            })()}
           />
           <div style={{ flex: 1, minWidth: 0 }}>
             <div
