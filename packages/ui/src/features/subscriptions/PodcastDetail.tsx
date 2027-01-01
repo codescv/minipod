@@ -83,6 +83,7 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   const [descExpanded, setDescExpanded] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [unsubscribing, setUnsubscribing] = useState(false);
   const [credsDialogOpen, setCredsDialogOpen] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -97,6 +98,10 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   const allFetchSeqRef = useRef(0);
   const refreshingRef = useRef(false);
   const refreshOpRef = useRef(0);
+  const loadingOlderRef = useRef(false);
+  const loadOlderOpRef = useRef(0);
+  const unsubscribingRef = useRef(false);
+  const unsubscribeOpRef = useRef(0);
   const savingCredentialsRef = useRef(false);
   const credsSaveOpRef = useRef(0);
   const credsSessionRef = useRef(0);
@@ -111,8 +116,12 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
     credsSessionRef.current += 1;
     credsSaveOpRef.current += 1;
     refreshOpRef.current += 1;
+    loadOlderOpRef.current += 1;
+    unsubscribeOpRef.current += 1;
     savingCredentialsRef.current = false;
     refreshingRef.current = false;
+    loadingOlderRef.current = false;
+    unsubscribingRef.current = false;
     const viewCache = getHostViewCache(host);
     const cachedAll = viewCache.episodesByFeed.get(feedKey) ?? [];
     inlineUndoKeysRef.current.clear();
@@ -123,6 +132,8 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
     setDismissedKeys(new Set());
     setLoading(!viewCache.episodesByFeed.has(feedKey));
     setRefreshing(false);
+    setLoadingOlder(false);
+    setUnsubscribing(false);
     setSavingCredentials(false);
     setCredsDialogOpen(false);
     setCredsError(null);
@@ -330,21 +341,59 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
   };
 
   const handleLoadOlder = async () => {
-    if (loadingOlder) return;
+    if (loadingOlderRef.current) return;
+    const reqFeedKey = feedKey;
+    const opId = ++loadOlderOpRef.current;
+    loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
-      await host.feeds.loadOlder(feedKey);
+      await host.feeds.loadOlder(reqFeedKey);
+      if (!mountedRef.current || activeFeedKeyRef.current !== reqFeedKey) return;
       await reload();
+    } catch (err) {
+      if (mountedRef.current && activeFeedKeyRef.current === reqFeedKey) {
+        showSnackbar(extractErrorMessage(err, t('detail.loadOlderFailed')), {
+          tone: 'error',
+          durationMs: ERROR_SNACKBAR_DURATION_MS,
+        });
+      }
     } finally {
-      setLoadingOlder(false);
+      if (loadOlderOpRef.current === opId) {
+        loadingOlderRef.current = false;
+        if (mountedRef.current) {
+          setLoadingOlder(false);
+        }
+      }
     }
   };
 
   const handleUnsubscribe = async () => {
+    if (unsubscribingRef.current) return;
+    const reqFeedKey = feedKey;
     const title = feed?.title ?? feed?.url ?? '';
-    await host.feeds.unsubscribe(feedKey);
-    showSnackbar(t('subs.unsubscribedSnack', { title }));
-    dispatchBackNavigation();
+    const opId = ++unsubscribeOpRef.current;
+    unsubscribingRef.current = true;
+    setUnsubscribing(true);
+    try {
+      await host.feeds.unsubscribe(reqFeedKey);
+      if (!mountedRef.current || activeFeedKeyRef.current !== reqFeedKey) return;
+      showSnackbar(t('subs.unsubscribedSnack', { title }));
+      dispatchBackNavigation();
+    } catch (err) {
+      if (mountedRef.current && activeFeedKeyRef.current === reqFeedKey) {
+        showSnackbar(extractErrorMessage(err, t('subs.unsubscribeFailed')), {
+          tone: 'error',
+          durationMs: ERROR_SNACKBAR_DURATION_MS,
+        });
+      }
+    } finally {
+      if (unsubscribeOpRef.current === opId) {
+        unsubscribingRef.current = false;
+        if (mountedRef.current) {
+          setUnsubscribing(false);
+        }
+      }
+    }
   };
 
   const openCredsDialog = () => {
@@ -570,6 +619,7 @@ export function PodcastDetail({ feedKey }: { readonly feedKey: FeedKey }) {
       key: 'unsubscribe',
       label: t('subs.unsubscribe'),
       icon: 'delete',
+      disabled: unsubscribing,
       testId: 'detail-menu-unsubscribe',
       onSelect: () => {
         void handleUnsubscribe();

@@ -438,6 +438,221 @@ test.describe('@subscriptions-and-library Home Subscriptions, Podcast Detail & D
       }
     }
   });
+
+  test('guards PodcastDetail load-older same-frame clicks and surfaces redacted load-older & unsubscribe errors across light/dark desktop and mobile', async ({
+    browser,
+    baseURL,
+  }) => {
+    for (const preset of ['desktop', 'mobile'] as const) {
+      const { context, page, errors, unexpectedExternalUrls } = await openPresetPage(
+        browser,
+        preset,
+        '/',
+        baseURL,
+        preset === 'mobile' ? 'dark' : 'light',
+      );
+      try {
+        await page.evaluate(() => {
+          const w = window as unknown as {
+            __minipodDevHost: {
+              feeds: {
+                loadOlder: (feedKey: string) => Promise<unknown>;
+                unsubscribe: (feedKey: string) => Promise<void>;
+              };
+            };
+            __archiveUnsubTest: {
+              loadOlderCalls: number;
+              unsubCalls: number;
+              failNextLoadOlder: boolean;
+              failNextDetailUnsub: boolean;
+              failNextGridUnsub: boolean;
+            };
+          };
+          const host = w.__minipodDevHost;
+          const state = {
+            loadOlderCalls: 0,
+            unsubCalls: 0,
+            failNextLoadOlder: true,
+            failNextDetailUnsub: true,
+            failNextGridUnsub: true,
+          };
+          w.__archiveUnsubTest = state;
+
+          const origLoadOlder = host.feeds.loadOlder.bind(host.feeds);
+          host.feeds.loadOlder = async (feedKey: string) => {
+            state.loadOlderCalls += 1;
+            await new Promise((r) => setTimeout(r, 90));
+            if (state.failNextLoadOlder) {
+              state.failNextLoadOlder = false;
+              throw new Error(
+                'Archive page unavailable for https://user:secret_page_pw@feeds.example.org/p2.xml',
+              );
+            }
+            return origLoadOlder(feedKey);
+          };
+
+          const origUnsub = host.feeds.unsubscribe.bind(host.feeds);
+          host.feeds.unsubscribe = async (feedKey: string) => {
+            state.unsubCalls += 1;
+            await new Promise((r) => setTimeout(r, 90));
+            if (state.failNextDetailUnsub) {
+              state.failNextDetailUnsub = false;
+              throw new Error('Could not remove feed token=secret_detail_unsub');
+            }
+            if (state.failNextGridUnsub && state.unsubCalls >= 3) {
+              state.failNextGridUnsub = false;
+              throw new Error('Could not remove feed api_key=secret_grid_unsub');
+            }
+            return origUnsub(feedKey);
+          };
+        });
+
+        // 1. Open Syntax & Signal (has RFC 5005 nextPageUrl) and test same-frame double click on Load older
+        await page
+          .locator('[data-testid^="feed-tile-"]')
+          .filter({ hasText: 'Syntax & Signal' })
+          .click();
+        await expect(page.getByTestId('podcast-detail-screen')).toBeVisible();
+        await expect(page.getByTestId('detail-load-older-btn')).toBeVisible();
+
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="detail-load-older-btn"]',
+          );
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('detail-load-older-btn')).toBeDisabled();
+
+        const loadOlderErrSnack = page.locator('[data-testid="snackbar"][data-tone="error"]');
+        await expect(loadOlderErrSnack).toContainText('Archive page unavailable');
+        await expect(loadOlderErrSnack).not.toContainText('secret_page_pw');
+        await expect(page.getByTestId('detail-load-older-btn')).toBeEnabled();
+        await assertNoHorizontalOverflow(page, `load older error ${preset}`);
+
+        // Check opposite theme renders cleanly with error snackbar visible / layout intact
+        const altTheme = preset === 'mobile' ? 'light' : 'dark';
+        await page.emulateMedia({ colorScheme: altTheme });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', altTheme);
+        await assertNoHorizontalOverflow(page, `load older error ${preset} ${altTheme}`);
+
+        const loadOlderAfterFail = await page.evaluate(
+          () =>
+            (window as unknown as { __archiveUnsubTest: { loadOlderCalls: number } })
+              .__archiveUnsubTest.loadOlderCalls,
+        );
+        expect(loadOlderAfterFail).toBe(1);
+
+        // Dismiss error snackbar and retry Load older with same-frame double click -> strictly 1 additional call
+        if ((await loadOlderErrSnack.count()) > 0) {
+          await loadOlderErrSnack.getByRole('button').click();
+          await expect(page.getByTestId('snackbar')).toHaveCount(0);
+        }
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="detail-load-older-btn"]',
+          );
+          btn?.click();
+          btn?.click();
+        });
+        await expect(page.getByTestId('detail-episode-list')).toContainText(
+          '38: Archive — Designing Calm Interfaces',
+        );
+        await expect(page.getByTestId('detail-load-older-btn')).toHaveCount(0);
+        const loadOlderAfterRetry = await page.evaluate(
+          () =>
+            (window as unknown as { __archiveUnsubTest: { loadOlderCalls: number } })
+              .__archiveUnsubTest.loadOlderCalls,
+        );
+        expect(loadOlderAfterRetry).toBe(2);
+
+        // 2. PodcastDetail Unsubscribe failure -> same-frame double click fires once, shows redacted error snackbar, stays on screen
+        await page.getByTestId('detail-overflow-btn').click();
+        await expect(page.getByTestId('detail-menu-unsubscribe')).toBeVisible();
+        await page.evaluate(() => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="detail-menu-unsubscribe"]',
+          );
+          btn?.click();
+          btn?.click();
+        });
+        const detailUnsubErr = page.locator('[data-testid="snackbar"][data-tone="error"]');
+        await expect(detailUnsubErr).toContainText('Could not remove feed');
+        await expect(detailUnsubErr).not.toContainText('secret_detail_unsub');
+        await expect(page.getByTestId('podcast-detail-screen')).toBeVisible();
+        const unsubAfterDetailFail = await page.evaluate(
+          () =>
+            (window as unknown as { __archiveUnsubTest: { unsubCalls: number } })
+              .__archiveUnsubTest.unsubCalls,
+        );
+        expect(unsubAfterDetailFail).toBe(1);
+
+        // Dismiss error snackbar & retry detail unsubscribe -> succeeds and returns to SubscriptionsGrid
+        if ((await detailUnsubErr.count()) > 0) {
+          await detailUnsubErr.getByRole('button').click();
+          await expect(page.getByTestId('snackbar')).toHaveCount(0);
+        }
+        await page.getByTestId('detail-overflow-btn').click();
+        await page.getByTestId('detail-menu-unsubscribe').click();
+        await expect(page.getByTestId('subscriptions-screen')).toBeVisible();
+        await expect(page.locator('[data-testid="snackbar"][data-tone="info"]')).toContainText(
+          'Syntax & Signal',
+        );
+        await expect(page.locator('[data-testid^="feed-tile-"]')).toHaveCount(2);
+
+        // 3. SubscriptionsGrid context menu Unsubscribe failure -> shows redacted error snackbar, keeps tile, then retries cleanly
+        const infoSnack = page.locator('[data-testid="snackbar"]');
+        if ((await infoSnack.count()) > 0) {
+          await infoSnack.getByRole('button').click();
+          await expect(page.getByTestId('snackbar')).toHaveCount(0);
+        }
+        const mdrTile = page
+          .locator('[data-testid^="feed-tile-"]')
+          .filter({ hasText: 'Minimalist Design Radio' });
+        await expect(mdrTile).toBeVisible();
+        const mdrTestId = await mdrTile.getAttribute('data-testid');
+        const mdrFeedKey = mdrTestId!.replace('feed-tile-', '');
+
+        await mdrTile.click({ button: 'right' });
+        await expect(page.getByTestId(`subs-unsubscribe-${mdrFeedKey}`)).toBeVisible();
+        await page.evaluate((key) => {
+          const btn = document.querySelector<HTMLButtonElement>(
+            `[data-testid="subs-unsubscribe-${key}"]`,
+          );
+          btn?.click();
+          btn?.click();
+        }, mdrFeedKey);
+
+        const gridUnsubErr = page.locator('[data-testid="snackbar"][data-tone="error"]');
+        await expect(gridUnsubErr).toContainText('Could not remove feed');
+        await expect(gridUnsubErr).not.toContainText('secret_grid_unsub');
+        await expect(mdrTile).toBeVisible();
+        await assertNoHorizontalOverflow(page, `grid unsubscribe error ${preset}`);
+        const unsubAfterGridFail = await page.evaluate(
+          () =>
+            (window as unknown as { __archiveUnsubTest: { unsubCalls: number } })
+              .__archiveUnsubTest.unsubCalls,
+        );
+        expect(unsubAfterGridFail).toBe(3);
+
+        if ((await gridUnsubErr.count()) > 0) {
+          await gridUnsubErr.getByRole('button').click();
+          await expect(page.getByTestId('snackbar')).toHaveCount(0);
+        }
+        await mdrTile.click({ button: 'right' });
+        await page.getByTestId(`subs-unsubscribe-${mdrFeedKey}`).click();
+        await expect(page.locator('[data-testid^="feed-tile-"]')).toHaveCount(1);
+        await expect(page.locator('[data-testid="snackbar"][data-tone="info"]')).toContainText(
+          'Minimalist Design Radio',
+        );
+
+        expect(unexpectedExternalUrls).toEqual([]);
+        errors.assertZeroErrors(`load-older & unsubscribe guards (${preset})`);
+      } finally {
+        await context.close();
+      }
+    }
+  });
 });
 
 test.describe('@discovery-and-add Discovery, Top Charts, Federated Search & Feed Preview', () => {

@@ -1445,4 +1445,185 @@ describe('Vibe Scout regressions: IME Escape, clipboard fallback, discovery hier
     expect(useSettingsStore.getState().settings.rsshubBaseUrl).toBe('https://stale-c.example');
     updateSpy.mockRestore();
   });
+
+  it('guards PodcastDetail load-older and unsubscribe (detail & grid) with synchronous ref locks, redacted error snackbars, localized fallbacks, and zero unhandled rejections', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      const { host } = renderMiniPod({ width: 1200 });
+      await screen.findByText('Syntax & Signal');
+
+      const feeds = await host.feeds.list();
+      const syntax = feeds.find((f) => f.title === 'Syntax & Signal')!;
+      const mdr = feeds.find((f) => f.title === 'Minimalist Design Radio')!;
+
+      // 1. PodcastDetail Load older episodes: same-frame double click calls loadOlder strictly once,
+      // disables immediately, catches secret-bearing & empty errors without unhandled rejections, and retries cleanly.
+      fireEvent.click(screen.getByTestId(`feed-tile-${syntax.feedKey}`));
+      expect(await screen.findByTestId('podcast-detail-screen')).toBeInTheDocument();
+      const loadOlderBtn = await screen.findByTestId('detail-load-older-btn');
+
+      const origLoadOlder = host.feeds.loadOlder.bind(host.feeds);
+      const loadOlderFailGate = createDeferred<void>();
+      const loadOlderSpy = vi
+        .spyOn(host.feeds, 'loadOlder')
+        .mockImplementationOnce(async () => {
+          await loadOlderFailGate.promise;
+          throw new Error(
+            'Archive timeout for https://alice:archive_secret_99@feeds.example.org/p2.xml',
+          );
+        });
+
+      clickTwiceSameFrame(loadOlderBtn);
+      expect(loadOlderSpy).toHaveBeenCalledTimes(1);
+      expect(loadOlderBtn).toBeDisabled();
+
+      loadOlderFailGate.resolve();
+      const loadOlderErrSnack = await screen.findByTestId('snackbar');
+      expect(loadOlderErrSnack).toHaveAttribute('data-tone', 'error');
+      expect(loadOlderErrSnack.textContent).toContain('Archive timeout');
+      expect(loadOlderErrSnack.textContent).not.toContain('archive_secret_99');
+      expect(loadOlderBtn).not.toBeDisabled();
+
+      // Empty/opaque error falls back to plain localized message
+      act(() => useSnackbarStore.getState().clear());
+      loadOlderSpy.mockRejectedValueOnce(new Error('   '));
+      fireEvent.click(loadOlderBtn);
+      const loadOlderFallbackSnack = await screen.findByTestId('snackbar');
+      expect(loadOlderFallbackSnack).toHaveAttribute('data-tone', 'error');
+      expect(loadOlderFallbackSnack).toHaveTextContent(
+        'Could not load older episodes. Please try again.',
+      );
+      expect(loadOlderBtn).not.toBeDisabled();
+
+      // Retry with same-frame double click -> strictly 1 call, loads archive episodes and hides button
+      act(() => useSnackbarStore.getState().clear());
+      const loadOlderOkGate = createDeferred<void>();
+      loadOlderSpy.mockImplementationOnce(async (fk) => {
+        await loadOlderOkGate.promise;
+        return origLoadOlder(fk);
+      });
+      clickTwiceSameFrame(loadOlderBtn);
+      expect(loadOlderSpy).toHaveBeenCalledTimes(3);
+      expect(loadOlderBtn).toBeDisabled();
+
+      loadOlderOkGate.resolve();
+      expect(await screen.findByText(/38: Archive — Designing Calm Interfaces/)).toBeInTheDocument();
+      expect(screen.queryByTestId('detail-load-older-btn')).not.toBeInTheDocument();
+      loadOlderSpy.mockRestore();
+
+      // 2. PodcastDetail Unsubscribe: same-frame double click calls unsubscribe strictly once,
+      // catches errors cleanly while staying on PodcastDetail, then retries and navigates back.
+      const origUnsubscribe = host.feeds.unsubscribe.bind(host.feeds);
+      const detailUnsubFailGate = createDeferred<void>();
+      const unsubSpy = vi
+        .spyOn(host.feeds, 'unsubscribe')
+        .mockImplementationOnce(async () => {
+          await detailUnsubFailGate.promise;
+          throw new Error('Unsubscribe storage busy token=unsub_secret_77');
+        });
+
+      fireEvent.click(screen.getByTestId('detail-overflow-btn'));
+      const detailUnsubBtn = await screen.findByTestId('detail-menu-unsubscribe');
+      clickTwiceSameFrame(detailUnsubBtn);
+      expect(unsubSpy).toHaveBeenCalledTimes(1);
+
+      // Reopening overflow menu while unsubscribe is still in flight keeps Unsubscribe disabled
+      fireEvent.click(screen.getByTestId('detail-overflow-btn'));
+      expect(await screen.findByTestId('detail-menu-unsubscribe')).toBeDisabled();
+      fireEvent.keyDown(window, { key: 'Escape' });
+
+      detailUnsubFailGate.resolve();
+      const detailUnsubErrSnack = await screen.findByTestId('snackbar');
+      expect(detailUnsubErrSnack).toHaveAttribute('data-tone', 'error');
+      expect(detailUnsubErrSnack.textContent).toContain('Unsubscribe storage busy');
+      expect(detailUnsubErrSnack.textContent).not.toContain('unsub_secret_77');
+      expect(screen.getByTestId('podcast-detail-screen')).toBeInTheDocument();
+
+      // Empty error falls back to plain localized message
+      act(() => useSnackbarStore.getState().clear());
+      unsubSpy.mockRejectedValueOnce(new Error(''));
+      fireEvent.click(screen.getByTestId('detail-overflow-btn'));
+      const detailUnsubRetry1 = await screen.findByTestId('detail-menu-unsubscribe');
+      expect(detailUnsubRetry1).not.toBeDisabled();
+      fireEvent.click(detailUnsubRetry1);
+      const detailUnsubFallbackSnack = await screen.findByTestId('snackbar');
+      expect(detailUnsubFallbackSnack).toHaveAttribute('data-tone', 'error');
+      expect(detailUnsubFallbackSnack).toHaveTextContent(
+        'Could not unsubscribe. Please try again.',
+      );
+      expect(screen.getByTestId('podcast-detail-screen')).toBeInTheDocument();
+
+      // Retry succeeds and navigates back to Subscriptions
+      act(() => useSnackbarStore.getState().clear());
+      unsubSpy.mockImplementationOnce((fk) => origUnsubscribe(fk));
+      fireEvent.click(screen.getByTestId('detail-overflow-btn'));
+      fireEvent.click(await screen.findByTestId('detail-menu-unsubscribe'));
+      expect(await screen.findByTestId('subscriptions-screen')).toBeInTheDocument();
+      const detailUnsubOkSnack = await screen.findByTestId('snackbar');
+      expect(detailUnsubOkSnack).toHaveAttribute('data-tone', 'info');
+      expect(detailUnsubOkSnack).toHaveTextContent('Unsubscribed from "Syntax & Signal"');
+      expect(screen.queryByTestId(`feed-tile-${syntax.feedKey}`)).not.toBeInTheDocument();
+
+      // 3. SubscriptionsGrid context menu Unsubscribe: same-frame double click calls unsubscribe strictly once,
+      // catches errors cleanly while keeping the tile, then retries and removes it.
+      act(() => useSnackbarStore.getState().clear());
+      const gridUnsubFailGate = createDeferred<void>();
+      unsubSpy.mockImplementationOnce(async () => {
+        await gridUnsubFailGate.promise;
+        throw new Error('Grid unsubscribe failed api_key=grid_secret_55');
+      });
+
+      fireEvent.contextMenu(screen.getByTestId(`feed-tile-${mdr.feedKey}`), {
+        clientX: 200,
+        clientY: 200,
+      });
+      const gridUnsubBtn = await screen.findByTestId(`subs-unsubscribe-${mdr.feedKey}`);
+      clickTwiceSameFrame(gridUnsubBtn);
+      expect(unsubSpy).toHaveBeenCalledTimes(4);
+
+      // Reopening context menu while unsubscribe is still in flight keeps Unsubscribe disabled for that feed
+      fireEvent.contextMenu(screen.getByTestId(`feed-tile-${mdr.feedKey}`), {
+        clientX: 200,
+        clientY: 200,
+      });
+      expect(await screen.findByTestId(`subs-unsubscribe-${mdr.feedKey}`)).toBeDisabled();
+      fireEvent.keyDown(window, { key: 'Escape' });
+
+      gridUnsubFailGate.resolve();
+      const gridUnsubErrSnack = await screen.findByTestId('snackbar');
+      expect(gridUnsubErrSnack).toHaveAttribute('data-tone', 'error');
+      expect(gridUnsubErrSnack.textContent).toContain('Grid unsubscribe failed');
+      expect(gridUnsubErrSnack.textContent).not.toContain('grid_secret_55');
+      expect(screen.getByTestId(`feed-tile-${mdr.feedKey}`)).toBeInTheDocument();
+
+      // Retry succeeds and removes tile cleanly
+      act(() => useSnackbarStore.getState().clear());
+      unsubSpy.mockImplementationOnce((fk) => origUnsubscribe(fk));
+      fireEvent.contextMenu(screen.getByTestId(`feed-tile-${mdr.feedKey}`), {
+        clientX: 200,
+        clientY: 200,
+      });
+      const gridUnsubRetry = await screen.findByTestId(`subs-unsubscribe-${mdr.feedKey}`);
+      expect(gridUnsubRetry).not.toBeDisabled();
+      fireEvent.click(gridUnsubRetry);
+
+      await waitFor(() => {
+        expect(screen.queryByTestId(`feed-tile-${mdr.feedKey}`)).not.toBeInTheDocument();
+      });
+      const gridUnsubOkSnack = await screen.findByTestId('snackbar');
+      expect(gridUnsubOkSnack).toHaveAttribute('data-tone', 'info');
+      expect(gridUnsubOkSnack).toHaveTextContent('Unsubscribed from "Minimalist Design Radio"');
+      unsubSpy.mockRestore();
+
+      await new Promise((r) => setTimeout(r, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

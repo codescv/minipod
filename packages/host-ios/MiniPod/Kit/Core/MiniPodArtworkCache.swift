@@ -50,8 +50,8 @@ public final class MiniPodArtworkCache: @unchecked Sendable {
       isApp
       ? ((Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap {
         !$0.isEmpty && !$0.hasPrefix("$(") ? $0 : nil
-      } ?? "0.1.68")
-      : "0.1.68"
+      } ?? "0.1.69")
+      : "0.1.69"
     self.userAgent = userAgent ?? "Podcasts/\(version)"
     let mem = NSCache<NSString, CachedArtworkEntry>()
     mem.countLimit = memoryCountLimit

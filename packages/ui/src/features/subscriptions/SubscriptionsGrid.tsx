@@ -37,6 +37,7 @@ import { useHostEvents } from '../../host/useHostEvents';
 import { useT } from '../../i18n';
 import { preloadArtworkUrls } from '../../lib/artwork-cache';
 import { copyTextToClipboard } from '../../lib/clipboard';
+import { ERROR_SNACKBAR_DURATION_MS, extractErrorMessage } from '../../lib/errors';
 import { clearTextSelection } from '../../lib/text-selection';
 import { usePlayerState } from '../../player/usePlayer';
 import { useListReloadFilter } from '../../hooks/useListReloadFilter';
@@ -220,6 +221,9 @@ export function SubscriptionsGrid() {
   const [contextMenu, setContextMenu] = useState<ActiveFeedContextMenu | null>(null);
   const [loading, setLoading] = useState(() => !getHostViewCache(host).timelineLoaded);
   const [refreshing, setRefreshing] = useState(false);
+  const [unsubscribingKeys, setUnsubscribingKeys] = useState<ReadonlySet<FeedKey>>(
+    () => new Set(),
+  );
   const [authFailedKeys, setAuthFailedKeys] = useState<ReadonlySet<FeedKey>>(() => new Set());
   const [dragOver, setDragOver] = useState(false);
   const [gridCols, setGridCols] = useState<number>(() =>
@@ -231,6 +235,7 @@ export function SubscriptionsGrid() {
   const unmountedRef = useRef(false);
   const entryAutoRefreshCheckedRef = useRef(false);
   const refreshingRef = useRef(false);
+  const unsubscribingKeysRef = useRef<Set<FeedKey>>(new Set());
   const handleRefreshAllRef = useRef<() => Promise<void>>(async () => {});
   const inlineUndoKeysRef = useRef<Set<EpisodeKey>>(new Set());
 
@@ -549,9 +554,37 @@ export function SubscriptionsGrid() {
 
   const handleUnsubscribe = useCallback(
     async (feed: Feed) => {
-      await host.feeds.unsubscribe(feed.feedKey);
-      await loadFeedsAndTimeline();
-      showSnackbar(t('subs.unsubscribedSnack', { title: feed.title ?? feed.url }));
+      if (unsubscribingKeysRef.current.has(feed.feedKey)) return;
+      unsubscribingKeysRef.current.add(feed.feedKey);
+      setUnsubscribingKeys((prev) => {
+        const next = new Set(prev);
+        next.add(feed.feedKey);
+        return next;
+      });
+      try {
+        await host.feeds.unsubscribe(feed.feedKey);
+        if (unmountedRef.current) return;
+        await loadFeedsAndTimeline().catch(() => undefined);
+        if (unmountedRef.current) return;
+        showSnackbar(t('subs.unsubscribedSnack', { title: feed.title ?? feed.url }));
+      } catch (err) {
+        if (!unmountedRef.current) {
+          showSnackbar(extractErrorMessage(err, t('subs.unsubscribeFailed')), {
+            tone: 'error',
+            durationMs: ERROR_SNACKBAR_DURATION_MS,
+          });
+        }
+      } finally {
+        unsubscribingKeysRef.current.delete(feed.feedKey);
+        if (!unmountedRef.current) {
+          setUnsubscribingKeys((prev) => {
+            if (!prev.has(feed.feedKey)) return prev;
+            const next = new Set(prev);
+            next.delete(feed.feedKey);
+            return next;
+          });
+        }
+      }
     },
     [host, loadFeedsAndTimeline, t],
   );
@@ -648,6 +681,7 @@ export function SubscriptionsGrid() {
       key: 'unsubscribe',
       label: t('subs.unsubscribe'),
       icon: 'delete',
+      disabled: unsubscribingKeys.has(feed.feedKey),
       testId: `subs-unsubscribe-${feed.feedKey}`,
       onSelect: () => {
         void handleUnsubscribe(feed);
